@@ -1,4 +1,4 @@
-//! The process-replacement port and its Unix adapter.
+//! The process-replacement port, its Unix adapter, and termination of the launcher by a signal.
 
 use std::convert::Infallible;
 use std::ffi::{CString, OsString};
@@ -121,6 +121,26 @@ impl Process for UnixProcess {
         // SAFETY: restoring the disposition just read.
         unsafe { libc::signal(libc::SIGPIPE, previous) };
         Err(error)
+    }
+}
+
+/// Ends the calling process by `signal`, with the default disposition and the signal unblocked,
+/// so that its parent observes that termination.
+///
+/// Returns only when the signal did not end the process, such as for a number the system does
+/// not have or a signal ignored by default; the caller then exits by code.
+pub fn terminate_by_signal(signal: i32) {
+    // SAFETY: the set is initialized by `sigemptyset` before use and outlives both calls that
+    // read it. Setting the default disposition installs no handler, and `raise` takes no
+    // pointers.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        if libc::sigemptyset(&mut set) != 0 || libc::sigaddset(&mut set, signal) != 0 {
+            return;
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(signal);
     }
 }
 

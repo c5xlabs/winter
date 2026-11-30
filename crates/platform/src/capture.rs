@@ -1,0 +1,168 @@
+//! What the caller's capture of host inputs must satisfy: the XDG directories derived from one
+//! environment snapshot, and the reply for an input that cannot be captured. Nothing here reads
+//! the process.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::PathBuf;
+
+use crate::cli::Reply;
+use crate::dispatch::Role;
+
+/// The directories modern dispatch reads, both absolute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XdgHomes {
+    pub config_home: PathBuf,
+    pub cache_home: PathBuf,
+}
+
+/// Why the inputs of a dispatch could not be captured.
+#[derive(Debug, thiserror::Error)]
+pub enum CaptureError {
+    #[error("cannot read the working directory: {0}")]
+    WorkingDirectory(io::Error),
+    #[error("HOME must be set to an absolute path because {variable} does not name one")]
+    Home { variable: &'static str },
+    #[error("the system clock is set before the Unix epoch")]
+    Clock,
+}
+
+/// Derives the XDG directories from the `inherited` environment: an absolute `XDG_CONFIG_HOME`
+/// or `XDG_CACHE_HOME` is used as it is; an unset, empty or relative one falls back to
+/// `$HOME/.config` or `$HOME/.cache`. `HOME` is read only for a fallback.
+pub fn xdg_homes(inherited: &[(OsString, OsString)]) -> Result<XdgHomes, CaptureError> {
+    let absolute = |key: &str| {
+        inherited
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| PathBuf::from(value))
+            .filter(|path| path.is_absolute())
+    };
+    let directory = |variable: &'static str, fallback: &str| match absolute(variable) {
+        Some(path) => Ok(path),
+        None => absolute("HOME")
+            .map(|home| home.join(OsStr::new(fallback)))
+            .ok_or(CaptureError::Home { variable }),
+    };
+    Ok(XdgHomes {
+        config_home: directory("XDG_CONFIG_HOME", ".config")?,
+        cache_home: directory("XDG_CACHE_HOME", ".cache")?,
+    })
+}
+
+/// Renders the reply for a failed capture, exit 126. `role` names the component of a modern
+/// dispatch; `None` is a legacy launch.
+pub fn capture_failure_reply(role: Option<Role>, error: CaptureError) -> Reply {
+    let subject = role.map_or("legacy workspace", Role::name);
+    Reply {
+        stdout: Vec::new(),
+        stderr: format!("winter: cannot run {subject}: {error}\n").into_bytes(),
+        exit_code: 126,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::Path;
+
+    use super::*;
+
+    fn env(entries: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        entries
+            .iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect()
+    }
+
+    fn homes(config: &str, cache: &str) -> XdgHomes {
+        XdgHomes {
+            config_home: config.into(),
+            cache_home: cache.into(),
+        }
+    }
+
+    fn missing(entries: &[(&str, &str)]) -> &'static str {
+        match xdg_homes(&env(entries)) {
+            Err(CaptureError::Home { variable }) => variable,
+            other => panic!("expected a missing HOME, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn absolute_values_are_used_without_home() {
+        let entries = [("XDG_CONFIG_HOME", "/c"), ("XDG_CACHE_HOME", "/k")];
+        assert_eq!(xdg_homes(&env(&entries)).unwrap(), homes("/c", "/k"));
+        let with_home = [entries[0], entries[1], ("HOME", "relative")];
+        assert_eq!(xdg_homes(&env(&with_home)).unwrap(), homes("/c", "/k"));
+    }
+
+    #[test]
+    fn unset_empty_and_relative_values_fall_back_to_home() {
+        let expected = homes("/h/.config", "/h/.cache");
+        for value in [None, Some(""), Some("rel/dir"), Some("./c")] {
+            let mut entries = vec![("HOME", "/h")];
+            if let Some(value) = value {
+                entries.extend([("XDG_CONFIG_HOME", value), ("XDG_CACHE_HOME", value)]);
+            }
+            assert_eq!(xdg_homes(&env(&entries)).unwrap(), expected, "{value:?}");
+        }
+        // Each directory falls back on its own.
+        let entries = [("HOME", "/h"), ("XDG_CACHE_HOME", "/k")];
+        assert_eq!(
+            xdg_homes(&env(&entries)).unwrap(),
+            homes("/h/.config", "/k")
+        );
+    }
+
+    #[test]
+    fn a_fallback_needs_an_absolute_home() {
+        for home in [None, Some(""), Some("rel/home")] {
+            let mut entries: Vec<_> = home.map(|value| ("HOME", value)).into_iter().collect();
+            assert_eq!(missing(&entries), "XDG_CONFIG_HOME", "{home:?}");
+            entries.push(("XDG_CONFIG_HOME", "/c"));
+            assert_eq!(missing(&entries), "XDG_CACHE_HOME", "{home:?}");
+        }
+    }
+
+    #[test]
+    fn native_bytes_survive() {
+        let native = OsString::from_vec(b"/h\xff".to_vec());
+        let derived = xdg_homes(&[("HOME".into(), native.clone())]).unwrap();
+        assert_eq!(derived.config_home, Path::new(&native).join(".config"));
+        assert_eq!(derived.cache_home, Path::new(&native).join(".cache"));
+    }
+
+    #[test]
+    fn failures_name_their_route_and_exit_126() {
+        let cases = [
+            (
+                Some(Role::Hub),
+                CaptureError::Home {
+                    variable: "XDG_CACHE_HOME",
+                },
+                "winter: cannot run hub: ",
+                "XDG_CACHE_HOME",
+            ),
+            (
+                Some(Role::Workspace),
+                CaptureError::WorkingDirectory(io::Error::other("gone-cause")),
+                "winter: cannot run workspace: ",
+                "gone-cause",
+            ),
+            (
+                None,
+                CaptureError::Clock,
+                "winter: cannot run legacy workspace: ",
+                "clock",
+            ),
+        ];
+        for (role, error, prefix, cause) in cases {
+            let reply = capture_failure_reply(role, error);
+            let text = String::from_utf8(reply.stderr).unwrap();
+            assert!(reply.stdout.is_empty() && reply.exit_code == 126);
+            assert!(text.starts_with(prefix) && text.contains(cause), "{text}");
+            assert!(text.ends_with('\n') && text.lines().count() == 1, "{text}");
+        }
+    }
+}

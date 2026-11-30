@@ -1031,3 +1031,59 @@ chmod 700 "$UV_PROJECT_ENVIRONMENT/bin/winter""#,
         assert!(!marker.exists());
     }
 }
+
+mod capture {
+    use super::*;
+    use winter_platform::{CaptureError, XdgHomes, capture_failure_reply, xdg_homes};
+
+    fn snapshot(entries: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        entries
+            .iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect()
+    }
+
+    #[test]
+    fn xdg_homes_come_from_the_snapshot_alone() {
+        let derived = |entries: &[(&str, &str)]| xdg_homes(&snapshot(entries)).unwrap();
+        let homes = |config: &str, cache: &str| XdgHomes {
+            config_home: config.into(),
+            cache_home: cache.into(),
+        };
+        assert_eq!(
+            derived(&[("XDG_CONFIG_HOME", "/c"), ("XDG_CACHE_HOME", "/k")]),
+            homes("/c", "/k")
+        );
+        for ignored in ["", "relative"] {
+            assert_eq!(
+                derived(&[
+                    ("HOME", "/h"),
+                    ("XDG_CONFIG_HOME", ignored),
+                    ("XDG_CACHE_HOME", ignored),
+                ]),
+                homes("/h/.config", "/h/.cache")
+            );
+        }
+        for home in [&[][..], &[("HOME", "")], &[("HOME", "rel")]] {
+            assert!(matches!(
+                xdg_homes(&snapshot(home)),
+                Err(CaptureError::Home { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn capture_failures_name_their_route_and_exit_126() {
+        for (role, prefix) in [
+            (Some(Role::Runner), "winter: cannot run runner: "),
+            (None, "winter: cannot run legacy workspace: "),
+        ] {
+            let error = CaptureError::WorkingDirectory(io::ErrorKind::NotFound.into());
+            let reply = capture_failure_reply(role, error);
+            assert_eq!(reply.exit_code, 126);
+            assert!(reply.stdout.is_empty());
+            let text = String::from_utf8(reply.stderr).unwrap();
+            assert!(text.starts_with(prefix) && text.ends_with('\n'), "{text}");
+        }
+    }
+}

@@ -27,6 +27,7 @@
     doc = "\nProduction builds do not contain the sample handoff:\n\n```compile_fail\nuse winter_platform::run_sample;\n```"
 )]
 
+mod capture;
 mod cli;
 mod dispatch;
 mod exec_image;
@@ -36,6 +37,7 @@ mod process;
 mod sample;
 mod selection;
 
+pub use capture::{CaptureError, XdgHomes, capture_failure_reply, xdg_homes};
 #[cfg(feature = "dev-sample")]
 pub use cli::launch_failure_reply;
 pub use cli::{
@@ -47,7 +49,7 @@ pub use dispatch::{
     resolve, run_dispatch,
 };
 pub use legacy::{HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, run_legacy};
-pub use process::{ExecRequest, Process, UnixProcess};
+pub use process::{ExecRequest, Process, UnixProcess, terminate_by_signal};
 #[cfg(feature = "dev-sample")]
 pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
 pub use selection::{ConfigFiles, HostFiles, Version, VersionError};
