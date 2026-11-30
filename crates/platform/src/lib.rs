@@ -2,7 +2,7 @@
 //! and launch contracts for the `winter` executable.
 //!
 //! The platform performs no I/O except the [`UnixProcess`] replacement adapter and the
-//! [`HostFiles`] configuration reader.
+//! [`HostFiles`] adapter, which reads configuration and legacy sources.
 //! Callers pass argument vectors and an executable identity and receive [`Request`] and
 //! [`Reply`] values. [`classify`] also routes component and legacy command lines to a
 //! [`Route`].
