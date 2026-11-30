@@ -7,24 +7,36 @@
 //! The child receives only the invocation's explicit environment, not the build
 //! environment. Tests may add only the runtime inputs they need.
 //!
-//! [`invoke`] requires absolute executable and working-directory paths and a nonzero
-//! timeout. It captures raw stdin, stdout and stderr, limits each output to 1 MiB,
-//! and reports exit codes or signals in [`Observation`]. A nonzero child exit is an
-//! observation, not itself a harness failure. [`InvocationFailure`] retains available
-//! output, termination and cleanup diagnostics. On failure or unwind the guard
-//! attempts to kill and reap its direct child; it does not own arbitrary descendants
-//! or process groups. Tests creating descendants must arrange their own bounded cleanup.
-//! [`Completion::SignalAfterStdout`] signals only the owned child after its marker;
-//! [`ReplyStream`] can make a reply descriptor reject writes.
+//! [`start`] requires absolute executable and working-directory paths and a nonzero
+//! timeout, and returns a [`Running`] handle on the program: it waits for a marker on either
+//! captured stream, signals the program and finishes into an [`Observation`]. [`invoke`] is
+//! the same lifecycle run to completion, with [`Completion::SignalAfterStdout`] signalling
+//! after its marker. Raw stdin, stdout and stderr are captured, each output is limited to
+//! 1 MiB, and exit codes or signals are observations: a nonzero exit is not a harness
+//! failure. [`InvocationFailure`] retains available output, termination and cleanup
+//! diagnostics. [`ReplyStream`] can make a reply descriptor reject writes.
+//!
+//! Each program leads a process group of its own. A timeout, a failure, an unwind or a drop
+//! kills that group, reaps the program and waits, bounded, until no member is alive;
+//! [`Observation::survivors`] lists the members that outlived a program that exited, read
+//! before they were killed. A process that leaves the group is not owned. The group is also
+//! apart from the driver's Cargo group, so when the driver kills that group on its deadline or
+//! cancellation, no `Drop` runs and nothing reaches the program or its children. Every
+//! blocking stand-in therefore ends itself by a deadline of its own; keep it so.
 //!
 //! [`write_script`] writes an executable shell script that stands in for an external program.
 //!
 //! The dispatch fixtures build the trees a launcher reads: [`write_cached_component`] caches a
 //! component under the [`HOST_TARGET`]; [`write_legacy_source`], [`enable_legacy`] and
 //! [`write_stub_uv`] make a legacy workspace or source tree whose synchronizer installs a
-//! [`StandIn`] and ends as a [`UvEnd`] says. A recording stand-in is `winter-process-fixture` under the program's name; its
-//! output decodes to a [`Record`]. Call [`assert_no_ancestor_selection`] before dispatching
-//! from a fixture tree.
+//! [`StandIn`] and ends as a [`UvEnd`] says. Call [`assert_no_ancestor_selection`] before
+//! dispatching from a fixture tree.
+//!
+//! `winter-process-fixture` under a program's name stands in for it, steered by the
+//! [`Control`] variables: a recording program whose report decodes to a [`Record`] and which
+//! can stream, exit and hold; a handoff version 1 component; and, linked as `uv` by
+//! [`write_linked_uv`], a synchronizer that can hold, fail, ignore signals or leave a broken
+//! entrypoint. Its usage header lists the modes.
 //!
 //! The `winter-dev` binary is a private build/test driver, not part of this library's
 //! public API. It owns its Cargo child process groups and selects artifacts using Cargo
