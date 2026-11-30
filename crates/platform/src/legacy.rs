@@ -2,16 +2,16 @@
 //! workspace and Python implementation.
 //!
 //! The target and its permission always come from the original working directory. A source
-//! override changes only which implementation runs. Selection reads through the read-only
-//! [`FileSystem`] port, so it cannot write configuration, synchronize or execute anything.
+//! override changes only which implementation runs. Selection looks through the read-only
+//! [`LegacyFiles`] port, so it cannot write configuration, synchronize or execute anything.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-use crate::fs::{FileSystem, PathKind};
 use crate::process::ExecRequest;
+use crate::selection::{ConfigFiles, HostFiles};
 
 /// The compatibility flag's top-level key in `.winter/config.toml`.
 const ENABLE_FLAG: &str = "enable-legacy-winter";
@@ -85,6 +85,45 @@ pub trait LegacySetup {
     ) -> Result<ExecRequest, LegacyError>;
 }
 
+/// What a path names once symlinks are followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathKind {
+    File,
+    Directory,
+    Other,
+}
+
+/// Port: the lookups selection needs beyond reading files. Neither changes anything.
+///
+/// As with [`ConfigFiles::read`], I/O errors are returned unchanged and only
+/// [`io::ErrorKind::NotFound`] means a path is absent.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no production caller is wired yet")
+)]
+pub(crate) trait LegacyFiles: ConfigFiles {
+    fn kind(&self, path: &Path) -> io::Result<PathKind>;
+    /// The absolute path with every symlink, `.` and `..` resolved.
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
+}
+
+impl LegacyFiles for HostFiles {
+    fn kind(&self, path: &Path) -> io::Result<PathKind> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(if metadata.is_file() {
+            PathKind::File
+        } else if metadata.is_dir() {
+            PathKind::Directory
+        } else {
+            PathKind::Other
+        })
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        std::fs::canonicalize(path)
+    }
+}
+
 /// How the target workspace may be used.
 #[cfg_attr(
     not(test),
@@ -133,20 +172,20 @@ pub(crate) struct LegacySelection {
 pub(crate) fn select(
     request: &LegacyRequest,
     cwd: &Path,
-    fs: &impl FileSystem,
+    files: &impl LegacyFiles,
 ) -> Result<LegacySelection, LegacyError> {
     let target = match request.init_index {
-        Some(_) => bootstrap_target(cwd, fs)?,
-        None => authorized_target(cwd, fs)?,
+        Some(_) => bootstrap_target(cwd, files)?,
+        None => authorized_target(cwd, files)?,
     };
     let selected_cli = match &request.source_override {
-        Some(supplied) => override_cli(supplied, cwd, fs)?,
+        Some(supplied) => override_cli(supplied, cwd, files)?,
         None => target.cli_dir.clone(),
     };
-    let selected_cli = fs
+    let selected_cli = files
         .canonicalize(&selected_cli)
         .map_err(|error| invalid_source(&selected_cli, error.to_string()))?;
-    validate_source(&selected_cli, fs)?;
+    validate_source(&selected_cli, files)?;
     Ok(LegacySelection {
         target,
         invocation_cwd: cwd.to_path_buf(),
@@ -154,17 +193,17 @@ pub(crate) fn select(
     })
 }
 
-fn bootstrap_target(cwd: &Path, fs: &impl FileSystem) -> Result<LegacyTarget, LegacyError> {
+fn bootstrap_target(cwd: &Path, files: &impl LegacyFiles) -> Result<LegacyTarget, LegacyError> {
     let config = cwd.join(CONFIG_FILE);
-    target_at(cwd, TargetKind::Bootstrap { config }, fs)
+    target_at(cwd, TargetKind::Bootstrap { config }, files)
 }
 
 /// Finds the nearest workspace configuration and requires its flag. There is no fallback to an
 /// outer workspace.
-fn authorized_target(cwd: &Path, fs: &impl FileSystem) -> Result<LegacyTarget, LegacyError> {
+fn authorized_target(cwd: &Path, files: &impl LegacyFiles) -> Result<LegacyTarget, LegacyError> {
     for root in cwd.ancestors() {
         let file = root.join(CONFIG_FILE);
-        let content = match read_file(&file, fs) {
+        let content = match read_file(&file, files) {
             Ok(content) => content,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
@@ -173,7 +212,7 @@ fn authorized_target(cwd: &Path, fs: &impl FileSystem) -> Result<LegacyTarget, L
             }
         };
         return match legacy_enabled(&content) {
-            Ok(true) => target_at(root, TargetKind::Authorized, fs),
+            Ok(true) => target_at(root, TargetKind::Authorized, files),
             Ok(false) => Err(LegacyError::Disabled { file }),
             Err(reason) => Err(LegacyError::InvalidConfig { file, reason }),
         };
@@ -184,11 +223,11 @@ fn authorized_target(cwd: &Path, fs: &impl FileSystem) -> Result<LegacyTarget, L
 fn target_at(
     root: &Path,
     kind: TargetKind,
-    fs: &impl FileSystem,
+    files: &impl LegacyFiles,
 ) -> Result<LegacyTarget, LegacyError> {
     let cli_dir = root.join(CLI_DIR);
     // A failed lookup does not show the directory is absent, so it keeps its cause.
-    match fs.kind(&cli_dir) {
+    match files.kind(&cli_dir) {
         Ok(PathKind::Directory) => {}
         Err(error)
             if !matches!(
@@ -208,12 +247,16 @@ fn target_at(
 }
 
 /// The override's CLI directory. A relative override resolves against the original `cwd`.
-fn override_cli(supplied: &Path, cwd: &Path, fs: &impl FileSystem) -> Result<PathBuf, LegacyError> {
-    let root = fs
+fn override_cli(
+    supplied: &Path,
+    cwd: &Path,
+    files: &impl LegacyFiles,
+) -> Result<PathBuf, LegacyError> {
+    let root = files
         .canonicalize(&cwd.join(supplied))
         .map_err(|error| invalid_source(supplied, error.to_string()))?;
     let cli_dir = root.join(CLI_DIR);
-    let reason = match fs.kind(&cli_dir) {
+    let reason = match files.kind(&cli_dir) {
         Ok(PathKind::Directory) => return Ok(cli_dir),
         Ok(_) => "not a directory".to_string(),
         Err(error) => error.to_string(),
@@ -222,22 +265,22 @@ fn override_cli(supplied: &Path, cwd: &Path, fs: &impl FileSystem) -> Result<Pat
 }
 
 /// Checks the project metadata and entry module without importing Python.
-fn validate_source(cli_dir: &Path, fs: &impl FileSystem) -> Result<(), LegacyError> {
+fn validate_source(cli_dir: &Path, files: &impl LegacyFiles) -> Result<(), LegacyError> {
     let project = cli_dir.join(PROJECT_FILE);
     let content =
-        read_file(&project, fs).map_err(|error| invalid_source(&project, error.to_string()))?;
+        read_file(&project, files).map_err(|error| invalid_source(&project, error.to_string()))?;
     validate_project(&content).map_err(|reason| invalid_source(&project, reason))?;
     let entry = cli_dir.join(ENTRY_MODULE);
-    read_file(&entry, fs).map_err(|error| invalid_source(&entry, error.to_string()))?;
+    read_file(&entry, files).map_err(|error| invalid_source(&entry, error.to_string()))?;
     Ok(())
 }
 
 /// Reads a regular file. Anything else is refused unread, because reading a pipe can block.
-fn read_file(path: &Path, fs: &impl FileSystem) -> io::Result<Vec<u8>> {
-    if fs.kind(path)? != PathKind::File {
+fn read_file(path: &Path, files: &impl LegacyFiles) -> io::Result<Vec<u8>> {
+    if files.kind(path)? != PathKind::File {
         return Err(io::Error::other("not a regular file"));
     }
-    fs.read(path)
+    files.read(path)
 }
 
 fn invalid_source(path: &Path, reason: String) -> LegacyError {
@@ -281,6 +324,135 @@ fn validate_project(pyproject: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// An in-memory filesystem that controls every path up to `/`. It has no symlinks.
+#[cfg(test)]
+mod fake {
+    use std::collections::BTreeMap;
+    use std::path::Component;
+
+    use super::*;
+
+    enum Entry {
+        File(Vec<u8>),
+        Directory,
+    }
+
+    #[derive(Default)]
+    pub(super) struct FakeFiles {
+        entries: BTreeMap<PathBuf, Entry>,
+        lookup_errors: BTreeMap<PathBuf, io::ErrorKind>,
+        read_errors: BTreeMap<PathBuf, io::ErrorKind>,
+    }
+
+    fn normalize(path: &Path) -> PathBuf {
+        let mut normal = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normal.pop();
+                }
+                other => normal.push(other),
+            }
+        }
+        normal
+    }
+
+    impl FakeFiles {
+        /// Adds a directory and its ancestors.
+        pub(super) fn dir(&mut self, path: impl AsRef<Path>) -> &mut Self {
+            for ancestor in normalize(path.as_ref()).ancestors() {
+                self.entries
+                    .insert(ancestor.to_path_buf(), Entry::Directory);
+            }
+            self
+        }
+
+        /// Adds or replaces a file, creating its ancestors.
+        pub(super) fn file(
+            &mut self,
+            path: impl AsRef<Path>,
+            content: impl AsRef<[u8]>,
+        ) -> &mut Self {
+            let path = normalize(path.as_ref());
+            if let Some(parent) = path.parent() {
+                self.dir(parent);
+            }
+            self.entries
+                .insert(path, Entry::File(content.as_ref().to_vec()));
+            self
+        }
+
+        pub(super) fn remove(&mut self, path: impl AsRef<Path>) -> &mut Self {
+            self.entries.remove(&normalize(path.as_ref()));
+            self
+        }
+
+        pub(super) fn fail_lookup(
+            &mut self,
+            path: impl AsRef<Path>,
+            kind: io::ErrorKind,
+        ) -> &mut Self {
+            self.lookup_errors.insert(normalize(path.as_ref()), kind);
+            self
+        }
+
+        pub(super) fn fail_read(
+            &mut self,
+            path: impl AsRef<Path>,
+            kind: io::ErrorKind,
+        ) -> &mut Self {
+            self.read_errors.insert(normalize(path.as_ref()), kind);
+            self
+        }
+
+        fn lookup(&self, path: &Path) -> io::Result<&Entry> {
+            let path = normalize(path);
+            if let Some(kind) = self.lookup_errors.get(&path) {
+                return Err((*kind).into());
+            }
+            if let Some(entry) = self.entries.get(&path) {
+                return Ok(entry);
+            }
+            let below_file = path
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| matches!(self.entries.get(ancestor), Some(Entry::File(_))));
+            Err(if below_file {
+                io::ErrorKind::NotADirectory.into()
+            } else {
+                io::ErrorKind::NotFound.into()
+            })
+        }
+    }
+
+    impl ConfigFiles for FakeFiles {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            if let Some(kind) = self.read_errors.get(&normalize(path)) {
+                return Err((*kind).into());
+            }
+            match self.lookup(path)? {
+                Entry::File(content) => Ok(content.clone()),
+                Entry::Directory => Err(io::ErrorKind::IsADirectory.into()),
+            }
+        }
+    }
+
+    impl LegacyFiles for FakeFiles {
+        fn kind(&self, path: &Path) -> io::Result<PathKind> {
+            Ok(match self.lookup(path)? {
+                Entry::File(_) => PathKind::File,
+                Entry::Directory => PathKind::Directory,
+            })
+        }
+
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            self.lookup(path)?;
+            Ok(normalize(path))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -288,9 +460,8 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    use super::fake::FakeFiles;
     use super::*;
-    use crate::fs::HostFileSystem;
-    use crate::fs::fake::FakeFileSystem;
 
     const ENABLED: &str = "enable-legacy-winter = true\n";
     const PROJECT: &str =
@@ -322,22 +493,22 @@ mod tests {
         }
     }
 
-    fn add_source(fs: &mut FakeFileSystem, root: impl AsRef<Path>) {
+    fn add_source(fs: &mut FakeFiles, root: impl AsRef<Path>) {
         let cli = root.as_ref().join(CLI_DIR);
         fs.file(cli.join(PROJECT_FILE), PROJECT)
             .file(cli.join(ENTRY_MODULE), "");
     }
 
     /// An enabled workspace with a valid CLI at `/outer/ws`.
-    fn workspace() -> FakeFileSystem {
-        let mut fs = FakeFileSystem::default();
+    fn workspace() -> FakeFiles {
+        let mut fs = FakeFiles::default();
         add_source(&mut fs, "/outer/ws");
         fs.file("/outer/ws/.winter/config.toml", ENABLED)
             .dir("/outer/ws/a/b");
         fs
     }
 
-    fn run(fs: &FakeFileSystem, cwd: &str) -> Result<LegacySelection, LegacyError> {
+    fn run(fs: &FakeFiles, cwd: &str) -> Result<LegacySelection, LegacyError> {
         select(&ordinary(None), Path::new(cwd), fs)
     }
 
@@ -388,7 +559,7 @@ mod tests {
 
     #[test]
     fn no_configuration_up_to_the_root_is_no_workspace() {
-        let mut fs = FakeFileSystem::default();
+        let mut fs = FakeFiles::default();
         add_source(&mut fs, "/ws");
         assert!(matches!(run(&fs, "/ws"), Err(LegacyError::NoWorkspace)));
     }
@@ -425,7 +596,7 @@ mod tests {
     #[test]
     fn unusable_nearest_configuration_is_invalid_without_fallback() {
         let config = Path::new("/outer/ws/a/.winter/config.toml");
-        type Break = fn(&mut FakeFileSystem, &Path);
+        type Break = fn(&mut FakeFiles, &Path);
         let cases: [Break; 7] = [
             |fs, config| {
                 fs.file(config.parent().unwrap(), "");
@@ -463,9 +634,9 @@ mod tests {
 
     #[test]
     fn target_without_a_cli_directory_is_missing_cli() {
-        let mut fs = FakeFileSystem::default();
+        let mut fs = FakeFiles::default();
         fs.file("/ws/.winter/config.toml", ENABLED);
-        let missing = |fs: &FakeFileSystem| {
+        let missing = |fs: &FakeFiles| {
             matches!(run(fs, "/ws"), Err(LegacyError::MissingCli { dir })
                 if dir == Path::new("/ws/tools/winter-cli"))
         };
@@ -568,7 +739,7 @@ mod tests {
         let cli = Path::new("/outer/ws/tools/winter-cli");
         for name in [PROJECT_FILE, ENTRY_MODULE] {
             let path = cli.join(name);
-            type Break = fn(&mut FakeFileSystem, &Path);
+            type Break = fn(&mut FakeFiles, &Path);
             let cases: [Break; 4] = [
                 |fs, path| {
                     fs.remove(path);
@@ -613,7 +784,7 @@ mod tests {
 
     #[test]
     fn bootstrap_takes_cwd_without_reading_any_configuration() {
-        let mut fs = FakeFileSystem::default();
+        let mut fs = FakeFiles::default();
         add_source(&mut fs, "/ws");
         let expected = LegacySelection {
             target: LegacyTarget {
@@ -626,7 +797,7 @@ mod tests {
             invocation_cwd: "/ws".into(),
             selected_cli: "/ws/tools/winter-cli".into(),
         };
-        let bootstrap = |fs: &FakeFileSystem| select(&init(None), Path::new("/ws"), fs).unwrap();
+        let bootstrap = |fs: &FakeFiles| select(&init(None), Path::new("/ws"), fs).unwrap();
         assert_eq!(bootstrap(&fs), expected);
         fs.file("/ws/.winter/config.toml", "enable-legacy-winter = [");
         assert_eq!(bootstrap(&fs), expected);
@@ -644,7 +815,7 @@ mod tests {
 
     #[test]
     fn bootstrap_override_selects_source_but_not_destination() {
-        let mut fs = FakeFileSystem::default();
+        let mut fs = FakeFiles::default();
         fs.dir("/ws/tools/winter-cli");
         assert!(matches!(
             select(&init(None), Path::new("/ws"), &fs),
@@ -719,7 +890,7 @@ mod tests {
             let relative = Path::new("..").join(&name);
             for supplied in [root.join(&name), relative, root.join("link")] {
                 let request = ordinary(Some(&supplied));
-                let selection = select(&request, &root.join("ws"), &HostFileSystem).unwrap();
+                let selection = select(&request, &root.join("ws"), &HostFiles).unwrap();
                 assert_eq!(selection.target.root, root.join("ws"));
                 assert_eq!(selection.target.cli_dir, root.join("ws").join(CLI_DIR));
                 assert_eq!(selection.selected_cli, root.join(&name).join(CLI_DIR));
@@ -735,7 +906,7 @@ mod tests {
         let cli = root.join("ws").join(CLI_DIR);
         fs::remove_dir_all(&cli).unwrap();
         symlink(root.join("impl").join(CLI_DIR), &cli).unwrap();
-        let selection = select(&ordinary(None), &root.join("ws"), &HostFileSystem).unwrap();
+        let selection = select(&ordinary(None), &root.join("ws"), &HostFiles).unwrap();
         assert_eq!(selection.target.cli_dir, cli);
         assert_eq!(selection.selected_cli, root.join("impl").join(CLI_DIR));
     }
@@ -773,7 +944,7 @@ mod tests {
                 let cli = selected.join(CLI_DIR);
                 break_source(&cli);
                 let before = snapshot(&root);
-                let result = select(&request, &target, &HostFileSystem);
+                let result = select(&request, &target, &HostFiles);
                 assert!(
                     matches!(&result, Err(LegacyError::InvalidSource { path, .. })
                         if path.starts_with(&cli)),
@@ -795,7 +966,7 @@ mod tests {
             let path = target.join(&name);
             fs::remove_file(&path).unwrap();
             symlink("/dev/null", &path).unwrap();
-            let error = select(&ordinary(None), &target, &HostFileSystem).unwrap_err();
+            let error = select(&ordinary(None), &target, &HostFiles).unwrap_err();
             let reason = match &error {
                 LegacyError::InvalidConfig { file, reason } if *file == path => reason,
                 LegacyError::InvalidSource { path: at, reason } if *at == path => reason,
@@ -819,7 +990,7 @@ mod tests {
             fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
             // A privileged user bypasses permissions, so there is nothing to observe.
             let denied = fs::read(&path).is_err();
-            let result = select(&ordinary(None), &target, &HostFileSystem);
+            let result = select(&ordinary(None), &target, &HostFiles);
             fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
             if denied {
                 match result {
@@ -842,7 +1013,7 @@ mod tests {
         let before = snapshot(&root);
         // Ancestor-only eligibility.
         assert!(matches!(
-            select(&init(None), &nested, &HostFileSystem),
+            select(&init(None), &nested, &HostFiles),
             Err(LegacyError::MissingCli { .. })
         ));
         assert_eq!(snapshot(&root), before);
@@ -850,13 +1021,123 @@ mod tests {
         fs::create_dir_all(nested.join(CLI_DIR)).unwrap();
         let before = snapshot(&root);
         assert!(matches!(
-            select(&init(None), &nested, &HostFileSystem),
+            select(&init(None), &nested, &HostFiles),
             Err(LegacyError::InvalidSource { .. })
         ));
         assert_eq!(snapshot(&root), before);
         // A valid target needs no configuration, and selection does not create one.
-        let selection = select(&init(None), &root, &HostFileSystem).unwrap();
+        let selection = select(&init(None), &root, &HostFiles).unwrap();
         assert_eq!(selection.target.root, root);
         assert!(!root.join(".winter").exists());
+    }
+
+    fn kind_of(result: io::Result<impl std::fmt::Debug>) -> io::ErrorKind {
+        result.unwrap_err().kind()
+    }
+
+    #[test]
+    fn host_follows_symlinks_and_reads_whole_files() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tree.path()).unwrap();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("dir/file"), b"a\0\xff").unwrap();
+        symlink("dir/file", root.join("to-file")).unwrap();
+        symlink("dir", root.join("to-dir")).unwrap();
+
+        let host = HostFiles;
+        assert_eq!(host.kind(&root.join("to-file")).unwrap(), PathKind::File);
+        assert_eq!(
+            host.kind(&root.join("to-dir")).unwrap(),
+            PathKind::Directory
+        );
+        assert_eq!(host.kind(Path::new("/dev/null")).unwrap(), PathKind::Other);
+        assert_eq!(host.read(&root.join("to-file")).unwrap(), b"a\0\xff");
+        assert_eq!(
+            host.canonicalize(&root.join("to-dir/./file")).unwrap(),
+            root.join("dir/file")
+        );
+    }
+
+    #[test]
+    fn host_distinguishes_absent_from_other_failures() {
+        let tree = tempfile::tempdir().unwrap();
+        let file = tree.path().join("file");
+        fs::write(&file, b"").unwrap();
+        symlink("nowhere", tree.path().join("dangling")).unwrap();
+
+        let host = HostFiles;
+        for absent in ["missing", "missing/child", "dangling"] {
+            let path = tree.path().join(absent);
+            assert_eq!(kind_of(host.kind(&path)), io::ErrorKind::NotFound);
+            assert_eq!(kind_of(host.read(&path)), io::ErrorKind::NotFound);
+            assert_eq!(kind_of(host.canonicalize(&path)), io::ErrorKind::NotFound);
+        }
+        let below_file = file.join("child");
+        assert_eq!(
+            kind_of(host.kind(&below_file)),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            kind_of(host.read(&below_file)),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            kind_of(host.canonicalize(&below_file)),
+            io::ErrorKind::NotADirectory
+        );
+    }
+
+    #[test]
+    fn fake_distinguishes_absent_from_below_a_file_as_the_host_does() {
+        let mut fake = FakeFiles::default();
+        fake.file("/root/file", "");
+        for (path, expected) in [
+            ("/root/missing", io::ErrorKind::NotFound),
+            ("/root/missing/child", io::ErrorKind::NotFound),
+            ("/root/file/child", io::ErrorKind::NotADirectory),
+            ("/root/file/child/deeper", io::ErrorKind::NotADirectory),
+        ] {
+            let path = Path::new(path);
+            assert_eq!(kind_of(fake.kind(path)), expected, "{path:?}");
+            assert_eq!(kind_of(fake.read(path)), expected, "{path:?}");
+            assert_eq!(kind_of(fake.canonicalize(path)), expected, "{path:?}");
+        }
+    }
+
+    /// Restores a directory's mode on drop, so a failed assertion cannot leave it unremovable.
+    struct Locked<'a>(&'a Path);
+
+    impl<'a> Locked<'a> {
+        fn new(dir: &'a Path) -> Self {
+            fs::set_permissions(dir, Permissions::from_mode(0o000)).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Locked<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, Permissions::from_mode(0o700));
+        }
+    }
+
+    #[test]
+    fn host_reports_permission_denial_unchanged() {
+        let tree = tempfile::tempdir().unwrap();
+        let locked = tree.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("file"), b"").unwrap();
+        let _restore = Locked::new(&locked);
+        // A privileged user bypasses permissions, so there is nothing to observe.
+        let denied = fs::metadata(locked.join("file")).is_err();
+        if denied {
+            let host = HostFiles;
+            let path = locked.join("file");
+            assert_eq!(kind_of(host.kind(&path)), io::ErrorKind::PermissionDenied);
+            assert_eq!(kind_of(host.read(&path)), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                kind_of(host.canonicalize(&path)),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 }

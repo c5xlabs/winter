@@ -5,19 +5,19 @@
 The workspace has exactly four members. `crates/test-harness/src/architecture.rs` enforces the allowed edges, and `cargo
 dev architecture` runs it.
 
-| Package               | Target                                                 | Responsibility                                                                                                          | May depend on     |
-| --------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `winter-platform`     | library                                                | Commands, replies, version resolution, process, configuration-file, filesystem and legacy-setup ports, launch contracts | nothing           |
-| `winter-cli`          | binary `winter`                                        | Process entry point: streams and exit codes                                                                             | `winter-platform` |
-| `winter-test-harness` | library, `winter-dev` driver, `winter-process-fixture` | Shared fixtures, the architecture checker, the driver                                                                   | `winter-platform` |
-| `winter-dev-sample`   | binary                                                 | Development-only sample executable                                                                                      | nothing           |
+| Package               | Target                                                 | Responsibility                                                                                                             | May depend on     |
+| --------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `winter-platform`     | library                                                | Commands, replies, version resolution, process, configuration-file, legacy-lookup and legacy-setup ports, launch contracts | nothing           |
+| `winter-cli`          | binary `winter`                                        | Process entry point: streams and exit codes                                                                                | `winter-platform` |
+| `winter-test-harness` | library, `winter-dev` driver, `winter-process-fixture` | Shared fixtures, the architecture checker, the driver                                                                      | `winter-platform` |
+| `winter-dev-sample`   | binary                                                 | Development-only sample executable                                                                                         | nothing           |
 
 Every declared edge counts, whatever its kind, `optional` flag, rename or target condition.
 
 ## `winter-platform` modules
 
 - `lib.rs` is the facade. It re-exports each public item explicitly; it has no glob exports.
-- `cli.rs`, `process.rs`, `dispatch.rs`, `selection.rs`, `fs.rs`, `legacy.rs` and `sample.rs` are private modules. Only
+- `cli.rs`, `process.rs`, `dispatch.rs`, `selection.rs`, `legacy.rs` and `sample.rs` are private modules. Only
   `sample.rs` is limited to the `dev-sample` feature.
 
 ## Wiring and configurations
