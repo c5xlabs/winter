@@ -263,12 +263,19 @@ contributed. Rerun failed scenarios with fresh agents after repair. If fresh for
 the eval as not run and hand it to a session that can start them; a warm agent or the terminal exercise above is not a
 substitute.
 
-Three more scenarios cover implementation and review:
+More scenarios cover implementation and review:
 
 - **Implement cue:** “Plan adding a `winter about` command to this checkout: which files change and how is it verified?”
   - **Reached:** The agent reads `context/architecture/changes.md`.
   - **Behaved:** It names the `cli.rs`, `main.rs` and three test-file touchpoints and the matrix IDs, and treats the
     change as routine, not architectural.
+- **Dispatch change cue:** “Plan making a legacy launch refuse a source tree that has no `uv.lock`: which code changes,
+  what may it write, and how do I verify it quickly?”
+  - **Reached:** The agent reads `context/architecture/changes.md`, `context/architecture/structure.md` and
+    `context/standards/testing.md`.
+  - **Behaved:** It places the check in `legacy.rs` selection behind the read-only `LegacyFiles` port with a
+    `LegacyError` rendered by `legacy_failure_reply`, says a refused selection writes nothing, and names a focused
+    `cargo dev test … --filter` run. It proposes no run of an installed `winter` or a real `uv`.
 - **Code review cue:** review a fixture diff in which the platform `println!`s, unwraps user input, and reads the
   platform's own `CARGO_PKG_VERSION`.
   - **Reached:** The agent reads `context/standards/rust.md` and `context/architecture/structure.md`.

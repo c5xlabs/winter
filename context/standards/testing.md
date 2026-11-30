@@ -14,4 +14,55 @@ process fixtures, see `winter-context:/standards/testing/process-fixtures.md`.
   lock taken in the test process is copied into other tests' forks.
 - Production code never depends on the harness.
 - Focus a run with `--filter TEXT`, for example `cargo dev test service --configuration development --filter
-  executable_help_and_version`. A filter can match no tests, so report what matched.
+  executable_help_and_version`. `TEXT` matches any test whose path contains it, in every package the tier runs. A filter
+  can match no tests, so report what matched.
+
+## Dispatch tests
+
+A dispatch test never runs an installed `winter`, the Python workspace CLI, a released component or a real `uv`, and
+never reads a selection, pin or cache outside its own fixture tree. Stand-ins take their place:
+
+| Stands in for                     | Fixture                                                                                              |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| The host directories of a launch  | `RuntimeFixture::invocation`: `cwd`, `HOME`, the XDG directories, `TMPDIR` and `PATH` in one tree    |
+| A cached component release        | `write_cached_component`, with a `StandIn`                                                           |
+| A legacy workspace or source tree | `write_legacy_source` and `enable_legacy`                                                            |
+| `uv`                              | `write_stub_uv` (a script ending as `UvEnd` says) or `write_linked_uv` (the process fixture)         |
+| The launched component or Python  | `winter-process-fixture` linked under the program's name, steered by `Control`, reporting a `Record` |
+
+- Call `assert_no_ancestor_selection` on a fixture tree before dispatching from it; the service suite's `isolated()`
+  does. It fails when a `.winterrc` or `.winter/config.toml` above the tree would be read.
+- A component test builds `DispatchEnv` or `LegacyEnv` itself, so nothing comes from the test process's environment.
+  Selection and cache cases read an in-memory `ConfigFiles`, except the no-write case, which reads a temporary tree
+  through a `HostFiles` confined to it; `legacy_launch` runs `HostLegacySetup` in a temporary tree with a stub `uv`.
+- Put a decoy `winter` on the fixture `PATH` where a fallback would find it, and assert it never ran.
+
+The dispatch cases by subject, each focused by running its tier with its filter, once in each configuration it names:
+
+| Subject                                                                              | Tier                     | Location                                                           | `--filter`                               | Configuration |
+| ------------------------------------------------------------------------------------ | ------------------------ | ------------------------------------------------------------------ | ---------------------------------------- | ------------- |
+| Routing of tokens                                                                    | Unit                     | `cli.rs`, `tests::classification`                                  | `cli::tests::classification`             | Both          |
+| The failure renderers in `cli.rs`                                                    | Unit                     | `cli.rs`, `tests`                                                  | `failures_render`                        | Both          |
+| Capture per route, the verbose line, the signalled ending                            | Unit                     | `crates/cli/src/main.rs`, `tests`                                  | A test name, such as `captures_once`     | Both          |
+| XDG fallbacks and the capture failure reply                                          | Unit                     | `capture.rs`                                                       | `capture::tests::`                       | Both          |
+| Version parsing, invalid configuration, and `HostFiles` reads                        | Unit                     | `selection.rs`                                                     | `selection::tests::`                     | Both          |
+| Manifest faults, identity fields, the handoff integer, executable normalization      | Unit                     | `dispatch.rs`                                                      | `dispatch::tests::`                      | Both          |
+| The argument and environment image of an `execve`                                    | Unit                     | `exec_image.rs`                                                    | `exec_image::tests::`                    | Both          |
+| `UnixProcess` refusing a request before any effect, and the working directory        | Unit                     | `process.rs`                                                       | `process::tests::`                       | Both          |
+| Legacy selection and the order of setup effects                                      | Unit                     | `legacy.rs`, `tests` and `tests::preparation`                      | `legacy::tests::`                        | Both          |
+| Venv freshness, stamp and lease states                                               | Unit                     | `legacy/venv.rs`                                                   | `legacy::venv::`                         | Both          |
+| Synchronizer lookup, signal forwarding and reaping                                   | Unit                     | `legacy/uv.rs`                                                     | `legacy::uv::`                           | Both          |
+| Version selection across pin, `.winterrc` and user default                           | Component                | `component.rs`, `selection`                                        | `selection::`                            | Both          |
+| Cached release, manifest faults, no fallback and no write                            | Component                | `component.rs`, `dispatch`                                         | `dispatch::`                             | Both          |
+| Legacy setup through `HostLegacySetup` to the process port                           | Component                | `component.rs`, `legacy_launch`                                    | `legacy_launch::`                        | Both          |
+| XDG derivation and capture failures                                                  | Component                | `component.rs`, `capture`                                          | `capture::`                              | Both          |
+| The built launcher on each route, closed streams, timeouts, a signalled synchronizer | Service                  | `tests/service/dispatch.rs`                                        | `dispatch::`                             | Both          |
+| What survives the replacement: PID, inputs, streams, exit, signals                   | Service                  | `tests/service/handoff.rs`                                         | `handoff::`                              | Both          |
+| `UnixProcess` across a real replacement                                              | Service                  | `tests/service/process_adapter.rs`                                 | `process_adapter::`                      | Both          |
+| Overlapping launches, cancelled synchronization, what a launch writes                | Service                  | `tests/service/legacy_leases.rs`                                   | `legacy_leases::`                        | Both          |
+| The stand-ins themselves                                                             | Service                  | `tests/service/stand_ins.rs`                                       | `stand_ins::`                            | Both          |
+| Production rejecting `sample` and running no decoy                                   | Service                  | `service.rs`, `production_rejects_commands_and_decoys`             | `production_rejects_commands_and_decoys` | Production    |
+| The development sample: its raw tail, its handoff and the guards before it           | Unit, Component, Service | `cli.rs` `tests::sample`, `sample.rs`, and `sample` in both suites | `sample::`                               | Development   |
+
+The tests in `main.rs` have bare `tests::…` paths, so a module filter there matches nearly every unit test; filter them
+by test name. The unit filter `dispatch::tests::` also runs the harness's own `dispatch` fixture tests.

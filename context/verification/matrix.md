@@ -18,7 +18,7 @@ Run every command from the checkout root after `./scripts/bootstrap-dev.sh`. The
 | `winter:sample-test`    | `cargo dev test service --configuration development`  | Built development CLI and sample.                                      |
 
 Code gated by `dev-sample` is also run in the matching tier with `--configuration development`. `winter:check` runs both
-configurations.
+configurations. To run one dispatch subject alone, see [Dispatch tests](../standards/testing.md#dispatch-tests).
 
 ## Manual testing
 

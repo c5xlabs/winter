@@ -114,5 +114,7 @@ Dispatch commands run through `cargo dev run -- ...` or `scripts/winter-cli` act
 | `init`                       | The working directory's `tools/winter-cli` or the selected source tree                            | The working directory's `.winter/config.toml` if absent, then as a legacy command               |
 
 A legacy synchronization also runs `uv` from `PATH`, which has caches of its own. Exercise dispatch only inside fixture
-trees with an isolated `HOME`, XDG directories and `PATH`, as
-[the production exercise](../verification/exercises.md#production-terminal-exercise) does.
+trees with an isolated `HOME`, XDG directories and `PATH`: by test through the
+[dispatch tests](../standards/testing.md#dispatch-tests), or by hand as
+[the production exercise](../verification/exercises.md#production-terminal-exercise) does. The code that owns each write
+is in [structure.md](../architecture/structure.md#write-boundaries).

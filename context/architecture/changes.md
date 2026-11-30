@@ -18,6 +18,31 @@ CLI, so using one changes what existing invocations run and is not routine.
 Gate a development-only command behind `#[cfg(feature = "dev-sample")]`, as `sample` is, and verify it with
 `winter:sample-test` too. Finish with `winter:check`.
 
+## Changing dispatch
+
+Read [Dispatch ownership](./structure.md#dispatch-ownership) first. Each row names the code that owns one kind of
+change. A rule that changes what a fixture tree must contain also touches the harness fixture that writes the tree. The
+tests that pin each owner, and the focused run of each, are in [Dispatch tests](../standards/testing.md#dispatch-tests).
+
+| Change                                    | Touch                                                                                                       |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| A token's route                           | `cli.rs::select_route` and the `SURFACE` help text; `dispatch.rs::Role` for a component-group token         |
+| A legacy command name                     | `LEGACY_COMMANDS` with its length and `SURFACE` in `cli.rs`, and the name list of its `classification` test |
+| Which file selects a version              | `selection.rs::Search`, `dispatch.rs::resolve` and `SelectionSource`                                        |
+| What a cached release must declare        | `dispatch.rs::validate` and `prepare`, and `write_cached_component` in the harness                          |
+| Legacy target or source selection         | `legacy.rs::select`, through `LegacyFiles` only                                                             |
+| Venv freshness or the lease               | `legacy/venv.rs`                                                                                            |
+| How the synchronizer runs or is cancelled | `legacy/uv.rs`                                                                                              |
+| A host input a route reads                | The route's function in `main.rs` and the field of `DispatchEnv` or `LegacyEnv` that carries it             |
+| A failure                                 | The variant of the module's error enum, and its arm and exit code in the `cli.rs` or `capture.rs` renderer  |
+| What the replacement receives             | The builder of that route's `ExecRequest`, and `UnixProcess` when the replacement itself changes            |
+
+A new effect outside legacy setup is a port in `winter-platform`, a host adapter beside it, a field of `Host` and its
+wiring in `main`; the platform function takes the port as a parameter and never constructs the adapter. A legacy setup
+effect adds no `Host` field. It is a private port that `prepare_launch` takes and `HostLegacySetup` composes, as
+`LegacyFiles` and `Synchronizer` are, or a portless `legacy/` child tested against a temporary directory, as `venv.rs`
+and `bootstrap.rs` are.
+
 ## Routine or architectural
 
 A command-local change inside the existing modules and facade is routine and needs no project-level decision.
@@ -31,6 +56,7 @@ These are architectural decisions:
 - taking a command name over from the legacy CLI
 - executable identity
 - the configuration and feature chain
+- a write by the launcher outside the three `legacy/` adapters, or any write on the modern route
 
 ## Boundary change procedure
 
