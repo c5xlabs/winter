@@ -20,6 +20,31 @@ Run every command from the checkout root after `./scripts/bootstrap-dev.sh`. The
 Code gated by `dev-sample` is also run in the matching tier with `--configuration development`. `winter:check` runs both
 configurations.
 
+## Focused dispatch runs
+
+Each run is one tier filtered to one subject; none starts an installed `winter`, Python, a released component or a real
+`uv`. The subjects and their fixtures are owned by [testing.md](../standards/testing.md#dispatch-tests). Every row but
+the last two also runs with `--configuration development`, the build that contains the sample. A filter can match no
+tests, so report what matched.
+
+| Coverage                                                                                       | Command                                                                                             |
+| ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Routing of every token to its route                                                            | `cargo dev test unit --configuration production --filter cli::tests::classification`                |
+| Legacy target and source selection, and the order of setup effects                             | `cargo dev test unit --configuration production --filter legacy::tests::`                           |
+| Venv freshness, the stamp and every lease state                                                | `cargo dev test unit --configuration production --filter legacy::venv::`                            |
+| Cancellation: signals forwarded to the synchronizer, which is reaped or killed                 | `cargo dev test unit --configuration production --filter legacy::uv::`                              |
+| Read-only version selection                                                                    | `cargo dev test component --configuration production --filter selection::`                          |
+| The cached release and its manifest; failures neither fall back nor write                      | `cargo dev test component --configuration production --filter dispatch::`                           |
+| Host legacy setup handed to the process port                                                   | `cargo dev test component --configuration production --filter legacy_launch::`                      |
+| XDG derivation from the snapshot, and capture failures                                         | `cargo dev test component --configuration production --filter capture::`                            |
+| The built launcher on each route                                                               | `cargo dev test service --configuration production --filter dispatch::`                             |
+| Process preservation: PID, arguments, streams, exit status and signals across a replacement    | `cargo dev test service --configuration production --filter handoff::`                              |
+| The process adapter: environment, descriptors, no shell or `PATH` fallback                     | `cargo dev test service --configuration production --filter process_adapter::`                      |
+| Concurrency: shared and exclusive leases across overlapping launches, and what a launch writes | `cargo dev test service --configuration production --filter legacy_leases::`                        |
+| The stand-ins the service cases rely on                                                        | `cargo dev test service --configuration production --filter stand_ins::`                            |
+| Production isolation: `sample` rejected, no decoy run                                          | `cargo dev test service --configuration production --filter production_rejects_commands_and_decoys` |
+| Sample isolation: the development handoff                                                      | `cargo dev test service --configuration development --filter sample::`                              |
+
 ## Manual testing
 
 Steps are in [exercises.md](./exercises.md).
