@@ -76,16 +76,6 @@ impl ConfigFiles for HostFiles {
     }
 }
 
-const ROLES: [Role; 3] = [Role::Workspace, Role::Hub, Role::Runner];
-
-fn key(role: Role) -> &'static str {
-    match role {
-        Role::Workspace => "workspace",
-        Role::Hub => "hub",
-        Role::Runner => "runner",
-    }
-}
-
 /// A version and the file that supplied it.
 pub(crate) type Found = (Version, PathBuf);
 
@@ -152,7 +142,7 @@ impl<'a> Search<'a> {
         let Some(table) = self.table(&file)? else {
             return Ok(None);
         };
-        let found = versions(&table, &file, &ROLES)?
+        let found = versions(&table, &file, &Role::ALL)?
             .into_iter()
             .find(|(candidate, _)| *candidate == role);
         Ok(found.map(|(_, version)| (version, file)))
@@ -187,7 +177,7 @@ fn versions(
     };
     let mut found = Vec::new();
     for &role in roles {
-        let key = key(role);
+        let key = role.name();
         let Some(value) = versions.get(key) else {
             continue;
         };

@@ -50,7 +50,7 @@ const LEGACY_COMMANDS: [&str; 14] = [
     "ws",
 ];
 
-/// Where an invocation goes. Every route's tail is opaque to the platform.
+/// Where an invocation goes. A component, legacy or sample route carries its arguments unread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     /// The platform answers it itself, or hands it to the development sample.
@@ -129,9 +129,11 @@ fn control(parsed: Result<ArgMatches, clap::Error>) -> Result<Control, UsageErro
 
 /// Routes `argv` (including `argv[0]`, which is discarded undecoded) by its native tokens.
 ///
-/// Only an initial `--winter=PATH`, leading `--verbose`/`-v` and the token after them are
-/// read. When that token is an unrecognized option or `--`, the rest is searched for a legacy
-/// command name and nothing else. No path is resolved and nothing is looked up.
+/// The route is chosen from an initial `--winter=PATH`, leading `--verbose`/`-v` and the token
+/// after them. When that token is an unrecognized option or `--`, the rest is searched only for
+/// a legacy command name; without one, the root parser reads the whole vector that follows the
+/// source control. The root parser also reads a registered platform command's arguments. No
+/// path is resolved and nothing is looked up.
 pub fn classify(
     argv: impl IntoIterator<Item = OsString>,
     identity: &CliIdentity,
@@ -204,7 +206,7 @@ fn select_route(
     if token == "--version" || token == "-V" {
         return answer(Control::Version);
     }
-    if let Some(role) = role_for(&token) {
+    if let Some(role) = Role::ALL.into_iter().find(|role| token == role.name()) {
         reject_override(command, source_override.is_some(), &token)?;
         return Ok(Route::Modern(DispatchRequest {
             role,
@@ -265,15 +267,6 @@ fn inspect(
         }
     }
     control(parsed).map(|control| Route::Foundation(Request::Control(control)))
-}
-
-fn role_for(token: &OsStr) -> Option<Role> {
-    match token.as_bytes() {
-        b"workspace" => Some(Role::Workspace),
-        b"hub" => Some(Role::Hub),
-        b"runner" => Some(Role::Runner),
-        _ => None,
-    }
 }
 
 fn is_legacy_command(token: &OsStr) -> bool {
@@ -793,6 +786,9 @@ mod tests {
         fn inspection_combinations_stay_with_the_foundation() {
             for (args, want) in [
                 (&["-h", "--bogus"][..], Control::Help),
+                (&["-h", "ws"], Control::Help),
+                (&["--help", "ws"], Control::Help),
+                (&["-V", "ws"], Control::Version),
                 (&["--version", "ws"], Control::Version),
                 (&["-hV"], Control::Help),
                 (&["-Vh"], Control::Version),
@@ -811,9 +807,15 @@ mod tests {
         }
 
         #[test]
-        fn verbosity_stays_out_of_platform_help() {
-            let help = control_reply(Control::Help, ID);
-            assert!(!String::from_utf8(help.stdout).unwrap().contains("verbose"));
+        fn the_verbosity_flag_is_not_advertised() {
+            // Only the classifier's parser knows the flag; a listed one would put `[OPTIONS]`
+            // in that parser's usage line.
+            let reply = usage_reply(run(&["--bogus"]).unwrap_err());
+            let stderr = String::from_utf8(reply.stderr).unwrap();
+            assert!(
+                stderr.lines().any(|line| line == "Usage: winter"),
+                "{stderr}"
+            );
         }
 
         #[test]
