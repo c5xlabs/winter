@@ -100,16 +100,20 @@ fn facade_classification_routes_native_tokens() {
     assert!(error.stdout.is_empty() && !error.stderr.is_empty());
 }
 
-/// Records the request and fails like the OS does for an unrunnable file (`ENOEXEC`).
+/// Records the request and fails like the OS does: by default for an unrunnable file
+/// (`ENOEXEC`).
 #[derive(Default)]
 struct RecordingProcess {
+    errno: Option<i32>,
     seen: Vec<ExecRequest>,
 }
 
 impl Process for RecordingProcess {
     fn replace(&mut self, request: ExecRequest) -> io::Result<Infallible> {
         self.seen.push(request);
-        Err(io::Error::from_raw_os_error(libc::ENOEXEC))
+        Err(io::Error::from_raw_os_error(
+            self.errno.unwrap_or(libc::ENOEXEC),
+        ))
     }
 }
 
@@ -518,28 +522,6 @@ mod dispatch {
 
     const CACHE: &str = "/cache/winter/versions";
 
-    /// Fails every replacement with a chosen errno, recording the request.
-    struct FailingProcess {
-        errno: i32,
-        seen: Vec<ExecRequest>,
-    }
-
-    impl FailingProcess {
-        fn new(errno: i32) -> Self {
-            Self {
-                errno,
-                seen: Vec::new(),
-            }
-        }
-    }
-
-    impl Process for FailingProcess {
-        fn replace(&mut self, request: ExecRequest) -> io::Result<Infallible> {
-            self.seen.push(request);
-            Err(io::Error::from_raw_os_error(self.errno))
-        }
-    }
-
     fn env(cwd: &str, target: &'static str) -> DispatchEnv {
         DispatchEnv {
             cwd: cwd.into(),
@@ -764,10 +746,11 @@ mod dispatch {
         for name in ["hub", "runner", "workspace"] {
             write(&root.join(format!("decoy/winter-{name}")), "#!/bin/sh\n");
         }
-        // The nearest selections are unusable; each lower-precedence version is cached.
+        // Hub's winner is not cached and runner's is; both have other, cached versions at lower
+        // precedence. Workspace is cached but selected nowhere.
         write(
             &root.join("config/winter/config.toml"),
-            "[versions]\nhub = \"1.0.0\"\nrunner = \"1.0.0\"\n",
+            "[versions]\nhub = \"0.9.0\"\nrunner = \"0.9.0\"\n",
         );
         write(
             &root.join("work/.winterrc"),
@@ -775,13 +758,20 @@ mod dispatch {
         );
         write(
             &root.join("work/app/.winterrc"),
-            "[versions]\nhub = \"2.0.0\"\n",
+            "[versions]\nhub = \"2.0.0\"\nrunner = \"1.1.0\"\n",
         );
         let versions = root.join("cache/winter/versions");
-        for name in ["hub", "runner"] {
+        for (name, version) in [
+            ("hub", "0.9.0"),
+            ("hub", "1.0.0"),
+            ("runner", "0.9.0"),
+            ("runner", "1.0.0"),
+            ("runner", "1.1.0"),
+            ("workspace", "1.0.0"),
+        ] {
             write(
-                &versions.join(name).join("1.0.0/x/component.toml"),
-                &manifest(name, "1.0.0", "x"),
+                &versions.join(name).join(version).join("x/component.toml"),
+                &manifest(name, version, "x"),
             );
         }
         let files = Confined(root.to_owned());
@@ -804,7 +794,10 @@ mod dispatch {
 
         // The fixture ships no executable: only the cache path is ever tried.
         for errno in [libc::ENOENT, libc::EACCES] {
-            let mut process = FailingProcess::new(errno);
+            let mut process = RecordingProcess {
+                errno: Some(errno),
+                ..Default::default()
+            };
             let error = dispatch(Role::Runner, &env, &files, &mut process);
             let DispatchError::Replacement { source, .. } = &error else {
                 panic!("expected a replacement failure, got {error:?}");
@@ -815,14 +808,14 @@ mod dispatch {
             };
             assert_eq!(
                 request.executable,
-                versions.join("runner/1.0.0/x/bin/winter-runner")
+                versions.join("runner/1.1.0/x/bin/winter-runner")
             );
             let reply = dispatch_failure_reply(error);
             assert_eq!(reply.exit_code, 126);
             assert!(reply.stdout.is_empty());
             let text = String::from_utf8(reply.stderr).unwrap();
-            let rc = root.join("work/.winterrc");
-            let prefix = format!("winter: cannot run runner 1.0.0 (from {}): ", rc.display());
+            let rc = root.join("work/app/.winterrc");
+            let prefix = format!("winter: cannot run runner 1.1.0 (from {}): ", rc.display());
             assert!(text.starts_with(&prefix), "{text}");
         }
 

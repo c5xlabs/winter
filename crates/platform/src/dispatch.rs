@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::process::{ExecRequest, Process};
-use crate::selection::{ConfigFiles, Search, Version};
+use crate::selection::{ConfigFiles, Search, Version, read_table};
 
 /// The only handoff version this launcher supports.
 pub(crate) const HANDOFF: u32 = 1;
@@ -173,55 +173,22 @@ pub fn prepare(
         file: file.clone(),
         reason,
     };
-    let bytes = match files.read(&file) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(DispatchError::NotCached {
-                selection: selection.clone(),
-                dir,
-            });
-        }
-        Err(error) => return Err(invalid(error.to_string())),
-    };
-    let text = String::from_utf8(bytes).map_err(|error| invalid(error.to_string()))?;
-    let manifest: toml::Table =
-        toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
-    let string = |key: &str| {
-        manifest
-            .get(key)
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| invalid(format!("`{key}` must be a string")))
-    };
-
-    for (key, expected) in [
-        ("role", group),
-        ("version", selection.version.as_str()),
-        ("target", env.target),
-    ] {
-        let found = string(key)?;
-        if found != expected {
-            return Err(invalid(format!(
-                "`{key}` is {found:?}, expected {expected:?}"
-            )));
-        }
-    }
-    let handoff = manifest
-        .get("handoff")
-        .and_then(toml::Value::as_integer)
-        .and_then(|handoff| u32::try_from(handoff).ok())
-        .ok_or_else(|| invalid("`handoff` must be an unsigned 32-bit integer".to_owned()))?;
-    if handoff != HANDOFF {
-        return Err(DispatchError::IncompatibleHandoff {
+    let Some(manifest) = read_table(files, &file).map_err(invalid)? else {
+        return Err(DispatchError::NotCached {
             selection: selection.clone(),
-            handoff,
+            dir,
         });
-    }
-    let declared = string("executable")?;
-    let relative = contained(declared).ok_or_else(|| {
-        invalid(format!(
-            "`executable` {declared:?} is not a relative path inside the version directory"
-        ))
-    })?;
+    };
+    let relative =
+        validate(&manifest, group, selection.version.as_str(), env.target).map_err(|fault| {
+            match fault {
+                Fault::Invalid(reason) => invalid(reason),
+                Fault::Handoff(handoff) => DispatchError::IncompatibleHandoff {
+                    selection: selection.clone(),
+                    handoff,
+                },
+            }
+        })?;
 
     let mut inherited = env.inherited.clone();
     inherited.retain(|(key, _)| key != INVOKED_AS);
@@ -232,6 +199,52 @@ pub fn prepare(
         cwd: None,
         env: inherited,
         inherited_fds: Vec::new(),
+    })
+}
+
+/// Why a `component.toml` cannot be used.
+#[derive(Debug, PartialEq, Eq)]
+enum Fault {
+    Invalid(String),
+    Handoff(u32),
+}
+
+/// The executable, relative to the version directory, of a manifest that declares this
+/// component. Identity is judged first, then the handoff, then the executable. Unknown keys are
+/// ignored.
+fn validate(
+    manifest: &toml::Table,
+    role: &str,
+    version: &str,
+    target: &str,
+) -> Result<PathBuf, Fault> {
+    let string = |key: &str| {
+        manifest
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| Fault::Invalid(format!("`{key}` must be a string")))
+    };
+    for (key, expected) in [("role", role), ("version", version), ("target", target)] {
+        let found = string(key)?;
+        if found != expected {
+            return Err(Fault::Invalid(format!(
+                "`{key}` is {found:?}, expected {expected:?}"
+            )));
+        }
+    }
+    let handoff = manifest
+        .get("handoff")
+        .and_then(toml::Value::as_integer)
+        .and_then(|handoff| u32::try_from(handoff).ok())
+        .ok_or_else(|| Fault::Invalid("`handoff` must be an unsigned 32-bit integer".to_owned()))?;
+    if handoff != HANDOFF {
+        return Err(Fault::Handoff(handoff));
+    }
+    let declared = string("executable")?;
+    contained(declared).ok_or_else(|| {
+        Fault::Invalid(format!(
+            "`executable` {declared:?} is not a relative path inside the version directory"
+        ))
     })
 }
 
@@ -360,6 +373,18 @@ mod tests {
         }
     }
 
+    fn validated(content: &str) -> Result<PathBuf, Fault> {
+        let manifest = toml::from_str(content).unwrap();
+        validate(&manifest, "hub", "1.2.3", "test-target")
+    }
+
+    fn fault(content: &str) -> String {
+        match validated(content) {
+            Err(Fault::Invalid(reason)) => reason,
+            other => panic!("expected an invalid manifest, got {other:?}"),
+        }
+    }
+
     #[test]
     fn only_an_absent_manifest_means_not_cached() {
         match prepared(Err(io::ErrorKind::NotFound)) {
@@ -384,6 +409,23 @@ mod tests {
     }
 
     #[test]
+    fn each_fault_of_a_present_manifest_keeps_its_error() {
+        let content = manifest("role", Some("\"runner\""));
+        assert!(reason(Ok(content.into_bytes())).contains("`role`"));
+        let content = manifest("handoff", Some("2"));
+        match prepared(Ok(content.into_bytes())) {
+            Err(DispatchError::IncompatibleHandoff {
+                selection: chosen,
+                handoff,
+            }) => {
+                assert_eq!(chosen, selection());
+                assert_eq!(handoff, 2);
+            }
+            other => panic!("expected an incompatible handoff, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn identity_fields_must_be_matching_strings() {
         for (key, other) in [
             ("role", "\"runner\""),
@@ -391,8 +433,14 @@ mod tests {
             ("target", "\"other-target\""),
         ] {
             for value in [None, Some("7"), Some(other)] {
-                let reason = reason(Ok(manifest(key, value).into_bytes()));
-                assert!(reason.contains(&format!("`{key}`")), "{reason}");
+                // A foreign manifest is invalid whatever handoff it declares.
+                for content in [
+                    manifest(key, value),
+                    manifest(key, value).replace("handoff = 1", "handoff = 2"),
+                ] {
+                    let reason = fault(&content);
+                    assert!(reason.contains(&format!("`{key}`")), "{reason}");
+                }
             }
         }
     }
@@ -406,25 +454,16 @@ mod tests {
             Some("-1"),
             Some("4294967296"),
         ] {
-            let reason = reason(Ok(manifest("handoff", value).into_bytes()));
+            let reason = fault(&manifest("handoff", value));
             assert!(reason.contains("`handoff`"), "{reason}");
         }
         for found in [0, 2, u32::MAX] {
             let content = manifest("handoff", Some(&found.to_string()));
-            match prepared(Ok(content.into_bytes())) {
-                Err(DispatchError::IncompatibleHandoff { handoff, .. }) => {
-                    assert_eq!(handoff, found);
-                }
-                other => panic!("expected an incompatible handoff, got {other:?}"),
-            }
+            assert_eq!(validated(&content), Err(Fault::Handoff(found)));
         }
         // The handoff is judged before the executable, which a later handoff may redefine.
-        let content =
-            "role = \"hub\"\nversion = \"1.2.3\"\ntarget = \"test-target\"\nhandoff = 2\n";
-        assert!(matches!(
-            prepared(Ok(content.into())),
-            Err(DispatchError::IncompatibleHandoff { handoff: 2, .. })
-        ));
+        let content = manifest("executable", None).replace("handoff = 1", "handoff = 2");
+        assert_eq!(validated(&content), Err(Fault::Handoff(2)));
     }
 
     #[test]
@@ -437,8 +476,7 @@ mod tests {
             ("..winter-hub", "..winter-hub"),
         ] {
             let content = manifest("executable", Some(&format!("\"{declared}\"")));
-            let request = prepared(Ok(content.into_bytes())).unwrap();
-            assert_eq!(request.executable, Path::new(DIR).join(normalized));
+            assert_eq!(validated(&content), Ok(PathBuf::from(normalized)));
         }
         for declared in [
             "",
@@ -451,11 +489,11 @@ mod tests {
             "bin/../../winter-hub",
         ] {
             let content = manifest("executable", Some(&format!("\"{declared}\"")));
-            let reason = reason(Ok(content.into_bytes()));
+            let reason = fault(&content);
             assert!(reason.contains("`executable`"), "{reason}");
         }
         for value in [None, Some("1")] {
-            let reason = reason(Ok(manifest("executable", value).into_bytes()));
+            let reason = fault(&manifest("executable", value));
             assert!(reason.contains("`executable`"), "{reason}");
         }
     }

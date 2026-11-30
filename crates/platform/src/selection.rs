@@ -76,6 +76,23 @@ impl ConfigFiles for HostFiles {
     }
 }
 
+/// The TOML table in `file`, or `None` when it does not exist. The error is the reason a file
+/// that is there cannot be used.
+pub(crate) fn read_table(
+    files: &dyn ConfigFiles,
+    file: &Path,
+) -> Result<Option<toml::Table>, String> {
+    let bytes = match files.read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
 /// A version and the file that supplied it.
 pub(crate) type Found = (Version, PathBuf);
 
@@ -149,16 +166,7 @@ impl<'a> Search<'a> {
     /// The parsed file, or `None` when it does not exist.
     fn table(&mut self, file: &Path) -> Result<Option<toml::Table>, DispatchError> {
         self.searched.push(file.to_owned());
-        let bytes = match self.files.read(file) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(self.invalid(file, error.to_string())),
-        };
-        let text =
-            String::from_utf8(bytes).map_err(|error| self.invalid(file, error.to_string()))?;
-        toml::from_str(&text)
-            .map(Some)
-            .map_err(|error| self.invalid(file, error.to_string()))
+        read_table(self.files, file).map_err(|reason| self.invalid(file, reason))
     }
 
     /// The valid `versions` values of `roles` present in `table`; other keys are ignored.
