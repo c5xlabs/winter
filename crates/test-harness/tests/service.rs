@@ -14,6 +14,8 @@ mod dispatch;
 mod handoff;
 #[path = "service/legacy_fixture.rs"]
 mod legacy_fixture;
+#[path = "service/legacy_leases.rs"]
+mod legacy_leases;
 #[path = "service/process_adapter.rs"]
 mod process_adapter;
 #[path = "service/scope_child.rs"]
