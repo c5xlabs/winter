@@ -36,7 +36,7 @@ fn succeed(call: Invocation) -> Observation {
 
 /// Writes an executable from a child process. A write descriptor held by this process could be
 /// copied into another test's fork and make the fixture's `execve` fail with `ETXTBSY`.
-fn executable(fixture: &RuntimeFixture, path: &Path, body: &str) {
+pub(super) fn executable(fixture: &RuntimeFixture, path: &Path, body: &str) {
     let mut call = fixture.invocation("/bin/sh");
     call.args = args(&[
         "-c",

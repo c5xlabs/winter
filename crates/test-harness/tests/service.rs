@@ -10,6 +10,10 @@ use winter_test_harness::{
 
 #[path = "service/dispatch.rs"]
 mod dispatch;
+#[path = "service/handoff.rs"]
+mod handoff;
+#[path = "service/legacy_fixture.rs"]
+mod legacy_fixture;
 #[path = "service/process_adapter.rs"]
 mod process_adapter;
 #[path = "service/scope_child.rs"]
