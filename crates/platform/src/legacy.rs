@@ -1,22 +1,32 @@
-//! Contracts for handing a command to the legacy Python CLI, and the selection of its target
-//! workspace and Python implementation.
+//! The handoff of a command to the legacy Python CLI: selecting its target workspace and
+//! Python implementation, preparing that implementation's environment and describing the
+//! process to replace the launcher with.
 //!
 //! The target and its permission always come from the original working directory. A source
 //! override changes only which implementation runs. Selection looks through the read-only
 //! [`LegacyFiles`] port, so it cannot write configuration, synchronize or execute anything.
+//!
+//! A stale venv is synchronized once, through the [`Synchronizer`] port, under the exclusive
+//! lease, and the handoff keeps a shared one. Changing between the two releases the lease, so
+//! the venv is observed again afterwards: one that changed meanwhile is `Busy`, never a second
+//! attempt.
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "legacy setup preparation is not composed yet")
-)]
+mod bootstrap;
+mod uv;
 mod venv;
 
-use std::ffi::OsString;
+#[cfg(test)]
+mod test_gate;
+
+use std::convert::Infallible;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-use crate::process::ExecRequest;
+use crate::process::{ExecRequest, Process};
 use crate::selection::{ConfigFiles, HostFiles};
 
 /// The compatibility flag's top-level key in `.winter/config.toml`.
@@ -91,6 +101,204 @@ pub trait LegacySetup {
     ) -> Result<ExecRequest, LegacyError>;
 }
 
+/// One synchronizer run.
+pub(crate) struct SyncRun<'a> {
+    /// The synchronizer, as [`Synchronizer::locate`] found it.
+    pub(crate) executable: &'a Path,
+    /// The canonical project directory to synchronize.
+    pub(crate) selected_cli: &'a Path,
+    pub(crate) cwd: &'a Path,
+    /// The child's whole environment.
+    pub(crate) env: Vec<(OsString, OsString)>,
+    /// Receives both of the child's output streams.
+    pub(crate) output: BorrowedFd<'a>,
+}
+
+/// Port: the dependency synchronizer for the legacy CLI's environment.
+pub(crate) trait Synchronizer {
+    /// Finds the synchronizer on the inherited `PATH`.
+    fn locate(&mut self, inherited: &[(OsString, OsString)]) -> Result<PathBuf, LegacyError>;
+
+    /// Runs it to completion. The child has been reaped when this returns.
+    fn sync(&mut self, run: SyncRun<'_>) -> Result<(), LegacyError>;
+}
+
+/// [`LegacySetup`] on the host: its filesystem, `uv` from the inherited `PATH`, and the
+/// synchronizer's output on the launcher's standard error.
+#[derive(Debug, Default)]
+pub struct HostLegacySetup;
+
+impl LegacySetup for HostLegacySetup {
+    fn prepare(
+        &mut self,
+        request: LegacyRequest,
+        env: &LegacyEnv,
+    ) -> Result<ExecRequest, LegacyError> {
+        prepare_launch(
+            request,
+            env,
+            &HostFiles,
+            &mut uv::UvSynchronizer::default(),
+            io::stderr().as_fd(),
+        )
+    }
+}
+
+/// Prepares the legacy CLI through `setup` and replaces the process with it. Returns only on
+/// failure.
+pub fn run_legacy(
+    request: LegacyRequest,
+    env: &LegacyEnv,
+    setup: &mut dyn LegacySetup,
+    process: &mut dyn Process,
+) -> Result<Infallible, LegacyError> {
+    let exec = setup.prepare(request, env)?;
+    let executable = exec.executable.clone();
+    process
+        .replace(exec)
+        .map_err(|source| LegacyError::Replacement { executable, source })
+}
+
+/// Validates the selection, readies the selected source's venv and describes the handoff. The
+/// returned request owns the shared venv lease.
+fn prepare_launch(
+    request: LegacyRequest,
+    env: &LegacyEnv,
+    files: &impl LegacyFiles,
+    synchronizer: &mut impl Synchronizer,
+    output: BorrowedFd<'_>,
+) -> Result<ExecRequest, LegacyError> {
+    check_init_index(&request, &env.cwd)?;
+    let selection = select(&request, &env.cwd, files)?;
+    let destination = venv::Destination::resolve(&selection.selected_cli, &env.inherited)?;
+    let venv = destination.venv.clone();
+    let executable = destination.entrypoint();
+    let lease = match destination.open()?.shared()? {
+        venv::Shared::Warm(lease) => lease,
+        venv::Shared::Stale(lease) => synchronize_stale(
+            lease.release()?,
+            &selection,
+            &venv,
+            env,
+            synchronizer,
+            output,
+        )?
+        .shared()?,
+    };
+    if let TargetKind::Bootstrap { config } = &selection.target.kind {
+        bootstrap::create_config(config)?;
+    }
+    let setup = setup_env(&env.inherited, &selection.invocation_cwd, &env.launch_time);
+    Ok(ExecRequest {
+        executable,
+        args: legacy_args(request.args, request.init_index),
+        cwd: Some(selection.target.cli_dir),
+        env: exec_env(setup, &venv),
+        inherited_fds: vec![lease.into_fd()],
+    })
+}
+
+/// The stale path: synchronizes under the exclusive lease, unless another holder did so while
+/// no lease was held. A failure drops the lease only after the synchronizer has returned.
+fn synchronize_stale(
+    upgrading: venv::Upgrading,
+    selection: &LegacySelection,
+    venv: &Path,
+    env: &LegacyEnv,
+    synchronizer: &mut impl Synchronizer,
+    output: BorrowedFd<'_>,
+) -> Result<venv::Downgrading, LegacyError> {
+    let (exclusive, observed) = upgrading.exclusive()?;
+    if observed == venv::Freshness::Warm {
+        return exclusive.release();
+    }
+    // Located before invalidation, so a missing synchronizer leaves the stamp as it was.
+    let executable = synchronizer.locate(&env.inherited)?;
+    let invalidated = exclusive.invalidate()?;
+    let setup = setup_env(&env.inherited, &selection.invocation_cwd, &env.launch_time);
+    synchronizer.sync(SyncRun {
+        executable: &executable,
+        selected_cli: &selection.selected_cli,
+        cwd: &selection.target.cli_dir,
+        env: sync_env(setup, venv),
+        output,
+    })?;
+    invalidated.publish()?.release()
+}
+
+/// Refuses an `init_index` that does not name an `init` argument.
+fn check_init_index(request: &LegacyRequest, cwd: &Path) -> Result<(), LegacyError> {
+    match request.init_index {
+        Some(index) if request.args.get(index).is_none_or(|token| token != "init") => {
+            Err(LegacyError::Setup {
+                path: cwd.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the init index does not name an `init` argument",
+                ),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The arguments for the legacy CLI: the `init` token becomes `ws init`.
+fn legacy_args(mut args: Vec<OsString>, init_index: Option<usize>) -> Vec<OsString> {
+    if let Some(index) = init_index {
+        args.insert(index, "ws".into());
+    }
+    args
+}
+
+/// Replaces every entry named `key` with at most one holding `value`.
+fn set_variable(env: &mut Vec<(OsString, OsString)>, key: &str, value: Option<OsString>) {
+    env.retain(|(name, _)| name != key);
+    env.extend(value.map(|value| (OsString::from(key), value)));
+}
+
+/// The environment shared by synchronization and the handoff.
+fn setup_env(
+    inherited: &[(OsString, OsString)],
+    invocation_cwd: &Path,
+    launch_time: &OsStr,
+) -> Vec<(OsString, OsString)> {
+    let mut env = inherited.to_vec();
+    set_variable(&mut env, "WINTER_INVOKED_AS", None);
+    let cwd = invocation_cwd.as_os_str().to_os_string();
+    set_variable(&mut env, "WINTER_INVOCATION_CWD", Some(cwd));
+    set_variable(
+        &mut env,
+        "WINTER_LAUNCH_TIME",
+        Some(launch_time.to_os_string()),
+    );
+    env
+}
+
+/// The synchronizer's environment: it must act on the leased venv.
+fn sync_env(mut setup: Vec<(OsString, OsString)>, venv: &Path) -> Vec<(OsString, OsString)> {
+    let venv = venv.as_os_str().to_os_string();
+    set_variable(&mut setup, "UV_PROJECT_ENVIRONMENT", Some(venv));
+    setup
+}
+
+/// The legacy CLI's environment: the venv activated.
+fn exec_env(mut setup: Vec<(OsString, OsString)>, venv: &Path) -> Vec<(OsString, OsString)> {
+    let mut path = venv.join("bin").into_os_string().into_vec();
+    // The first entry is the one a lookup would see. An empty one adds no empty element,
+    // which would put the working directory on `PATH`.
+    if let Some((_, inherited)) = setup.iter().find(|(name, _)| name == "PATH")
+        && !inherited.is_empty()
+    {
+        path.push(b':');
+        path.extend_from_slice(inherited.as_bytes());
+    }
+    set_variable(&mut setup, "PYTHONHOME", None);
+    let venv = venv.as_os_str().to_os_string();
+    set_variable(&mut setup, "VIRTUAL_ENV", Some(venv));
+    set_variable(&mut setup, "PATH", Some(OsString::from_vec(path)));
+    setup
+}
+
 /// What a path names once symlinks are followed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PathKind {
@@ -103,10 +311,6 @@ pub(crate) enum PathKind {
 ///
 /// As with [`ConfigFiles::read`], I/O errors are returned unchanged and only
 /// [`io::ErrorKind::NotFound`] means a path is absent.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no production caller is wired yet")
-)]
 pub(crate) trait LegacyFiles: ConfigFiles {
     fn kind(&self, path: &Path) -> io::Result<PathKind>;
     /// The absolute path with every symlink, `.` and `..` resolved.
@@ -131,10 +335,6 @@ impl LegacyFiles for HostFiles {
 }
 
 /// How the target workspace may be used.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no production caller is wired yet")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TargetKind {
     /// An existing workspace whose configuration enables legacy commands.
@@ -144,10 +344,6 @@ pub(crate) enum TargetKind {
 }
 
 /// The workspace a legacy command acts on.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no production caller is wired yet")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LegacyTarget {
     pub(crate) root: PathBuf,
@@ -157,10 +353,6 @@ pub(crate) struct LegacyTarget {
 }
 
 /// A validated target and implementation, before any setup effect.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no production caller is wired yet")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LegacySelection {
     pub(crate) target: LegacyTarget,
@@ -171,10 +363,6 @@ pub(crate) struct LegacySelection {
 }
 
 /// Selects the target workspace and Python implementation for `request` run from `cwd`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no production caller is wired yet")
-)]
 pub(crate) fn select(
     request: &LegacyRequest,
     cwd: &Path,
@@ -462,6 +650,7 @@ mod fake {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::convert::Infallible;
     use std::fs::{self, Permissions};
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1145,5 +1334,728 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
         }
+    }
+
+    /// Preparation: the order of effects over real trees, with a fake or stubbed synchronizer.
+    mod preparation {
+        use std::fs::File;
+        use std::os::fd::AsRawFd;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant, SystemTime};
+
+        use super::super::uv::stub;
+        use super::super::venv::{Destination, Freshness, Shared};
+        use super::*;
+
+        /// What the fake does to the venv it was asked to synchronize.
+        type Effect = fn(&SyncRun<'_>, &Path) -> Result<(), LegacyError>;
+
+        struct FakeSync {
+            /// Whether the synchronizer cannot be found.
+            missing: bool,
+            locates: usize,
+            syncs: usize,
+            effect: Effect,
+        }
+
+        impl FakeSync {
+            fn new(effect: Effect) -> Self {
+                Self {
+                    missing: false,
+                    locates: 0,
+                    syncs: 0,
+                    effect,
+                }
+            }
+        }
+
+        impl Synchronizer for FakeSync {
+            fn locate(&mut self, _: &[(OsString, OsString)]) -> Result<PathBuf, LegacyError> {
+                self.locates += 1;
+                if self.missing {
+                    return Err(LegacyError::Setup {
+                        path: "uv".into(),
+                        source: io::ErrorKind::NotFound.into(),
+                    });
+                }
+                Ok("/fake/uv".into())
+            }
+
+            fn sync(&mut self, run: SyncRun<'_>) -> Result<(), LegacyError> {
+                self.syncs += 1;
+                let venv = run
+                    .env
+                    .iter()
+                    .find(|(key, _)| key == "UV_PROJECT_ENVIRONMENT")
+                    .map(|(_, value)| PathBuf::from(value))
+                    .expect("the venv is named");
+                (self.effect)(&run, &venv)
+            }
+        }
+
+        fn install(_: &SyncRun<'_>, venv: &Path) -> Result<(), LegacyError> {
+            let entrypoint = venv.join("bin/winter");
+            write(&entrypoint, "#!/bin/sh\n");
+            fs::set_permissions(&entrypoint, Permissions::from_mode(0o700)).unwrap();
+            Ok(())
+        }
+
+        fn fail(_: &SyncRun<'_>, venv: &Path) -> Result<(), LegacyError> {
+            install_partially(venv);
+            Err(LegacyError::Sync {
+                executable: "/fake/uv".into(),
+                status: std::os::unix::process::ExitStatusExt::from_raw(3 << 8),
+            })
+        }
+
+        fn install_partially(venv: &Path) {
+            write(&venv.join("partial"), "");
+        }
+
+        fn env(cwd: &Path, inherited: &[(&str, &Path)]) -> LegacyEnv {
+            LegacyEnv {
+                cwd: cwd.to_path_buf(),
+                inherited: inherited
+                    .iter()
+                    .map(|(key, value)| (OsString::from(key), value.as_os_str().to_os_string()))
+                    .collect(),
+                launch_time: "1700000000.5".into(),
+            }
+        }
+
+        fn launch(
+            request: LegacyRequest,
+            cwd: &Path,
+            synchronizer: &mut FakeSync,
+        ) -> Result<ExecRequest, LegacyError> {
+            let output = File::open("/dev/null").unwrap();
+            prepare_launch(
+                request,
+                &env(cwd, &[]),
+                &HostFiles,
+                synchronizer,
+                output.as_fd(),
+            )
+        }
+
+        fn venv_of(root: &Path) -> PathBuf {
+            root.join(CLI_DIR).join(".venv")
+        }
+
+        fn destination(root: &Path) -> Destination {
+            Destination::resolve(&root.join(CLI_DIR), &[]).unwrap()
+        }
+
+        fn stamp(root: &Path) -> PathBuf {
+            venv_of(root).join(".winter-sync-stamp")
+        }
+
+        fn freshness_of(root: &Path) -> Freshness {
+            match destination(root).open().unwrap().shared().unwrap() {
+                Shared::Warm(_) => Freshness::Warm,
+                Shared::Stale(_) => Freshness::Stale,
+            }
+        }
+
+        /// Leaves the venv of the workspace at `root` synchronized.
+        fn warm(root: &Path) {
+            let mut synchronizer = FakeSync::new(install);
+            launch(ordinary(None), root, &mut synchronizer).unwrap();
+            assert_eq!(synchronizer.syncs, 1);
+        }
+
+        #[test]
+        fn a_refused_selection_changes_nothing_and_never_locates_the_synchronizer() {
+            let _gate = super::super::test_gate::leasing();
+            type Case = (fn(&Path), fn(&LegacyError) -> bool);
+            let cases: [Case; 3] = [
+                (
+                    |ws| fs::remove_file(ws.join(CLI_DIR).join(ENTRY_MODULE)).unwrap(),
+                    |error| matches!(error, LegacyError::InvalidSource { .. }),
+                ),
+                (
+                    |ws| fs::remove_dir_all(ws.join(CLI_DIR)).unwrap(),
+                    |error| matches!(error, LegacyError::MissingCli { .. }),
+                ),
+                (
+                    |ws| fs::write(ws.join(CONFIG_FILE), "").unwrap(),
+                    |error| matches!(error, LegacyError::Disabled { .. }),
+                ),
+            ];
+            for (case, (break_tree, expected)) in cases.into_iter().enumerate() {
+                let (_tree, root) = host_workspace();
+                let ws = root.join("ws");
+                break_tree(&ws);
+                let before = snapshot(&root);
+                let mut synchronizer = FakeSync::new(install);
+                let error = launch(ordinary(None), &ws, &mut synchronizer).unwrap_err();
+                assert!(expected(&error), "case {case}: {error:?}");
+                assert_eq!(synchronizer.locates, 0, "case {case}");
+                assert_eq!(snapshot(&root), before, "case {case}");
+            }
+        }
+
+        #[test]
+        fn an_init_index_that_names_no_init_argument_is_refused_before_any_effect() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let before = snapshot(&root);
+            for index in [0, 1, usize::MAX] {
+                let request = LegacyRequest {
+                    init_index: Some(index),
+                    ..ordinary(None)
+                };
+                let mut synchronizer = FakeSync::new(install);
+                let result = launch(request, &root.join("ws"), &mut synchronizer);
+                assert!(
+                    matches!(&result, Err(LegacyError::Setup { source, .. })
+                        if source.kind() == io::ErrorKind::InvalidInput),
+                    "{index}: {result:?}"
+                );
+                assert_eq!(synchronizer.locates, 0);
+            }
+            assert_eq!(snapshot(&root), before);
+        }
+
+        #[test]
+        fn a_stale_venv_is_synchronized_once_and_a_warm_one_never_locates() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            warm(&ws);
+            assert_eq!(freshness_of(&ws), Freshness::Warm);
+            let mut synchronizer = FakeSync::new(install);
+            launch(ordinary(None), &ws, &mut synchronizer).unwrap();
+            assert_eq!((synchronizer.locates, synchronizer.syncs), (0, 0));
+        }
+
+        #[test]
+        fn the_stale_step_rereads_freshness_under_the_exclusive_lease() {
+            let _gate = super::super::test_gate::leasing();
+            for warmed_meanwhile in [true, false] {
+                let (_tree, root) = host_workspace();
+                let ws = root.join("ws");
+                let selection = select(&ordinary(None), &ws, &HostFiles).unwrap();
+                let Shared::Stale(lease) = destination(&ws).open().unwrap().shared().unwrap()
+                else {
+                    panic!("expected a stale venv");
+                };
+                let upgrading = lease.release().unwrap();
+                if warmed_meanwhile {
+                    warm(&ws);
+                }
+                let output = File::open("/dev/null").unwrap();
+                let mut synchronizer = FakeSync::new(install);
+                synchronize_stale(
+                    upgrading,
+                    &selection,
+                    &venv_of(&ws),
+                    &env(&ws, &[]),
+                    &mut synchronizer,
+                    output.as_fd(),
+                )
+                .unwrap()
+                .shared()
+                .unwrap();
+                let expected = usize::from(!warmed_meanwhile);
+                assert_eq!(
+                    (synchronizer.locates, synchronizer.syncs),
+                    (expected, expected)
+                );
+            }
+        }
+
+        #[track_caller]
+        fn assert_busy_without_synchronizing(ws: &Path) {
+            let mut synchronizer = FakeSync::new(install);
+            let result = launch(ordinary(None), ws, &mut synchronizer);
+            assert!(
+                matches!(&result, Err(LegacyError::Busy { venv }) if *venv == venv_of(ws)),
+                "{result:?}"
+            );
+            assert_eq!((synchronizer.locates, synchronizer.syncs), (0, 0));
+        }
+
+        #[test]
+        fn contention_is_busy_without_touching_the_synchronizer() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            let Shared::Stale(reader) = destination(&ws).open().unwrap().shared().unwrap() else {
+                panic!("expected a stale venv");
+            };
+            // Another reader blocks the upgrade.
+            assert_busy_without_synchronizing(&ws);
+            let (writer, _) = reader.release().unwrap().exclusive().unwrap();
+            // A writer blocks the shared lease.
+            assert_busy_without_synchronizing(&ws);
+            drop(writer);
+        }
+
+        /// A tree whose venv is stale but has a stamp to lose.
+        fn outdated() -> (tempfile::TempDir, PathBuf) {
+            let (tree, root) = host_workspace();
+            let ws = root.join("ws");
+            warm(&ws);
+            fs::remove_file(venv_of(&ws).join("bin/winter")).unwrap();
+            assert!(stamp(&ws).is_file());
+            (tree, ws)
+        }
+
+        #[test]
+        fn a_failed_synchronization_leaves_no_stamp_and_releases_the_lease() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, ws) = outdated();
+            let result = launch(ordinary(None), &ws, &mut FakeSync::new(fail));
+            assert!(
+                matches!(result, Err(LegacyError::Sync { .. })),
+                "{result:?}"
+            );
+            assert!(!stamp(&ws).exists());
+            warm(&ws);
+        }
+
+        #[test]
+        fn a_missing_synchronizer_leaves_the_stamp_as_it_was() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, ws) = outdated();
+            let before = fs::read(stamp(&ws)).unwrap();
+            let mut synchronizer = FakeSync::new(install);
+            synchronizer.missing = true;
+            let result = launch(ordinary(None), &ws, &mut synchronizer);
+            assert!(
+                matches!(&result, Err(LegacyError::Setup { path, .. }) if path == Path::new("uv")),
+                "{result:?}"
+            );
+            assert_eq!(synchronizer.syncs, 0);
+            assert_eq!(fs::read(stamp(&ws)).unwrap(), before);
+        }
+
+        #[test]
+        fn an_entry_point_that_was_never_installed_is_handed_over_to_fail_as_missing() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            for _ in 0..2 {
+                // The synchronization succeeds but installs no entry point.
+                let mut synchronizer = FakeSync::new(|_, venv| {
+                    install_partially(venv);
+                    Ok(())
+                });
+                let exec = launch(ordinary(None), &ws, &mut synchronizer).unwrap();
+                assert_eq!(exec.executable, venv_of(&ws).join("bin/winter"));
+                assert!(!exec.executable.exists());
+                // Still stale, so a repaired project is synchronized again.
+                assert_eq!(synchronizer.syncs, 1);
+            }
+        }
+
+        #[test]
+        fn bootstrap_writes_nothing_unless_the_venv_is_ready() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            fs::remove_dir_all(ws.join(".winter")).unwrap();
+            let result = launch(init(None), &ws, &mut FakeSync::new(fail));
+            assert!(
+                matches!(result, Err(LegacyError::Sync { .. })),
+                "{result:?}"
+            );
+            assert!(!ws.join(".winter").exists());
+
+            let Shared::Stale(reader) = destination(&ws).open().unwrap().shared().unwrap() else {
+                panic!("expected a stale venv");
+            };
+            let (writer, _) = reader.release().unwrap().exclusive().unwrap();
+            let result = launch(init(None), &ws, &mut FakeSync::new(install));
+            assert!(
+                matches!(result, Err(LegacyError::Busy { .. })),
+                "{result:?}"
+            );
+            assert!(!ws.join(".winter").exists());
+            drop(writer);
+        }
+
+        #[test]
+        fn a_failed_invalidation_never_runs_the_synchronizer() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, ws) = outdated();
+            let venv = venv_of(&ws);
+            let before = fs::read(stamp(&ws)).unwrap();
+            fs::set_permissions(&venv, Permissions::from_mode(0o500)).unwrap();
+            // A privileged user bypasses permissions, so there is nothing to observe.
+            let denied = File::create(venv.join("probe")).is_err();
+            let mut synchronizer = FakeSync::new(install);
+            let result = launch(ordinary(None), &ws, &mut synchronizer);
+            fs::set_permissions(&venv, Permissions::from_mode(0o700)).unwrap();
+            if denied {
+                assert!(
+                    matches!(&result, Err(LegacyError::Setup { path, .. }) if *path == stamp(&ws)),
+                    "{result:?}"
+                );
+                assert_eq!(synchronizer.syncs, 0);
+                assert_eq!(fs::read(stamp(&ws)).unwrap(), before);
+            }
+        }
+
+        #[test]
+        fn a_failed_publication_produces_no_request_and_no_stamp() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, ws) = outdated();
+            // A directory where the stamp goes cannot be renamed over.
+            let mut synchronizer = FakeSync::new(|run, venv| {
+                write(&venv.join(".winter-sync-stamp/child"), "");
+                install(run, venv)
+            });
+            let result = launch(ordinary(None), &ws, &mut synchronizer);
+            assert!(
+                matches!(&result, Err(LegacyError::Setup { path, .. }) if *path == stamp(&ws)),
+                "{result:?}"
+            );
+            assert!(!stamp(&ws).is_file());
+        }
+
+        #[test]
+        fn a_venv_that_is_not_warm_at_reacquisition_is_busy() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            // An input newer than the stamp about to be published.
+            let mut synchronizer = FakeSync::new(|run, venv| {
+                let input = run.selected_cli.join("uv.lock");
+                let file = File::create(input).unwrap();
+                file.set_modified(SystemTime::now() + Duration::from_secs(3600))
+                    .unwrap();
+                install(run, venv)
+            });
+            let result = launch(ordinary(None), &ws, &mut synchronizer);
+            assert!(
+                matches!(result, Err(LegacyError::Busy { .. })),
+                "{result:?}"
+            );
+            assert_eq!(synchronizer.syncs, 1);
+        }
+
+        #[test]
+        fn the_request_hands_over_to_the_venv_with_the_shared_lease_held() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            let implementation = root.join("impl");
+            write_source(&implementation);
+            let mut synchronizer = FakeSync::new(|run, venv| {
+                assert!(run.selected_cli.ends_with("impl/tools/winter-cli"));
+                assert!(run.cwd.ends_with("ws/tools/winter-cli"));
+                install(run, venv)
+            });
+            let request = ordinary(Some(&implementation));
+            let exec = launch(request, &ws, &mut synchronizer).unwrap();
+            let venv = venv_of(&implementation);
+            assert_eq!(exec.executable, venv.join("bin/winter"));
+            assert_eq!(exec.args, ["ws"]);
+            assert_eq!(exec.cwd, Some(ws.join(CLI_DIR)));
+            assert_eq!(exec.inherited_fds.len(), 1);
+
+            let probe = File::open(destination(&implementation).lease_file).unwrap();
+            let lock = |mode| {
+                // SAFETY: flock takes no pointers, and `probe` is open.
+                unsafe { libc::flock(probe.as_raw_fd(), mode | libc::LOCK_NB) }
+            };
+            // Shared, not exclusive: other commands can run beside this one.
+            assert_eq!(lock(libc::LOCK_SH), 0);
+            assert_eq!(lock(libc::LOCK_UN), 0);
+            assert_eq!(lock(libc::LOCK_EX), -1);
+            drop(exec);
+            assert_eq!(lock(libc::LOCK_EX), 0);
+        }
+
+        #[test]
+        fn bootstrap_creates_an_empty_config_only_when_absent() {
+            let _gate = super::super::test_gate::leasing();
+            for existing in [None, Some("kept = 1\n")] {
+                let (_tree, root) = host_workspace();
+                let ws = root.join("ws");
+                fs::remove_dir_all(ws.join(".winter")).unwrap();
+                if let Some(content) = existing {
+                    write(&ws.join(CONFIG_FILE), content);
+                }
+                let exec = launch(init(None), &ws, &mut FakeSync::new(install)).unwrap();
+                assert_eq!(exec.args, ["ws", "init"]);
+                assert_eq!(
+                    fs::read_to_string(ws.join(CONFIG_FILE)).unwrap(),
+                    existing.unwrap_or("")
+                );
+                drop(exec);
+                // Bootstrap never opts the workspace in.
+                let result = launch(ordinary(None), &ws, &mut FakeSync::new(install));
+                assert!(
+                    matches!(result, Err(LegacyError::Disabled { .. })),
+                    "{result:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_failed_bootstrap_launch_deletes_nothing() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            write(&ws.join(CONFIG_FILE), "kept = 1\n");
+            let before = snapshot(&ws.join(".winter"));
+            launch(init(None), &ws, &mut FakeSync::new(fail)).unwrap_err();
+            assert_eq!(snapshot(&ws.join(".winter")), before);
+
+            struct Refusing;
+            impl Process for Refusing {
+                fn replace(&mut self, _: ExecRequest) -> io::Result<Infallible> {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            }
+            struct Fake;
+            impl LegacySetup for Fake {
+                fn prepare(
+                    &mut self,
+                    request: LegacyRequest,
+                    env: &LegacyEnv,
+                ) -> Result<ExecRequest, LegacyError> {
+                    launch(request, &env.cwd, &mut FakeSync::new(install))
+                }
+            }
+            fs::remove_dir_all(ws.join(".winter")).unwrap();
+            let error = run_legacy(init(None), &env(&ws, &[]), &mut Fake, &mut Refusing);
+            assert!(
+                matches!(&error, Err(LegacyError::Replacement { executable, .. })
+                    if *executable == venv_of(&ws).join("bin/winter")),
+                "{error:?}"
+            );
+            assert_eq!(fs::read(ws.join(CONFIG_FILE)).unwrap(), b"");
+            assert!(venv_of(&ws).join("bin/winter").is_file());
+        }
+
+        #[test]
+        fn a_bootstrap_write_failure_is_a_setup_error() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            fs::remove_dir_all(ws.join(".winter")).unwrap();
+            write(&ws.join(".winter"), "a file");
+            let result = launch(init(None), &ws, &mut FakeSync::new(install));
+            assert!(
+                matches!(&result, Err(LegacyError::Setup { path, .. })
+                    if *path == ws.join(".winter")),
+                "{result:?}"
+            );
+            assert_eq!(fs::read(ws.join(".winter")).unwrap(), b"a file");
+        }
+
+        const INSTALL_STUB: &str = r#"mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
+printf '#!/bin/sh\n' > "$UV_PROJECT_ENVIRONMENT/bin/winter"
+chmod 700 "$UV_PROJECT_ENVIRONMENT/bin/winter""#;
+
+        #[test]
+        fn a_stub_uv_writes_only_its_source_lockfile_and_cache() {
+            let _gate = super::super::test_gate::spawning();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            let implementation = root.join("impl");
+            write_source(&implementation);
+            let marker = root.join("decoy-ran");
+            let decoys = root.join("decoys");
+            write(&decoys.join("cache/winter/versions/pinned"), "rust cache");
+            write(&decoys.join("config/winter/config.toml"), "default");
+            write(&ws.join(".winterrc"), "pin");
+            let installed = decoys.join("bin/winter");
+            write(
+                &installed,
+                format!("#!/bin/sh\n: > '{}'\n", marker.display()),
+            );
+            fs::set_permissions(&installed, Permissions::from_mode(0o755)).unwrap();
+            let bin = root.join("bin");
+            stub::write(
+                &bin,
+                &format!(
+                    r#"echo locked > "$3/uv.lock"
+mkdir -p "$UV_CACHE_DIR" && echo cached > "$UV_CACHE_DIR/entry"
+{INSTALL_STUB}"#
+                ),
+            );
+            let path = std::env::join_paths([
+                bin.clone(),
+                installed.parent().unwrap().to_path_buf(),
+                "/usr/bin".into(),
+                "/bin".into(),
+            ])
+            .unwrap();
+            let cache = root.join("uv-cache");
+            let env = env(
+                &ws,
+                &[
+                    ("PATH", Path::new(&path)),
+                    ("UV_CACHE_DIR", &cache),
+                    ("XDG_CACHE_HOME", &decoys.join("cache")),
+                    ("XDG_CONFIG_HOME", &decoys.join("config")),
+                ],
+            );
+            let before = (snapshot(&decoys), fs::read(ws.join(".winterrc")).unwrap());
+            HostLegacySetup
+                .prepare(ordinary(Some(&implementation)), &env)
+                .unwrap();
+            let lock = implementation.join(CLI_DIR).join("uv.lock");
+            assert_eq!(fs::read(lock).unwrap(), b"locked\n");
+            assert_eq!(fs::read(cache.join("entry")).unwrap(), b"cached\n");
+            assert_eq!(
+                (snapshot(&decoys), fs::read(ws.join(".winterrc")).unwrap()),
+                before
+            );
+            assert!(!marker.exists());
+        }
+
+        const CHILD_ROOT: &str = "WINTER_TEST_HOST_SETUP_ROOT";
+        const CHILD_PASSED: i32 = 42;
+
+        /// Runs only as the child of the test below, which captures its streams.
+        #[test]
+        fn host_setup_child() {
+            let Some(root) = std::env::var_os(CHILD_ROOT) else {
+                return;
+            };
+            let root = PathBuf::from(root);
+            let ws = root.join("ws");
+            let path = std::env::join_paths([root.join("bin"), "/usr/bin".into(), "/bin".into()]);
+            let env = env(&ws, &[("PATH", Path::new(&path.unwrap()))]);
+            HostLegacySetup.prepare(ordinary(None), &env).unwrap();
+            std::process::exit(CHILD_PASSED);
+        }
+
+        #[test]
+        fn host_setup_sends_both_synchronizer_streams_to_standard_error() {
+            let _gate = super::super::test_gate::spawning();
+            let (_tree, root) = host_workspace();
+            stub::write(
+                &root.join("bin"),
+                &format!("echo from-stub-stdout\necho from-stub-stderr >&2\n{INSTALL_STUB}"),
+            );
+            let stdout = File::create(root.join("stdout")).unwrap();
+            let stderr = File::create(root.join("stderr")).unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", &format!("{module}::host_setup_child")])
+                .arg("--test-threads=1")
+                .env_clear()
+                .env(CHILD_ROOT, &root)
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr);
+            let mut child = command.spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("the child did not exit");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let read = |name| fs::read_to_string(root.join(name)).unwrap();
+            let (stdout, stderr) = (read("stdout"), read("stderr"));
+            assert_eq!(status.code(), Some(CHILD_PASSED), "{stdout}{stderr}");
+            for line in ["from-stub-stdout", "from-stub-stderr"] {
+                assert!(stderr.contains(line), "{stderr}");
+            }
+            assert!(!stdout.contains("from-stub"), "{stdout}");
+        }
+    }
+
+    fn entries(pairs: &[(&[u8], &[u8])]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(key, value)| {
+                (
+                    OsString::from_vec(key.to_vec()),
+                    OsString::from_vec(value.to_vec()),
+                )
+            })
+            .collect()
+    }
+
+    fn sorted(mut env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+        env.sort();
+        env
+    }
+
+    #[test]
+    fn handoff_environments_by_value() {
+        let inherited = entries(&[
+            (b"KEEP\xfd", b"\xff"),
+            (b"WINTER_INVOKED_AS", b"a"),
+            (b"WINTER_INVOKED_AS", b"b"),
+            (b"WINTER_INVOCATION_CWD", b"/stale"),
+            (b"WINTER_LAUNCH_TIME", b"1"),
+            (b"WINTER_LAUNCH_TIME", b"2"),
+            (b"PYTHONHOME", b"/python"),
+            (b"UV_CACHE_DIR", b"/cache"),
+            (b"UV_PROJECT_ENVIRONMENT", b"relative"),
+            (b"VIRTUAL_ENV", b"/other"),
+            (b"PATH", b"/a:/b"),
+        ]);
+        let setup = setup_env(&inherited, Path::new("/from"), OsStr::new("99.5"));
+        let kept: [(&[u8], &[u8]); 6] = [
+            (b"KEEP\xfd", b"\xff"),
+            (b"UV_CACHE_DIR", b"/cache"),
+            (b"WINTER_INVOCATION_CWD", b"/from"),
+            (b"WINTER_LAUNCH_TIME", b"99.5"),
+            (b"PYTHONHOME", b"/python"),
+            (b"PATH", b"/a:/b"),
+        ];
+        let mut expected = entries(&kept);
+        expected.extend(entries(&[
+            (b"UV_PROJECT_ENVIRONMENT", b"relative"),
+            (b"VIRTUAL_ENV", b"/other"),
+        ]));
+        assert_eq!(sorted(setup.clone()), sorted(expected));
+
+        let venv = Path::new("/venv");
+        let mut expected = entries(&kept);
+        expected.extend(entries(&[
+            (b"UV_PROJECT_ENVIRONMENT", b"/venv"),
+            (b"VIRTUAL_ENV", b"/other"),
+        ]));
+        assert_eq!(sorted(sync_env(setup.clone(), venv)), sorted(expected));
+
+        let expected = entries(&[
+            (b"KEEP\xfd", b"\xff"),
+            (b"UV_CACHE_DIR", b"/cache"),
+            (b"UV_PROJECT_ENVIRONMENT", b"relative"),
+            (b"WINTER_INVOCATION_CWD", b"/from"),
+            (b"WINTER_LAUNCH_TIME", b"99.5"),
+            (b"VIRTUAL_ENV", b"/venv"),
+            (b"PATH", b"/venv/bin:/a:/b"),
+        ]);
+        assert_eq!(sorted(exec_env(setup, venv)), sorted(expected));
+
+        for absent in [entries(&[]), entries(&[(b"PATH", b"")])] {
+            let expected = entries(&[(b"VIRTUAL_ENV", b"/venv"), (b"PATH", b"/venv/bin")]);
+            assert_eq!(sorted(exec_env(absent, venv)), sorted(expected));
+        }
+    }
+
+    #[test]
+    fn only_the_init_token_is_rewritten() {
+        let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        let ordinary = args(&["--verbose", "ws", "init"]);
+        assert_eq!(legacy_args(ordinary.clone(), None), ordinary);
+        assert_eq!(
+            legacy_args(args(&["init", "--json"]), Some(0)),
+            args(&["ws", "init", "--json"])
+        );
+        // A source override is already gone from the arguments, so the index is all there is.
+        assert_eq!(
+            legacy_args(args(&["-v", "init", "init"]), Some(1)),
+            args(&["-v", "ws", "init", "init"])
+        );
     }
 }

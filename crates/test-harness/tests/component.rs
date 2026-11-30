@@ -891,3 +891,143 @@ mod sample {
         }
     }
 }
+
+mod legacy_launch {
+    use std::fs;
+
+    use winter_platform::{
+        HostLegacySetup, LegacyEnv, LegacyError, legacy_failure_reply, run_legacy,
+    };
+
+    use super::*;
+    use winter_test_harness::write_script;
+
+    /// Records the request, drops it as a failed replacement does and fails with `errno`.
+    struct Failing {
+        errno: i32,
+        seen: Vec<Seen>,
+    }
+
+    /// Everything about a request but its descriptors, which are only counted.
+    struct Seen {
+        executable: PathBuf,
+        args: Vec<OsString>,
+        cwd: Option<PathBuf>,
+        env: Vec<(OsString, OsString)>,
+        inherited_fds: usize,
+    }
+
+    impl Process for Failing {
+        fn replace(&mut self, request: ExecRequest) -> io::Result<Infallible> {
+            self.seen.push(Seen {
+                executable: request.executable,
+                args: request.args,
+                cwd: request.cwd,
+                env: request.env,
+                inherited_fds: request.inherited_fds.len(),
+            });
+            Err(io::Error::from_raw_os_error(self.errno))
+        }
+    }
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    /// Whether nobody holds the lease on `lease_file`.
+    fn lease_is_free(lease_file: &Path) -> bool {
+        let file = fs::File::open(lease_file).unwrap();
+        // SAFETY: flock takes no pointers, and `file` is open.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    #[test]
+    fn a_stale_workspace_is_synchronized_once_and_handed_to_the_process_port() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tree.path()).unwrap();
+        let ws = root.join("ws");
+        let cli = ws.join("tools/winter-cli");
+        write(
+            &cli.join("pyproject.toml"),
+            "[project]\nname = \"winter-cli\"\n[project.scripts]\nwinter = \"winter_cli.cli:cli\"\n",
+        );
+        write(&cli.join("src/winter_cli/cli.py"), "");
+        write(
+            &ws.join(".winter/config.toml"),
+            "enable-legacy-winter = true\n",
+        );
+        let bin = root.join("bin");
+        write_script(
+            &bin.join("uv"),
+            r#"echo run >> "$RUNS"
+mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
+printf '#!/bin/sh\n' > "$UV_PROJECT_ENVIRONMENT/bin/winter"
+chmod 700 "$UV_PROJECT_ENVIRONMENT/bin/winter""#,
+        )
+        .unwrap();
+        let marker = root.join("decoy-ran");
+        let decoy = format!(": > '{}'", marker.display());
+        write_script(&bin.join("winter"), &decoy).unwrap();
+        write_script(&ws.join("winter"), &decoy).unwrap();
+
+        let runs = root.join("runs");
+        let path = std::env::join_paths([bin.clone(), "/usr/bin".into(), "/bin".into()]).unwrap();
+        let env = LegacyEnv {
+            cwd: ws.clone(),
+            inherited: vec![
+                ("PATH".into(), path.clone()),
+                ("RUNS".into(), runs.clone().into()),
+                ("PYTHONHOME".into(), "/python".into()),
+                ("WINTER_INVOKED_AS".into(), "winter".into()),
+            ],
+            launch_time: "1700000000".into(),
+        };
+        let request = LegacyRequest {
+            args: vec!["--verbose".into(), "init".into(), "--json".into()],
+            source_override: None,
+            init_index: Some(1),
+        };
+        let venv = cli.join(".venv");
+        let mut venv_path = venv.join("bin").into_os_string();
+        venv_path.push(":");
+        venv_path.push(&path);
+        let mut expected: Vec<(OsString, OsString)> = vec![
+            ("PATH".into(), venv_path),
+            ("RUNS".into(), runs.clone().into()),
+            ("VIRTUAL_ENV".into(), venv.clone().into()),
+            ("WINTER_INVOCATION_CWD".into(), ws.clone().into()),
+            ("WINTER_LAUNCH_TIME".into(), "1700000000".into()),
+        ];
+        expected.sort();
+
+        for (errno, exit_code) in [(libc::ENOENT, 127), (libc::EACCES, 126)] {
+            let mut process = Failing {
+                errno,
+                seen: Vec::new(),
+            };
+            let error =
+                run_legacy(request.clone(), &env, &mut HostLegacySetup, &mut process).unwrap_err();
+            let [seen] = &process.seen[..] else {
+                panic!("expected one replacement, and no retry");
+            };
+            assert_eq!(seen.executable, venv.join("bin/winter"));
+            assert_eq!(seen.args, ["--verbose", "ws", "init", "--json"]);
+            assert_eq!(seen.cwd.as_ref(), Some(&cli));
+            let mut inherited = seen.env.clone();
+            inherited.sort();
+            assert_eq!(inherited, expected);
+            assert_eq!(seen.inherited_fds, 1);
+            assert!(
+                matches!(&error, LegacyError::Replacement { executable, .. }
+                    if *executable == venv.join("bin/winter")),
+                "{error:?}"
+            );
+            assert_eq!(legacy_failure_reply(error).exit_code, exit_code);
+            assert!(lease_is_free(&cli.join(".venv.winter-launch.lock")));
+        }
+        // The second launch found the venv warm.
+        assert_eq!(fs::read_to_string(runs).unwrap(), "run\n");
+        assert!(!marker.exists());
+    }
+}

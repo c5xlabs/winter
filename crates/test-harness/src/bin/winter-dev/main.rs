@@ -1063,9 +1063,10 @@ mod tests {
         let proxy = fixture.path().join("cargo-proxy");
         let ready = fixture.path().join("ready");
         let escaped = fixture.path().join("escaped");
+        // The ids are renamed into place, so the file never exists with partial content.
         executable(
             &proxy,
-            "#!/bin/sh\n(/bin/sleep 1; printf escaped > \"$ESCAPED\") &\nprintf '%s %s' \"$$\" \"$!\" > \"$READY\"\nwait\n",
+            "#!/bin/sh\n(/bin/sleep 1; printf escaped > \"$ESCAPED\") &\nprintf '%s %s' \"$$\" \"$!\" > \"$READY.partial\"\n/bin/mv \"$READY.partial\" \"$READY\"\nwait\n",
         );
         let cancel = AtomicBool::new(false);
         let meta = metadata(&root(), Configuration::Development, &cancel).unwrap();
