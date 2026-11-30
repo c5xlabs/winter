@@ -4,6 +4,8 @@ use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 
+use crate::selection::{ConfigFiles, Search, Version};
+
 /// A component the launcher dispatches to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -13,20 +15,6 @@ pub enum Role {
     Hub,
     /// Group `runner`, executable `winter-runner`.
     Runner,
-}
-
-/// An exact release version, such as `1.4.0` or `2.0.0-rc.1`; never a range or an alias.
-///
-/// The grammar is `MAJOR.MINOR.PATCH[-PRERELEASE]`, numeric parts without leading zeros and
-/// `PRERELEASE` in `[0-9A-Za-z.-]`. Only a validating constructor may create one, because a
-/// version becomes a path component.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Version(String);
-
-impl Version {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 /// Where a version selection came from.
@@ -91,4 +79,36 @@ pub enum DispatchError {
         executable: PathBuf,
         source: io::Error,
     },
+}
+
+/// Selects the exact version of `role`: for [`Role::Workspace`] the nearest pin, then the
+/// merged ancestor `.winterrc` files, then the user default.
+///
+/// Reads only through `files`, from `env.cwd`, its ancestors and `env.config_home`.
+pub fn resolve(
+    role: Role,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+) -> Result<Selection, DispatchError> {
+    let select = |version: Version, source: SelectionSource| Selection {
+        role,
+        version,
+        source,
+    };
+    let mut search = Search::new(files);
+    if role == Role::Workspace
+        && let Some((version, file)) = search.pin(&env.cwd)?
+    {
+        return Ok(select(version, SelectionSource::Pin { file }));
+    }
+    if let Some((version, file)) = search.directory(&env.cwd, role)? {
+        return Ok(select(version, SelectionSource::Directory { file }));
+    }
+    if let Some((version, file)) = search.user_default(&env.config_home, role)? {
+        return Ok(select(version, SelectionSource::UserDefault { file }));
+    }
+    Err(DispatchError::NoSelection {
+        role,
+        searched: search.into_searched(),
+    })
 }
