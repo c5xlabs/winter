@@ -161,7 +161,7 @@ impl Destination {
         }))
     }
 
-    fn entrypoint(&self) -> PathBuf {
+    pub(super) fn entrypoint(&self) -> PathBuf {
         self.venv.join(ENTRYPOINT)
     }
 
@@ -300,6 +300,10 @@ struct Handle {
 
 impl Handle {
     fn flock(&self, operation: libc::c_int) -> io::Result<()> {
+        #[cfg(test)]
+        let _settled = super::SPAWNING
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: flock takes no pointers, and the descriptor is open and owned by `self`.
         if unsafe { libc::flock(self.fd.as_raw_fd(), operation) } == -1 {
             return Err(io::Error::last_os_error());
@@ -1153,7 +1157,8 @@ mod tests {
     fn closed_standard_streams_stay_closed() {
         let tree = Tree::warm();
         let module = module_path!().split_once("::").unwrap().1;
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", &format!("{module}::closed_streams_child")])
             .arg("--test-threads=1")
             .env_clear()
@@ -1161,9 +1166,9 @@ mod tests {
             .current_dir(&tree.root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        let _alone = super::super::spawning();
+        let mut child = command.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {

@@ -1,12 +1,14 @@
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::dispatch::{DispatchError, DispatchRequest, HANDOFF, Role, Selection};
-use crate::legacy::LegacyRequest;
+use crate::legacy::{LegacyError, LegacyRequest};
 #[cfg(feature = "dev-sample")]
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
 
@@ -389,6 +391,44 @@ pub fn dispatch_failure_reply(error: DispatchError) -> Reply {
     }
 }
 
+/// Renders the reply for a failed legacy launch. Every line names the legacy workspace.
+///
+/// A synchronizer killed by a signal exits 128 plus its number; a caller that re-raises the
+/// signal instead reads it from the error before rendering.
+pub fn legacy_failure_reply(error: LegacyError) -> Reply {
+    let mut detail = error.to_string();
+    let exit_code = match &error {
+        LegacyError::Disabled { .. } => 2,
+        LegacyError::NoWorkspace
+        | LegacyError::MissingCli { .. }
+        | LegacyError::InvalidSource { .. } => 1,
+        LegacyError::InvalidConfig { .. } | LegacyError::Setup { .. } => 126,
+        LegacyError::Busy { .. } => {
+            detail.push_str("; retry after the active command or setup finishes");
+            1
+        }
+        LegacyError::Sync { status, .. } => status
+            .code()
+            .or_else(|| status.signal().map(|signal| 128 + signal))
+            .and_then(|code| u8::try_from(code).ok())
+            .unwrap_or(1),
+        LegacyError::Replacement { source, .. } => match source.kind() {
+            io::ErrorKind::NotFound => 127,
+            _ => 126,
+        },
+    };
+    let stderr: String = detail
+        .trim_end()
+        .lines()
+        .map(|line| format!("winter: cannot run legacy workspace: {line}\n"))
+        .collect();
+    Reply {
+        stdout: Vec::new(),
+        stderr: stderr.into_bytes(),
+        exit_code,
+    }
+}
+
 /// Renders the reply for a usage error.
 pub fn usage_reply(error: UsageError) -> Reply {
     Reply {
@@ -402,6 +442,7 @@ pub fn usage_reply(error: UsageError) -> Reply {
 #[allow(irrefutable_let_patterns)] // production has a single request variant
 mod tests {
     use std::os::unix::ffi::OsStringExt;
+    use std::process::ExitStatus;
 
     use super::*;
     use crate::dispatch::SelectionSource;
@@ -1083,6 +1124,97 @@ mod tests {
             assert!(text.starts_with(prefix), "{text}");
             assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
             for part in body {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_failures_render_their_path_cause_and_exit_code() {
+        let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "denied-cause");
+        let sync = |raw| LegacyError::Sync {
+            executable: "/bin/uv".into(),
+            status: ExitStatus::from_raw(raw),
+        };
+        let replacement = |errno| LegacyError::Replacement {
+            executable: "/venv/bin/winter".into(),
+            source: io::Error::from_raw_os_error(errno),
+        };
+        let cases: [(LegacyError, u8, &[&str]); 12] = [
+            (LegacyError::NoWorkspace, 1, &["no workspace found"]),
+            (
+                LegacyError::Disabled {
+                    file: "/ws/config.toml".into(),
+                },
+                2,
+                &["/ws/config.toml", "enable-legacy-winter = true"],
+            ),
+            (
+                LegacyError::MissingCli {
+                    dir: "/ws/cli".into(),
+                },
+                1,
+                &["missing legacy CLI directory /ws/cli"],
+            ),
+            (
+                LegacyError::InvalidSource {
+                    path: "/src".into(),
+                    reason: "bad-source".into(),
+                },
+                1,
+                &["/src", "bad-source"],
+            ),
+            (
+                LegacyError::InvalidConfig {
+                    file: "/ws/config.toml".into(),
+                    reason: "first line\nsecond line\n".into(),
+                },
+                126,
+                &["/ws/config.toml", "first line", "second line"],
+            ),
+            (
+                LegacyError::Setup {
+                    path: "/venv".into(),
+                    source: denied(),
+                },
+                126,
+                &["/venv", "denied-cause"],
+            ),
+            (
+                LegacyError::Busy {
+                    venv: "/venv".into(),
+                },
+                1,
+                &["/venv", "retry after the active command or setup finishes"],
+            ),
+            // A raw wait status: an exit code is in the high byte, a signal in the low one.
+            (sync(3 << 8), 3, &["/bin/uv", "exit status: 3"]),
+            (sync(libc::SIGINT), 130, &["/bin/uv", "signal: 2"]),
+            (sync(libc::SIGTERM), 143, &["/bin/uv", "signal: 15"]),
+            (
+                replacement(libc::ENOENT),
+                127,
+                &["/venv/bin/winter", "os error 2"],
+            ),
+            (
+                replacement(libc::EACCES),
+                126,
+                &["/venv/bin/winter", "os error 13"],
+            ),
+        ];
+        for (error, exit_code, wanted) in cases {
+            let reply = legacy_failure_reply(error);
+            let text = String::from_utf8(reply.stderr).unwrap();
+            assert_eq!(reply.exit_code, exit_code, "{text}");
+            assert!(reply.stdout.is_empty());
+            assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
+            for line in text.lines() {
+                assert!(
+                    line.starts_with("winter: cannot run legacy workspace: "),
+                    "{text}"
+                );
+            }
+            for part in wanted {
                 assert!(text.contains(part), "{part}: {text}");
             }
         }

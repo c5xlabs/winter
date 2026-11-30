@@ -75,6 +75,8 @@ impl Synchronizer for UvSynchronizer {
             source,
         };
         let signals = Signals::catch().map_err(setup)?;
+        #[cfg(test)]
+        let _alone = super::spawning();
         let outcome = spawn(run).and_then(|mut child| supervise(&mut child, self.grace));
         // A launcher told to terminate must not treat the synchronization as complete, even
         // when uv exited successfully.
@@ -272,7 +274,11 @@ pub(super) mod stub {
         // Another test's fork can briefly hold the descriptor that wrote the script.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match Command::new(&path).arg("--probe").status() {
+            let status = {
+                let _alone = super::super::spawning();
+                Command::new(&path).arg("--probe").status()
+            };
+            match status {
                 Ok(status) => {
                     assert!(status.success());
                     return path;
@@ -591,16 +597,17 @@ while [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done"#;
         let log = scratch.root.join("child-log");
         let output = File::create(&log).unwrap();
         let module = module_path!().split_once("::").unwrap().1;
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", &format!("{module}::signal_child"), "--nocapture"])
             .arg("--test-threads=1")
             .env_clear()
             .env(CHILD_CASE, case)
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap();
+            .stderr(output);
+        let _alone = super::super::spawning();
+        let mut child = command.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {

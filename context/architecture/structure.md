@@ -19,8 +19,9 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 - `lib.rs` is the facade. It re-exports each public item explicitly; it has no glob exports.
 - `cli.rs`, `process.rs`, `dispatch.rs`, `selection.rs`, `legacy.rs` and `sample.rs` are private modules. Only
   `sample.rs` is limited to the `dev-sample` feature.
-- `legacy/venv.rs` is a private child of `legacy.rs`. It holds the filesystem adapter for the legacy venv lease and sync
-  stamp.
+- `legacy.rs` has three private children, each holding one adapter's effects. `legacy/venv.rs` owns the legacy venv
+  lease and sync stamp on the filesystem. `legacy/uv.rs` owns the uv synchronizer: the `PATH` lookup, the child process
+  and the termination signals it forwards. `legacy/bootstrap.rs` owns the write of an absent workspace configuration.
 
 ## Wiring and configurations
 
@@ -35,7 +36,9 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   `sample` tail to clap.
 - `cli.rs::classify` routes native tokens to a `Route` (foundation, component or legacy) and leaves each route's tail
   unread. The executable calls `parse`, not `classify`.
-- The platform returns `Reply`, `UsageError` or `LaunchError` values and never writes a stream.
+- The platform returns `Reply`, `UsageError`, `LaunchError` or `LegacyError` values and never writes a stream. For
+  legacy setup it points the synchronizer child's two output streams at the launcher's stderr; the platform itself
+  writes nothing there.
 - `crates/cli/src/main.rs` alone writes stdout and stderr and maps exit codes: 0 for success, 1 on a stream failure, 2
   on a usage error.
 - `CliIdentity.version` comes from `winter-cli`'s `CARGO_PKG_VERSION`. It never comes from platform metadata, argv[0] or
