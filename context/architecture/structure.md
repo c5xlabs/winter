@@ -17,8 +17,10 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 ## `winter-platform` modules
 
 - `lib.rs` is the facade. It re-exports each public item explicitly; it has no glob exports.
-- `cli.rs`, `process.rs`, `dispatch.rs`, `selection.rs`, `legacy.rs` and `sample.rs` are private modules. Only
-  `sample.rs` is limited to the `dev-sample` feature.
+- `cli.rs`, `process.rs`, `dispatch.rs`, `selection.rs`, `legacy.rs`, `exec_image.rs` and `sample.rs` are private
+  modules. Only `sample.rs` is limited to the `dev-sample` feature.
+- `exec_image.rs` owns the argument and environment image for a direct `execve`, which the process adapter and the uv
+  synchronizer share.
 - `legacy.rs` has three private children, each holding one adapter's effects. `legacy/venv.rs` owns the legacy venv
   lease and sync stamp on the filesystem. `legacy/uv.rs` owns the uv synchronizer: the `PATH` lookup, the child process
   and the termination signals it forwards. `legacy/bootstrap.rs` owns the write of an absent workspace configuration.

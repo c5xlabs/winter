@@ -7,6 +7,8 @@ use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
+use crate::exec_image::{ExecImage, cstring};
+
 /// A request to replace the current process image.
 #[derive(Debug)]
 pub struct ExecRequest {
@@ -38,61 +40,25 @@ pub trait Process {
 #[derive(Debug, Default)]
 pub struct UnixProcess;
 
-/// Owned, NUL-free storage for `chdir` and `execve` arguments.
-pub(crate) struct ExecStorage {
-    pub(crate) executable: CString,
-    pub(crate) argv: Vec<CString>,
-    pub(crate) envp: Vec<CString>,
+/// Owned, NUL-free storage for `chdir` and `execve`.
+struct ExecStorage {
+    image: ExecImage,
     cwd: Option<CString>,
 }
 
-fn cstring(bytes: Vec<u8>) -> io::Result<CString> {
-    CString::new(bytes).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "executable, arguments, environment and working directory must not contain NUL bytes",
-        )
-    })
-}
-
 impl ExecStorage {
-    pub(crate) fn new(
+    fn new(
         executable: PathBuf,
         args: Vec<OsString>,
         env: Vec<(OsString, OsString)>,
         cwd: Option<PathBuf>,
     ) -> io::Result<Self> {
-        let path = executable.into_os_string().into_vec();
-        let mut argv = vec![cstring(path.clone())?];
-        for arg in args {
-            argv.push(cstring(arg.into_vec())?);
-        }
-        let mut envp = Vec::with_capacity(env.len());
-        for (key, value) in env {
-            let mut entry = key.into_vec();
-            entry.push(b'=');
-            entry.extend(value.into_vec());
-            envp.push(cstring(entry)?);
-        }
+        let image = ExecImage::new(executable, args, env)?;
         let cwd = cwd
             .map(|dir| cstring(dir.into_os_string().into_vec()))
             .transpose()?;
-        Ok(Self {
-            executable: cstring(path)?,
-            argv,
-            envp,
-            cwd,
-        })
+        Ok(Self { image, cwd })
     }
-}
-
-/// A NULL-terminated vector over `items`, valid while they are.
-pub(crate) fn pointers(items: &[CString]) -> Vec<*const libc::c_char> {
-    items
-        .iter()
-        .map(|item| item.as_ptr())
-        .chain(std::iter::once(std::ptr::null()))
-        .collect()
 }
 
 /// Rejects a standard stream among the owned descriptors, releasing it without closing it.
@@ -137,8 +103,6 @@ impl Process for UnixProcess {
         let inherited_fds = refuse_standard_streams(inherited_fds)?;
         // All validation precedes the first effect on the process.
         let storage = ExecStorage::new(executable, args, env, cwd)?;
-        let argv = pointers(&storage.argv);
-        let envp = pointers(&storage.envp);
         if let Some(cwd) = &storage.cwd {
             // SAFETY: a NUL-terminated path that outlives the call.
             if unsafe { libc::chdir(cwd.as_ptr()) } == -1 {
@@ -151,14 +115,12 @@ impl Process for UnixProcess {
         // The Rust runtime ignores SIGPIPE and ignored dispositions survive execve, so the new
         // image would inherit it. Reset to default for the handoff and restore on failure so
         // the launcher's failure reply still sees EPIPE rather than dying by signal.
-        // SAFETY: plain libc calls on storage that outlives them; NULL-terminated vectors.
-        unsafe {
-            let previous = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-            libc::execve(storage.executable.as_ptr(), argv.as_ptr(), envp.as_ptr());
-            let error = io::Error::last_os_error();
-            libc::signal(libc::SIGPIPE, previous);
-            Err(error)
-        }
+        // SAFETY: setting the default disposition installs no handler.
+        let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        let error = storage.image.exec();
+        // SAFETY: restoring the disposition just read.
+        unsafe { libc::signal(libc::SIGPIPE, previous) };
+        Err(error)
     }
 }
 
@@ -191,54 +153,12 @@ mod tests {
         ExecStorage::new(request.executable, request.args, request.env, request.cwd)
     }
 
-    fn text(items: &[CString]) -> Vec<Vec<u8>> {
-        items.iter().map(|c| c.as_bytes().to_vec()).collect()
-    }
-
     #[test]
-    fn argv_is_executable_then_exact_args() {
-        let args = vec![
-            os(b"inspect"),
-            os(b""),
-            os(b"--"),
-            os(b"\xff\xfe"),
-            os(b"a b"),
-        ];
-        let s = storage(request(args)).unwrap();
-        assert_eq!(s.executable.as_bytes(), b"/opt/s \xff/sample");
-        assert_eq!(
-            text(&s.argv),
-            vec![
-                b"/opt/s \xff/sample".to_vec(),
-                b"inspect".to_vec(),
-                b"".to_vec(),
-                b"--".to_vec(),
-                b"\xff\xfe".to_vec(),
-                b"a b".to_vec()
-            ]
-        );
-        assert!(s.cwd.is_none());
-    }
-
-    #[test]
-    fn environment_and_cwd_are_exactly_the_requests() {
+    fn the_working_directory_is_exactly_the_requests() {
+        assert!(storage(request(vec![])).unwrap().cwd.is_none());
         let mut r = request(vec![]);
-        r.env = vec![
-            (os(b"WINTER_DEV_SAMPLE_PATH"), os(b"/x")),
-            (os(b"KEEP\xfd"), os(b"\xff=\xfe")),
-            (os(b"EMPTY"), os(b"")),
-        ];
         r.cwd = Some(path(b"/tmp/\xff"));
-        let s = storage(r).unwrap();
-        assert_eq!(
-            text(&s.envp),
-            vec![
-                b"WINTER_DEV_SAMPLE_PATH=/x".to_vec(),
-                b"KEEP\xfd=\xff=\xfe".to_vec(),
-                b"EMPTY=".to_vec()
-            ]
-        );
-        assert_eq!(s.cwd.unwrap().as_bytes(), b"/tmp/\xff");
+        assert_eq!(storage(r).unwrap().cwd.unwrap().as_bytes(), b"/tmp/\xff");
     }
 
     fn nul_requests() -> Vec<ExecRequest> {

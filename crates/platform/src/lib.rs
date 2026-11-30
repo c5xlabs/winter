@@ -29,6 +29,7 @@
 
 mod cli;
 mod dispatch;
+mod exec_image;
 mod legacy;
 mod process;
 #[cfg(feature = "dev-sample")]

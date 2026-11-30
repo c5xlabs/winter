@@ -11,7 +11,7 @@
 //! Unlocked -shared-> Warm  (into_fd: the descriptor to keep across exec)
 //!                 -> Stale -release-> Upgrading -exclusive-> Exclusive
 //! Exclusive -invalidate-> Invalidated -publish-> Exclusive
-//! Exclusive -release-> Downgrading -shared-> Warm, or Busy when no longer warm
+//! Exclusive -release-> Downgrading -shared-> Warm, or Busy when changed while unlocked
 //! ```
 
 use std::collections::VecDeque;
@@ -99,12 +99,16 @@ pub(super) enum Freshness {
     Stale,
 }
 
-fn freshness(facts: &Facts) -> Freshness {
-    let current = facts.stamp.as_ref().is_some_and(|stamp| {
+/// Whether the stamp records this source and no dependency input is newer than it.
+fn stamp_current(facts: &Facts) -> bool {
+    facts.stamp.as_ref().is_some_and(|stamp| {
         decode_stamp(&stamp.bytes).is_some_and(|recorded| recorded == facts.source_id)
             && facts.inputs.iter().all(|input| *input <= stamp.modified)
-    });
-    if facts.entrypoint_executable && current {
+    })
+}
+
+fn freshness(facts: &Facts) -> Freshness {
+    if facts.entrypoint_executable && stamp_current(facts) {
         Freshness::Warm
     } else {
         Freshness::Stale
@@ -300,10 +304,6 @@ struct Handle {
 
 impl Handle {
     fn flock(&self, operation: libc::c_int) -> io::Result<()> {
-        #[cfg(test)]
-        let _settled = super::SPAWNING
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: flock takes no pointers, and the descriptor is open and owned by `self`.
         if unsafe { libc::flock(self.fd.as_raw_fd(), operation) } == -1 {
             return Err(io::Error::last_os_error());
@@ -311,8 +311,8 @@ impl Handle {
         Ok(())
     }
 
-    /// Takes a lock without waiting, then observes freshness under it.
-    fn lock(&self, mode: libc::c_int) -> Result<Freshness, LegacyError> {
+    /// Takes a lock without waiting, then observes the venv under it.
+    fn lock(&self, mode: libc::c_int) -> Result<Facts, LegacyError> {
         self.flock(mode | libc::LOCK_NB).map_err(|error| {
             if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 self.busy()
@@ -320,7 +320,7 @@ impl Handle {
                 setup(&self.destination.lease_file, error)
             }
         })?;
-        Ok(freshness(&self.destination.observe()?))
+        self.destination.observe()
     }
 
     fn unlock(&self) -> Result<(), LegacyError> {
@@ -346,7 +346,8 @@ pub(super) enum Shared {
     Stale(Stale),
 }
 
-/// A shared lease on a venv that was warm when it was taken.
+/// A shared lease on a venv to hand over: warm when it was taken, or unchanged since the
+/// exclusive holder left it.
 #[derive(Debug)]
 pub(super) struct Warm(Handle);
 
@@ -369,11 +370,15 @@ pub(super) struct Invalidated(Handle);
 
 /// Released from exclusive, on the way back to shared.
 #[derive(Debug)]
-pub(super) struct Downgrading(Handle);
+pub(super) struct Downgrading {
+    handle: Handle,
+    /// Whether the entry point could run when the exclusive lease was let go.
+    entrypoint_executable: bool,
+}
 
 impl Unlocked {
     pub(super) fn shared(self) -> Result<Shared, LegacyError> {
-        Ok(match self.0.lock(libc::LOCK_SH)? {
+        Ok(match freshness(&self.0.lock(libc::LOCK_SH)?) {
             Freshness::Warm => Shared::Warm(Warm(self.0)),
             Freshness::Stale => Shared::Stale(Stale(self.0)),
         })
@@ -397,7 +402,7 @@ impl Stale {
 impl Upgrading {
     /// A warm result means another holder synchronized this source in the meantime.
     pub(super) fn exclusive(self) -> Result<(Exclusive, Freshness), LegacyError> {
-        let observed = self.0.lock(libc::LOCK_EX)?;
+        let observed = freshness(&self.0.lock(libc::LOCK_EX)?);
         Ok((Exclusive(self.0), observed))
     }
 }
@@ -417,8 +422,12 @@ impl Exclusive {
     }
 
     pub(super) fn release(self) -> Result<Downgrading, LegacyError> {
+        let entrypoint_executable = self.0.destination.observe()?.entrypoint_executable;
         self.0.unlock()?;
-        Ok(Downgrading(self.0))
+        Ok(Downgrading {
+            handle: self.0,
+            entrypoint_executable,
+        })
     }
 }
 
@@ -458,11 +467,16 @@ fn temporary_stamp(venv: &Path) -> Result<(PathBuf, File), LegacyError> {
 }
 
 impl Downgrading {
-    /// A venv that is no longer warm changed while unlocked, which is `Busy`.
+    /// A stamp that is no longer current, or an entry point that appeared or disappeared,
+    /// means the venv changed while unlocked, which is `Busy`. An entry point the
+    /// synchronization never installed is no change: executing it reports it as missing.
     pub(super) fn shared(self) -> Result<Warm, LegacyError> {
-        match self.0.lock(libc::LOCK_SH)? {
-            Freshness::Warm => Ok(Warm(self.0)),
-            Freshness::Stale => Err(self.0.busy()),
+        let observed = self.handle.lock(libc::LOCK_SH)?;
+        if stamp_current(&observed) && observed.entrypoint_executable == self.entrypoint_executable
+        {
+            Ok(Warm(self.handle))
+        } else {
+            Err(self.handle.busy())
         }
     }
 }
@@ -707,6 +721,7 @@ mod tests {
 
     #[test]
     fn switching_sources_and_back_requires_a_refresh_each_time() {
+        let _gate = super::super::test_gate::leasing();
         let a = Tree::warm();
         let b_cli = a.root.join("other/tools/winter-cli");
         write_at(&b_cli.join("uv.lock"), b"input", INPUT_TIME);
@@ -731,6 +746,7 @@ mod tests {
 
     #[test]
     fn observation_failures_are_setup_errors() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         fs::remove_file(destination.stamp()).unwrap();
@@ -794,6 +810,7 @@ mod tests {
 
     #[test]
     fn symlink_aliases_share_one_physical_lease() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::new();
         fs::create_dir(tree.root.join("real")).unwrap();
         symlink(tree.root.join("real"), tree.root.join("alias")).unwrap();
@@ -847,6 +864,7 @@ mod tests {
 
     #[test]
     fn opening_creates_parents_and_never_truncates_or_unlinks_the_lease_file() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::new();
         let destination = tree.resolve(tree.root.join("a/b/venv")).unwrap();
         drop(unlocked(&destination));
@@ -861,6 +879,7 @@ mod tests {
 
     #[test]
     fn lease_open_failures_are_setup_errors() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::new();
         let destination = tree.destination();
         fs::create_dir(&destination.lease_file).unwrap();
@@ -877,6 +896,7 @@ mod tests {
 
     #[test]
     fn warm_readers_coexist_and_exclude_a_writer_without_changing_anything() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let stamp = fs::read(destination.stamp()).unwrap();
@@ -900,6 +920,7 @@ mod tests {
 
     #[test]
     fn a_writer_excludes_readers_and_writers_until_it_lets_go() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let writer = exclusive_lease(&destination);
@@ -914,6 +935,7 @@ mod tests {
 
     #[test]
     fn an_upgrade_is_busy_while_another_reader_holds_shared() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::new();
         let destination = tree.destination();
         let first = stale_lease(&destination);
@@ -926,6 +948,7 @@ mod tests {
 
     #[test]
     fn the_lease_survives_replacement_of_the_venv() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let held = exclusive_lease(&destination);
@@ -938,6 +961,7 @@ mod tests {
 
     #[test]
     fn exclusive_acquisition_reports_a_synchronization_made_while_unlocked() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::new();
         let destination = tree.destination();
         let upgrading = stale_lease(&destination).release().unwrap();
@@ -948,6 +972,7 @@ mod tests {
 
     #[test]
     fn reacquiring_shared_detects_each_intervening_change() {
+        let _gate = super::super::test_gate::leasing();
         let changes: [fn(&Destination); 3] = [
             |destination| set_modified(&destination.selected_cli.join("uv.lock"), LATER),
             |destination| fs::write(destination.stamp(), encode_stamp(b"/other")).unwrap(),
@@ -964,6 +989,7 @@ mod tests {
 
     #[test]
     fn reacquiring_shared_against_a_new_writer_is_busy() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let downgrading = exclusive_lease(&destination).release().unwrap();
@@ -973,6 +999,7 @@ mod tests {
 
     #[test]
     fn invalidation_removes_the_stamp_and_publication_restores_it() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let invalidated = exclusive_lease(&destination).invalidate().unwrap();
@@ -1005,6 +1032,7 @@ mod tests {
 
     #[test]
     fn an_absent_stamp_or_venv_is_already_invalid() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::new();
         let destination = tree.destination();
         drop(exclusive_lease(&destination).invalidate().unwrap());
@@ -1013,6 +1041,7 @@ mod tests {
 
     #[test]
     fn failed_invalidation_is_a_setup_error_that_leaves_the_venv_untouched() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let exclusive = exclusive_lease(&destination);
@@ -1029,6 +1058,7 @@ mod tests {
 
     #[test]
     fn failed_publication_leaves_no_stamp_and_no_temporary_file() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let invalidated = exclusive_lease(&destination).invalidate().unwrap();
@@ -1078,7 +1108,7 @@ mod tests {
         let exclusive = invalidated.publish().unwrap();
         check(&exclusive.0.fd, 6)?;
         let downgrading = exclusive.release().unwrap();
-        check(&downgrading.0.fd, 7)?;
+        check(&downgrading.handle.fd, 7)?;
         let warm = downgrading.shared().unwrap();
         check(&warm.0.fd, 8)?;
         check(&warm.into_fd(), 9)
@@ -1086,12 +1116,14 @@ mod tests {
 
     #[test]
     fn lease_descriptors_stay_private_through_every_state() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::warm();
         assert_eq!(private_through_every_state(&tree.destination()), Ok(()));
     }
 
     #[test]
     fn the_descriptor_from_a_warm_lease_still_holds_it() {
+        let _gate = super::super::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let fd = warm_lease(&destination).into_fd();
@@ -1155,6 +1187,7 @@ mod tests {
 
     #[test]
     fn closed_standard_streams_stay_closed() {
+        let _gate = super::super::test_gate::spawning();
         let tree = Tree::warm();
         let module = module_path!().split_once("::").unwrap().1;
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -1167,7 +1200,6 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let _alone = super::super::spawning();
         let mut child = command.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {

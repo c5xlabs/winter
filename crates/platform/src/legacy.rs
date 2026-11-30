@@ -6,27 +6,17 @@
 //! override changes only which implementation runs. Selection looks through the read-only
 //! [`LegacyFiles`] port, so it cannot write configuration, synchronize or execute anything.
 //!
-//! Preparation holds the venv lease across everything it does. A stale venv is synchronized
-//! once, through the [`Synchronizer`] port, under the exclusive lease; a venv that changes
-//! while no lease is held is `Busy`, never a second attempt.
+//! A stale venv is synchronized once, through the [`Synchronizer`] port, under the exclusive
+//! lease, and the handoff keeps a shared one. Changing between the two releases the lease, so
+//! the venv is observed again afterwards: one that changed meanwhile is `Busy`, never a second
+//! attempt.
 
 mod bootstrap;
 mod uv;
 mod venv;
 
-/// A test process spawns from several threads, and a child holds a copy of every lease
-/// descriptor until its `execve` has closed them, which can be after the spawn returns. A test
-/// holds this exclusively from before a spawn until the child is waited for, and each lock
-/// attempt takes it shared, so no attempt sees a lease that was already dropped.
 #[cfg(test)]
-static SPAWNING: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-#[cfg(test)]
-fn spawning() -> std::sync::RwLockWriteGuard<'static, ()> {
-    SPAWNING
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+mod test_gate;
 
 use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
@@ -1361,6 +1351,8 @@ mod tests {
         type Effect = fn(&SyncRun<'_>, &Path) -> Result<(), LegacyError>;
 
         struct FakeSync {
+            /// Whether the synchronizer cannot be found.
+            missing: bool,
             locates: usize,
             syncs: usize,
             effect: Effect,
@@ -1369,6 +1361,7 @@ mod tests {
         impl FakeSync {
             fn new(effect: Effect) -> Self {
                 Self {
+                    missing: false,
                     locates: 0,
                     syncs: 0,
                     effect,
@@ -1379,6 +1372,12 @@ mod tests {
         impl Synchronizer for FakeSync {
             fn locate(&mut self, _: &[(OsString, OsString)]) -> Result<PathBuf, LegacyError> {
                 self.locates += 1;
+                if self.missing {
+                    return Err(LegacyError::Setup {
+                        path: "uv".into(),
+                        source: io::ErrorKind::NotFound.into(),
+                    });
+                }
                 Ok("/fake/uv".into())
             }
 
@@ -1467,6 +1466,7 @@ mod tests {
 
         #[test]
         fn a_refused_selection_changes_nothing_and_never_locates_the_synchronizer() {
+            let _gate = super::super::test_gate::leasing();
             type Case = (fn(&Path), fn(&LegacyError) -> bool);
             let cases: [Case; 3] = [
                 (
@@ -1497,6 +1497,7 @@ mod tests {
 
         #[test]
         fn an_init_index_that_names_no_init_argument_is_refused_before_any_effect() {
+            let _gate = super::super::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let before = snapshot(&root);
             for index in [0, 1, usize::MAX] {
@@ -1518,6 +1519,7 @@ mod tests {
 
         #[test]
         fn a_stale_venv_is_synchronized_once_and_a_warm_one_never_locates() {
+            let _gate = super::super::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             warm(&ws);
@@ -1529,6 +1531,7 @@ mod tests {
 
         #[test]
         fn the_stale_step_rereads_freshness_under_the_exclusive_lease() {
+            let _gate = super::super::test_gate::leasing();
             for warmed_meanwhile in [true, false] {
                 let (_tree, root) = host_workspace();
                 let ws = root.join("ws");
@@ -1575,6 +1578,7 @@ mod tests {
 
         #[test]
         fn contention_is_busy_without_touching_the_synchronizer() {
+            let _gate = super::super::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             let Shared::Stale(reader) = destination(&ws).open().unwrap().shared().unwrap() else {
@@ -1600,6 +1604,7 @@ mod tests {
 
         #[test]
         fn a_failed_synchronization_leaves_no_stamp_and_releases_the_lease() {
+            let _gate = super::super::test_gate::leasing();
             let (_tree, ws) = outdated();
             let result = launch(ordinary(None), &ws, &mut FakeSync::new(fail));
             assert!(
@@ -1611,7 +1616,69 @@ mod tests {
         }
 
         #[test]
+        fn a_missing_synchronizer_leaves_the_stamp_as_it_was() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, ws) = outdated();
+            let before = fs::read(stamp(&ws)).unwrap();
+            let mut synchronizer = FakeSync::new(install);
+            synchronizer.missing = true;
+            let result = launch(ordinary(None), &ws, &mut synchronizer);
+            assert!(
+                matches!(&result, Err(LegacyError::Setup { path, .. }) if path == Path::new("uv")),
+                "{result:?}"
+            );
+            assert_eq!(synchronizer.syncs, 0);
+            assert_eq!(fs::read(stamp(&ws)).unwrap(), before);
+        }
+
+        #[test]
+        fn an_entry_point_that_was_never_installed_is_handed_over_to_fail_as_missing() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            for _ in 0..2 {
+                // The synchronization succeeds but installs no entry point.
+                let mut synchronizer = FakeSync::new(|_, venv| {
+                    install_partially(venv);
+                    Ok(())
+                });
+                let exec = launch(ordinary(None), &ws, &mut synchronizer).unwrap();
+                assert_eq!(exec.executable, venv_of(&ws).join("bin/winter"));
+                assert!(!exec.executable.exists());
+                // Still stale, so a repaired project is synchronized again.
+                assert_eq!(synchronizer.syncs, 1);
+            }
+        }
+
+        #[test]
+        fn bootstrap_writes_nothing_unless_the_venv_is_ready() {
+            let _gate = super::super::test_gate::leasing();
+            let (_tree, root) = host_workspace();
+            let ws = root.join("ws");
+            fs::remove_dir_all(ws.join(".winter")).unwrap();
+            let result = launch(init(None), &ws, &mut FakeSync::new(fail));
+            assert!(
+                matches!(result, Err(LegacyError::Sync { .. })),
+                "{result:?}"
+            );
+            assert!(!ws.join(".winter").exists());
+
+            let Shared::Stale(reader) = destination(&ws).open().unwrap().shared().unwrap() else {
+                panic!("expected a stale venv");
+            };
+            let (writer, _) = reader.release().unwrap().exclusive().unwrap();
+            let result = launch(init(None), &ws, &mut FakeSync::new(install));
+            assert!(
+                matches!(result, Err(LegacyError::Busy { .. })),
+                "{result:?}"
+            );
+            assert!(!ws.join(".winter").exists());
+            drop(writer);
+        }
+
+        #[test]
         fn a_failed_invalidation_never_runs_the_synchronizer() {
+            let _gate = super::super::test_gate::leasing();
             let (_tree, ws) = outdated();
             let venv = venv_of(&ws);
             let before = fs::read(stamp(&ws)).unwrap();
@@ -1633,6 +1700,7 @@ mod tests {
 
         #[test]
         fn a_failed_publication_produces_no_request_and_no_stamp() {
+            let _gate = super::super::test_gate::leasing();
             let (_tree, ws) = outdated();
             // A directory where the stamp goes cannot be renamed over.
             let mut synchronizer = FakeSync::new(|run, venv| {
@@ -1649,6 +1717,7 @@ mod tests {
 
         #[test]
         fn a_venv_that_is_not_warm_at_reacquisition_is_busy() {
+            let _gate = super::super::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             // An input newer than the stamp about to be published.
@@ -1669,6 +1738,7 @@ mod tests {
 
         #[test]
         fn the_request_hands_over_to_the_venv_with_the_shared_lease_held() {
+            let _gate = super::super::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             let implementation = root.join("impl");
@@ -1687,18 +1757,21 @@ mod tests {
             assert_eq!(exec.inherited_fds.len(), 1);
 
             let probe = File::open(destination(&implementation).lease_file).unwrap();
-            let lock = || {
-                let _settled = SPAWNING.read().unwrap();
+            let lock = |mode| {
                 // SAFETY: flock takes no pointers, and `probe` is open.
-                unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }
+                unsafe { libc::flock(probe.as_raw_fd(), mode | libc::LOCK_NB) }
             };
-            assert_eq!(lock(), -1);
+            // Shared, not exclusive: other commands can run beside this one.
+            assert_eq!(lock(libc::LOCK_SH), 0);
+            assert_eq!(lock(libc::LOCK_UN), 0);
+            assert_eq!(lock(libc::LOCK_EX), -1);
             drop(exec);
-            assert_eq!(lock(), 0);
+            assert_eq!(lock(libc::LOCK_EX), 0);
         }
 
         #[test]
         fn bootstrap_creates_an_empty_config_only_when_absent() {
+            let _gate = super::super::test_gate::leasing();
             for existing in [None, Some("kept = 1\n")] {
                 let (_tree, root) = host_workspace();
                 let ws = root.join("ws");
@@ -1724,6 +1797,7 @@ mod tests {
 
         #[test]
         fn a_failed_bootstrap_launch_deletes_nothing() {
+            let _gate = super::super::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             write(&ws.join(CONFIG_FILE), "kept = 1\n");
@@ -1760,6 +1834,7 @@ mod tests {
 
         #[test]
         fn a_bootstrap_write_failure_is_a_setup_error() {
+            let _gate = super::super::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             fs::remove_dir_all(ws.join(".winter")).unwrap();
@@ -1779,6 +1854,7 @@ chmod 700 "$UV_PROJECT_ENVIRONMENT/bin/winter""#;
 
         #[test]
         fn a_stub_uv_writes_only_its_source_lockfile_and_cache() {
+            let _gate = super::super::test_gate::spawning();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             let implementation = root.join("impl");
@@ -1853,6 +1929,7 @@ mkdir -p "$UV_CACHE_DIR" && echo cached > "$UV_CACHE_DIR/entry"
 
         #[test]
         fn host_setup_sends_both_synchronizer_streams_to_standard_error() {
+            let _gate = super::super::test_gate::spawning();
             let (_tree, root) = host_workspace();
             stub::write(
                 &root.join("bin"),
@@ -1870,7 +1947,6 @@ mkdir -p "$UV_CACHE_DIR" && echo cached > "$UV_CACHE_DIR/entry"
                 .stdin(Stdio::null())
                 .stdout(stdout)
                 .stderr(stderr);
-            let _alone = spawning();
             let mut child = command.spawn().unwrap();
             let deadline = Instant::now() + Duration::from_secs(30);
             let status = loop {

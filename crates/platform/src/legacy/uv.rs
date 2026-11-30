@@ -4,9 +4,11 @@
 //! While uv runs, SIGINT, SIGTERM, SIGHUP and SIGQUIT are caught and forwarded to it, except
 //! where the launcher inherited the signal as ignored. A handler, unlike an ignored or blocked
 //! signal, is reset by `execve`, so uv starts with the dispositions the launcher inherited.
-//! The adapter owns uv itself, not uv's descendants.
+//! The exception is an ignored SIGCHLD, which is made default for the run: ignoring it
+//! discards the exit status of the launcher's child and of uv's own. The adapter owns uv
+//! itself, not uv's descendants.
 
-use std::ffi::{OsString, c_char, c_int};
+use std::ffi::{OsString, c_int};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -20,7 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{LegacyError, SyncRun, Synchronizer};
-use crate::process::{ExecStorage, pointers};
+use crate::exec_image::ExecImage;
 
 const PROGRAM: &str = "uv";
 /// How long uv may take to exit after a forwarded signal before it is killed.
@@ -75,8 +77,6 @@ impl Synchronizer for UvSynchronizer {
             source,
         };
         let signals = Signals::catch().map_err(setup)?;
-        #[cfg(test)]
-        let _alone = super::spawning();
         let outcome = spawn(run).and_then(|mut child| supervise(&mut child, self.grace));
         // A launcher told to terminate must not treat the synchronization as complete, even
         // when uv exited successfully.
@@ -91,33 +91,6 @@ impl Synchronizer for UvSynchronizer {
     }
 }
 
-/// What `execve` reads in the child, built before the fork because the child must not allocate.
-struct Image {
-    storage: ExecStorage,
-    argv: Vec<*const c_char>,
-    envp: Vec<*const c_char>,
-}
-
-// SAFETY: the pointers refer to heap buffers that `storage` owns and nothing mutates.
-unsafe impl Send for Image {}
-// SAFETY: as above; shared access only reads.
-unsafe impl Sync for Image {}
-
-impl Image {
-    /// Returns only on failure.
-    fn exec(&self) -> io::Result<()> {
-        // SAFETY: NUL-terminated strings and NULL-terminated vectors that outlive the call.
-        unsafe {
-            libc::execve(
-                self.storage.executable.as_ptr(),
-                self.argv.as_ptr(),
-                self.envp.as_ptr(),
-            );
-        }
-        Err(io::Error::last_os_error())
-    }
-}
-
 /// Starts uv with both output streams on the caller's descriptor.
 fn spawn(run: SyncRun<'_>) -> io::Result<Child> {
     let args = vec![
@@ -125,12 +98,7 @@ fn spawn(run: SyncRun<'_>) -> io::Result<Child> {
         OsString::from("--project"),
         run.selected_cli.into(),
     ];
-    let storage = ExecStorage::new(run.executable.to_path_buf(), args, run.env, None)?;
-    let image = Image {
-        argv: pointers(&storage.argv),
-        envp: pointers(&storage.envp),
-        storage,
-    };
+    let image = ExecImage::new(run.executable.to_path_buf(), args, run.env)?;
     let mut command = Command::new(run.executable);
     command
         .current_dir(run.cwd)
@@ -139,7 +107,7 @@ fn spawn(run: SyncRun<'_>) -> io::Result<Child> {
     // `Command` would exec through the C library's `PATH`-searching call, which may hand an
     // unrecognized file to a shell. The closure runs after the streams and directory are set.
     // SAFETY: the closure only calls `execve` and reads `errno`, both async-signal-safe.
-    unsafe { command.pre_exec(move || image.exec()) };
+    unsafe { command.pre_exec(move || Err(image.exec())) };
     command.spawn()
 }
 
@@ -203,7 +171,8 @@ fn empty_action() -> libc::sigaction {
     unsafe { std::mem::zeroed() }
 }
 
-/// The caught termination signals. Dropping it restores the previous dispositions.
+/// The dispositions changed for one run: the caught termination signals and an ignored
+/// SIGCHLD. Dropping it restores them.
 struct Signals {
     previous: Vec<(c_int, libc::sigaction)>,
     _owner: MutexGuard<'static, ()>,
@@ -212,7 +181,7 @@ struct Signals {
 impl Signals {
     fn catch() -> io::Result<Self> {
         let mut signals = Self {
-            previous: Vec::with_capacity(FORWARDED.len()),
+            previous: Vec::with_capacity(FORWARDED.len() + 1),
             _owner: OWNER.lock().unwrap_or_else(PoisonError::into_inner),
         };
         FIRST.store(0, Ordering::SeqCst);
@@ -231,6 +200,12 @@ impl Signals {
             }
             sigaction(signal, Some(&action), None)?;
             signals.previous.push((signal, previous));
+        }
+        let mut previous = empty_action();
+        sigaction(libc::SIGCHLD, None, Some(&mut previous))?;
+        if previous.sa_sigaction == libc::SIG_IGN {
+            sigaction(libc::SIGCHLD, Some(&empty_action()), None)?;
+            signals.previous.push((libc::SIGCHLD, previous));
         }
         Ok(signals)
     }
@@ -264,32 +239,14 @@ pub(super) mod stub {
 
     use super::*;
 
-    /// Writes an executable `uv` into `directory` that runs `body`, and waits until it can run.
+    /// Writes an executable `uv` into `directory` that runs `body`. The caller holds the test
+    /// gate for spawning, so no other test's child can hold the script open for writing.
     pub(crate) fn write(directory: &Path, body: &str) -> PathBuf {
         fs::create_dir_all(directory).unwrap();
         let path = directory.join(PROGRAM);
-        let script = format!("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n{body}\n");
-        fs::write(&path, script).unwrap();
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
-        // Another test's fork can briefly hold the descriptor that wrote the script.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let status = {
-                let _alone = super::super::spawning();
-                Command::new(&path).arg("--probe").status()
-            };
-            match status {
-                Ok(status) => {
-                    assert!(status.success());
-                    return path;
-                }
-                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
-                    assert!(Instant::now() < deadline, "the stub stayed busy");
-                    thread::sleep(POLL);
-                }
-                Err(error) => panic!("cannot run the stub: {error}"),
-            }
-        }
+        path
     }
 }
 
@@ -357,6 +314,7 @@ mod tests {
 
     #[test]
     fn the_child_sees_the_exact_native_argv_directory_and_environment() {
+        let _gate = super::super::test_gate::spawning();
         let scratch = Scratch::new();
         let executable = stub::write(
             &scratch.root.join("bin"),
@@ -410,6 +368,7 @@ env > "$OUT/env""#,
 
     #[test]
     fn both_output_streams_land_in_the_passed_descriptor() {
+        let _gate = super::super::test_gate::spawning();
         let (result, log) = Scratch::new().sync(
             &mut UvSynchronizer::default(),
             "echo to-stdout\necho to-stderr >&2",
@@ -420,6 +379,7 @@ env > "$OUT/env""#,
 
     #[test]
     fn a_failed_child_comes_back_with_its_exact_status() {
+        let _gate = super::super::test_gate::spawning();
         let mut adapter = UvSynchronizer::default();
         let status = status_of(Scratch::new().sync(&mut adapter, "exit 3").0);
         assert_eq!(status.code(), Some(3));
@@ -429,6 +389,7 @@ env > "$OUT/env""#,
 
     #[test]
     fn a_file_the_kernel_cannot_run_is_never_handed_to_a_shell() {
+        let _gate = super::super::test_gate::spawning();
         let scratch = Scratch::new();
         let executable = scratch.root.join("uv");
         let marker = scratch.root.join("ran");
@@ -451,6 +412,7 @@ env > "$OUT/env""#,
 
     #[test]
     fn lookup_takes_the_first_executable_file_in_an_absolute_entry() {
+        let _gate = super::super::test_gate::spawning();
         let scratch = Scratch::new();
         let plain = scratch.root.join("plain");
         fs::create_dir(&plain).unwrap();
@@ -525,19 +487,29 @@ env > "$OUT/env""#,
         };
         let (exclusive, _) = lease.release().unwrap().exclusive().unwrap();
         let lease = exclusive.raw_fd();
-        let body = format!(
-            r#"[ -e /dev/fd/{lease} ] && : > "$OUT/inherited"
-trap ': > "$OUT/forwarded"; exit 7' TERM
-kill -TERM $PPID
+        for (signal, name) in [
+            (libc::SIGHUP, "HUP"),
+            (libc::SIGINT, "INT"),
+            (libc::SIGQUIT, "QUIT"),
+            (libc::SIGTERM, "TERM"),
+        ] {
+            // A test run in the background may have inherited some of these as ignored.
+            // SAFETY: setting the default disposition installs no handler.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+            let body = format!(
+                r#"[ -e /dev/fd/{lease} ] && : > "$OUT/inherited"
+trap ': > "$OUT/forwarded-{name}"; exit 7' {name}
+kill -{name} $PPID
 i=0
 while [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done"#
-        );
-        let status = signalled(&scratch, &mut UvSynchronizer::default(), &body);
-        assert_eq!(status.signal(), Some(libc::SIGTERM));
-        assert!(scratch.root.join("forwarded").exists());
+            );
+            let status = signalled(&scratch, &mut UvSynchronizer::default(), &body);
+            assert_eq!(status.signal(), Some(signal), "{name}");
+            assert!(scratch.root.join(format!("forwarded-{name}")).exists());
+            assert_reaped(&scratch);
+            assert_eq!(disposition(signal), libc::SIG_DFL, "{name}");
+        }
         assert!(!scratch.root.join("inherited").exists());
-        assert_reaped(&scratch);
-        assert_eq!(disposition(libc::SIGTERM), libc::SIG_DFL);
         drop(exclusive);
     }
 
@@ -576,6 +548,31 @@ while [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done"#;
         assert_eq!(disposition(libc::SIGHUP), libc::SIG_IGN);
     }
 
+    /// With SIGCHLD ignored, the run still learns its child's status, the child starts with
+    /// the default disposition and the ignore is restored afterwards.
+    fn ignored_child_signal_case() {
+        // SAFETY: setting a disposition to ignore installs no handler.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        let scratch = Scratch::new();
+        let executable = stub::write(&scratch.root.join("bin"), "exec \"$SELF\" $PROBE");
+        let output = File::create(scratch.root.join("log")).unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut env = scratch.env();
+        env.push(("SELF".into(), std::env::current_exe().unwrap().into()));
+        let probe = format!("--exact {module}::signal_child --test-threads=1");
+        env.push(("PROBE".into(), probe.into()));
+        env.push((CHILD_CASE.into(), "child-signal-probe".into()));
+        let result = UvSynchronizer::default().sync(SyncRun {
+            executable: &executable,
+            selected_cli: Path::new("/selected"),
+            cwd: &scratch.root,
+            env,
+            output: output.as_fd(),
+        });
+        assert_eq!(status_of(result).code(), Some(CHILD_PASSED));
+        assert_eq!(disposition(libc::SIGCHLD), libc::SIG_IGN);
+    }
+
     /// Runs only as the child of the tests below, which own the signals it raises.
     #[test]
     fn signal_child() {
@@ -587,12 +584,15 @@ while [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done"#;
             "stubborn" => stubborn_case(),
             "successful-exit" => successful_exit_case(),
             "ignored" => ignored_case(),
+            "ignored-child-signal" => ignored_child_signal_case(),
+            "child-signal-probe" => assert_eq!(disposition(libc::SIGCHLD), libc::SIG_DFL),
             other => panic!("unknown case {other}"),
         }
         std::process::exit(CHILD_PASSED);
     }
 
     fn run_in_child(case: &str) {
+        let _gate = super::super::test_gate::spawning();
         let scratch = Scratch::new();
         let log = scratch.root.join("child-log");
         let output = File::create(&log).unwrap();
@@ -606,7 +606,6 @@ while [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done"#;
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())
             .stderr(output);
-        let _alone = super::super::spawning();
         let mut child = command.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
@@ -637,6 +636,11 @@ while [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done"#;
     #[test]
     fn a_received_signal_fails_a_synchronization_that_exited_successfully() {
         run_in_child("successful-exit");
+    }
+
+    #[test]
+    fn an_ignored_child_signal_does_not_hide_the_childs_status() {
+        run_in_child("ignored-child-signal");
     }
 
     #[test]

@@ -17,6 +17,8 @@
 //! [`Completion::SignalAfterStdout`] signals only the owned child after its marker;
 //! [`ReplyStream`] can make a reply descriptor reject writes.
 //!
+//! [`write_script`] writes an executable shell script that stands in for an external program.
+//!
 //! The `winter-dev` binary is a private build/test driver, not part of this library's
 //! public API. It owns its Cargo child process groups and selects artifacts using Cargo
 //! metadata and JSON. Build-time Cargo configuration, flags and caches are not the
@@ -40,6 +42,9 @@
 //! for bootstrap, commands and tiers, and the [verification matrix](../../../context/verification/matrix.md).
 
 pub mod architecture;
+mod script;
+
+pub use script::write_script;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

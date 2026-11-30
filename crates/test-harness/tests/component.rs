@@ -893,16 +893,14 @@ mod sample {
 }
 
 mod legacy_launch {
-    use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::fs;
 
     use winter_platform::{
         HostLegacySetup, LegacyEnv, LegacyError, legacy_failure_reply, run_legacy,
     };
 
     use super::*;
+    use winter_test_harness::write_script;
 
     /// Records the request, drops it as a failed replacement does and fails with `errno`.
     struct Failing {
@@ -937,30 +935,6 @@ mod legacy_launch {
         fs::write(path, content).unwrap();
     }
 
-    /// Writes an executable script and waits until it can run: another test's fork can
-    /// briefly hold the descriptor that wrote it.
-    fn script(path: &Path, body: &str) {
-        write(
-            path,
-            &format!("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n{body}\n"),
-        );
-        fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match Command::new(path).arg("--probe").status() {
-                Ok(status) => {
-                    assert!(status.success());
-                    return;
-                }
-                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
-                    assert!(Instant::now() < deadline, "the script stayed busy");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("cannot run the script: {error}"),
-            }
-        }
-    }
-
     /// Whether nobody holds the lease on `lease_file`.
     fn lease_is_free(lease_file: &Path) -> bool {
         let file = fs::File::open(lease_file).unwrap();
@@ -984,17 +958,18 @@ mod legacy_launch {
             "enable-legacy-winter = true\n",
         );
         let bin = root.join("bin");
-        script(
+        write_script(
             &bin.join("uv"),
             r#"echo run >> "$RUNS"
 mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
 printf '#!/bin/sh\n' > "$UV_PROJECT_ENVIRONMENT/bin/winter"
 chmod 700 "$UV_PROJECT_ENVIRONMENT/bin/winter""#,
-        );
+        )
+        .unwrap();
         let marker = root.join("decoy-ran");
         let decoy = format!(": > '{}'", marker.display());
-        script(&bin.join("winter"), &decoy);
-        script(&ws.join("winter"), &decoy);
+        write_script(&bin.join("winter"), &decoy).unwrap();
+        write_script(&ws.join("winter"), &decoy).unwrap();
 
         let runs = root.join("runs");
         let path = std::env::join_paths([bin.clone(), "/usr/bin".into(), "/bin".into()]).unwrap();
