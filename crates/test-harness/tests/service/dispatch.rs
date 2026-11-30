@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winter_test_harness::{
     FailureKind, Invocation, Observation, Record, ReplyStream, RuntimeFixture, StandIn,
-    Termination, UvEnd, enable_legacy, invoke, live_processes, write_cached_component,
+    Termination, UvEnd, enable_legacy, invoke, live_processes, start, write_cached_component,
     write_legacy_source, write_script, write_stub_uv,
 };
 
@@ -610,13 +610,21 @@ fn a_timed_out_launch_leaves_no_member_of_its_group() {
     // A synchronizer with a child of its own: neither is the harness's direct child.
     write_script(
         &workspace.fixture.path().join("bin/uv"),
-        &format!("/bin/sleep 30 &\necho $$ $! > '{}'\nwait", held.display()),
+        &format!(
+            "/bin/sleep 30 &\necho $$ $! > '{}'\necho uv-ready >&2\nwait",
+            held.display()
+        ),
     )
     .unwrap();
     let mut call = workspace.call(&input, &["ws"]);
-    call.timeout = Duration::from_secs(2);
+    call.timeout = Duration::from_secs(5);
 
-    let failure = invoke(call).unwrap_err();
+    let mut running = start(call).unwrap();
+    // Ready first, so that the deadline cannot fall before the processes exist.
+    running
+        .wait_for(ReplyStream::Stderr, b"uv-ready\n")
+        .unwrap();
+    let failure = running.finish().unwrap_err();
 
     assert!(
         matches!(failure.kind, FailureKind::Timeout),

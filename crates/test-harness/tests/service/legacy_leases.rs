@@ -1,6 +1,10 @@
-//! Overlapping legacy launches: the venv lease and success stamp across real processes, their
-//! release at exit, signal and failed replacement, cancelled synchronization and what a
+//! Overlapping legacy launches: the venv lease and success stamp across real processes, the
+//! lease's release when Python exits or is signalled, cancelled synchronization and what a
 //! launch may write.
+//!
+//! A launcher whose replacement failed is only probed once it has exited, which frees the
+//! lease by itself. That the failed replacement closes the descriptor is shown by
+//! `process_adapter`'s `failed_replacement_closes_descriptors_and_never_falls_back_to_a_shell`.
 //!
 //! Every lease holder is a launched process held at a gate; this process takes no lock.
 
@@ -21,7 +25,7 @@ use winter_test_harness::{
 use super::legacy_fixture::{Legacy, published, set};
 use super::{Inputs, inputs};
 
-const STAMP: &str = ".winter-sync-stamp";
+const STAMP: &str = Control::STAMP;
 const FAILURE: &str = "winter: cannot run legacy workspace: ";
 
 /// The lease file beside a physical venv.
@@ -237,6 +241,8 @@ fn cold_contenders_are_busy_while_one_launch_synchronizes() {
     let venv = tree.cli.join(".venv");
     let owner_report = tree.path("tmp/owner");
     let owner = Held::uv(own(&tree, &input, &owner_report), tree.path("tmp/gate"));
+    // The synchronizer has done all its writing, and the venv and lease file are under here.
+    let before = snapshot(&tree.cli);
 
     let contenders: Vec<(Running, PathBuf)> = (0..4)
         .map(|number| {
@@ -248,6 +254,7 @@ fn cold_contenders_are_busy_while_one_launch_synchronizes() {
     for (running, report) in contenders {
         assert_busy(&running.finish().unwrap(), &report);
     }
+    assert_eq!(snapshot(&tree.cli), before);
     assert!(!owner.gate.exists());
     assert_eq!(owner.running.members().unwrap().len(), 2);
     assert_eq!(tree.runs().len(), 1);
@@ -347,6 +354,15 @@ fn a_competing_source_never_changes_what_a_launch_runs() {
         let first = first.release();
         let competing = competing.finish().unwrap();
 
+        // Whichever way they interleave, one of the two is left to run Python.
+        assert!(
+            [&first, &competing]
+                .iter()
+                .any(|observed| observed.termination == Termination::Code(0)),
+            "{round}: {} {}",
+            text(&first),
+            text(&competing)
+        );
         for (observed, report, source) in [
             (first, &reports[0], &a.cli),
             (competing, &reports[1], &b.cli),
@@ -445,7 +461,9 @@ fn a_cancelled_synchronization_leaves_nothing_warm() {
             set(&mut call, Control::UV_IGNORE_SIGNALS, "1");
         }
         let mut held = Held::uv(call, tree.path("tmp/never"));
-        let uv = libc::pid_t::try_from(published(&uv_report).pid).unwrap();
+        // The synchronizer is in the group whose survivors are read below.
+        let uv = published(&uv_report).pid;
+        assert!(held.running.members().unwrap().contains(&uv));
         // The venv is partly another source's, and nothing says it is ready.
         assert_eq!(
             fs::read(venv.join(Control::SOURCE_MARKER)).unwrap(),
@@ -463,10 +481,9 @@ fn a_cancelled_synchronization_leaves_nothing_warm() {
             "{ignored}: {text}"
         );
         assert!(text.contains(FAILURE), "{text}");
-        assert!(observed.survivors.is_empty());
-        // SAFETY: signal 0 only asks whether the process exists.
-        assert_eq!(unsafe { libc::kill(uv, 0) }, -1, "uv was not reaped");
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        // So it did not outlive the launcher. That the launcher also reaped it cannot be seen
+        // from here; the platform's synchronizer cases show that.
+        assert!(observed.survivors.is_empty(), "{:?}", observed.survivors);
         assert!(!venv.join(STAMP).exists());
         assert!(!report.exists(), "Python ran");
 
@@ -497,12 +514,13 @@ fn a_failed_synchronization_or_publication_runs_no_python() {
         let temporary: Vec<_> = fs::read_dir(&venv)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
-            .filter(|name| name.to_string_lossy().starts_with(".winter-sync-stamp."))
+            .filter(|name| name.to_string_lossy().starts_with(&format!("{STAMP}.")))
             .collect();
         assert!(temporary.is_empty(), "{temporary:?}");
 
-        if venv.join(STAMP).is_dir() {
-            // With the blocker in place nothing is taken for warm either.
+        if control == Control::UV_BLOCK_STAMP {
+            assert!(venv.join(STAMP).is_dir(), "the blocker is gone");
+            // With it in place nothing is taken for warm either.
             assert_stopped(
                 &invoke(b.launch(&tree, &input, &venv, &report)).unwrap(),
                 126,

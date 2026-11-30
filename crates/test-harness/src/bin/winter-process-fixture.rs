@@ -277,7 +277,7 @@ fn synchronizer() -> io::Result<u8> {
     )?;
     if set(Control::UV_BLOCK_STAMP).is_some() {
         // A directory cannot be replaced by the file renamed onto it.
-        fs::create_dir(venv.join(".winter-sync-stamp"))?;
+        fs::create_dir(venv.join(Control::STAMP))?;
     }
     if let Some(gate) = set(Control::UV_GATE) {
         hold(Control::UV_HELD, Path::new(&gate))?;

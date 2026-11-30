@@ -17,12 +17,14 @@
 //! diagnostics. [`ReplyStream`] can make a reply descriptor reject writes.
 //!
 //! Each program leads a process group of its own. A timeout, a failure, an unwind or a drop
-//! kills that group, reaps the program and waits, bounded, until no member is alive;
+//! kills that group, waits, bounded, until no member is alive, and only then reaps the program,
+//! whose unreaped id keeps the group's id from being reused;
 //! [`Observation::survivors`] lists the members that outlived a program that exited, read
 //! before they were killed. A process that leaves the group is not owned. The group is also
 //! apart from the driver's Cargo group, so when the driver kills that group on its deadline or
-//! cancellation, no `Drop` runs and nothing reaches the program or its children. Every
-//! blocking stand-in therefore ends itself by a deadline of its own; keep it so.
+//! cancellation, no `Drop` runs and nothing reaches the program or its children. Everything
+//! that blocks therefore ends itself by a deadline of its own, stand-ins, stub scripts and the
+//! development sample's `wait` alike; keep it so.
 //!
 //! [`write_script`] writes an executable shell script that stands in for an external program.
 //!
@@ -366,8 +368,13 @@ mod tests {
     fn timeout_kills_and_reaps_child() {
         let (_fixture, mut call) =
             shell("printf before; printf diagnostic >&2; exec /bin/sleep 10");
-        call.timeout = Duration::from_millis(50);
-        let err = invoke(call).unwrap_err();
+        call.timeout = Duration::from_secs(2);
+        let mut running = start(call).unwrap();
+        // Ready first, so that the deadline cannot fall before the output exists.
+        running
+            .wait_for(ReplyStream::Stderr, b"diagnostic")
+            .unwrap();
+        let err = running.finish().unwrap_err();
         assert!(matches!(err.kind, FailureKind::Timeout));
         assert_eq!(err.stdout, b"before");
         assert_eq!(err.stderr, b"diagnostic");

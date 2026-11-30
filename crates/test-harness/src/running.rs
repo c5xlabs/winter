@@ -48,8 +48,13 @@ pub fn live_processes(deadline: Instant) -> io::Result<Vec<(libc::pid_t, libc::p
         return Err(io::Error::other("process inspection failed"));
     }
     file.rewind()?;
+    parse_processes(file)
+}
+
+/// Reads `ps`'s `pid pgid stat` lines, keeping the processes that have not exited.
+fn parse_processes(listing: impl Read) -> io::Result<Vec<(libc::pid_t, libc::pid_t)>> {
     let limit = OUTPUT_LIMIT as u64;
-    let mut reader = BufReader::new(file.take(limit + 1));
+    let mut reader = BufReader::new(listing.take(limit + 1));
     let mut processes = Vec::new();
     let mut consumed = 0;
     loop {
@@ -496,10 +501,32 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_keeps_the_live_processes_that_have_a_group() {
+        let listing = "    1     1 Ss\n   20    10 R+\n   21    10 Z\n   22    10 X\n   \
+                       23 4294967295 R\n   24    10 S<l\n";
+        assert_eq!(
+            parse_processes(listing.as_bytes()).unwrap(),
+            [(1, 1), (20, 10), (24, 10)]
+        );
+    }
+
+    #[test]
+    fn a_malformed_or_oversized_listing_is_refused() {
+        for listing in ["1 1\n", "1\n", "\n", "one 1 S\n", "1 -- S\n"] {
+            assert!(parse_processes(listing.as_bytes()).is_err(), "{listing:?}");
+        }
+        let oversized = "1 1 S\n".repeat(OUTPUT_LIMIT / 6 + 1);
+        assert!(parse_processes(oversized.as_bytes()).is_err());
+    }
+
+    #[test]
     fn a_timeout_kills_the_whole_group() {
         let (fixture, mut call) = parent("wait");
-        call.timeout = Duration::from_millis(500);
-        let failure = invoke(call).unwrap_err();
+        call.timeout = Duration::from_secs(5);
+        let mut running = start(call).unwrap();
+        // Ready first, so that the deadline cannot fall before the grandchild exists.
+        running.wait_for(ReplyStream::Stdout, b"out-ready").unwrap();
+        let failure = running.finish().unwrap_err();
         assert!(matches!(failure.kind, FailureKind::Timeout));
         assert!(failure.cleanup_error.is_none());
         assert_gone(failure.spawned_pid.unwrap(), grandchild(&fixture));

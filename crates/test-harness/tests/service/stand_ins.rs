@@ -9,6 +9,7 @@ use winter_test_harness::{
     start, write_linked_uv,
 };
 
+use super::legacy_fixture::set;
 use super::{Inputs, inputs, isolated};
 
 /// A stand-in linked into the fixture's `bin` under `name`.
@@ -18,10 +19,6 @@ fn stand_in(fixture: &RuntimeFixture, input: &Inputs, name: &str) -> Invocation 
         symlink(&input.process_fixture, &program).unwrap();
     }
     fixture.invocation(program)
-}
-
-fn set(call: &mut Invocation, name: &str, value: impl Into<std::ffi::OsString>) {
-    call.env.insert(name.into(), value.into());
 }
 
 fn quiet(observed: &Observation, code: i32) {
@@ -192,7 +189,7 @@ fn the_uv_stand_in_installs_what_it_is_asked_to() {
     set(&mut call, Control::UV_EXIT, "3");
     set(&mut call, Control::UV_BLOCK_STAMP, "1");
     quiet(&invoke(call).unwrap(), 3);
-    assert!(sync.venv.join(".winter-sync-stamp").is_dir());
+    assert!(sync.venv.join(Control::STAMP).is_dir());
     assert!(sync.entrypoint().exists());
 }
 

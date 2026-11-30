@@ -10,6 +10,9 @@ use winter_test_harness::live_processes;
 const LIMIT: u64 = 1024 * 1024;
 const POLL: Duration = Duration::from_millis(10);
 
+/// Kept apart from the harness's own group owner: this child leads a new session, not only a
+/// group, and a failed cleanup retains its directory. Both read liveness through
+/// `live_processes`.
 struct GroupChild(Option<Child>, Option<tempfile::TempDir>);
 
 impl GroupChild {

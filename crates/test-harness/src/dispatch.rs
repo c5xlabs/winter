@@ -157,6 +157,8 @@ impl Control {
     pub const HELD: &[u8] = b"fixture-held\n";
     /// The stderr line of a held `uv`.
     pub const UV_HELD: &[u8] = b"uv-held\n";
+    /// The success stamp's name in a venv, as the launcher publishes it.
+    pub const STAMP: &str = ".winter-sync-stamp";
     /// The file in a venv that names the source `uv` last synchronized it for.
     pub const SOURCE_MARKER: &str = ".fixture-source";
 }

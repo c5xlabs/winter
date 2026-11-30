@@ -8,11 +8,15 @@ use std::{
     io::{self, Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     process::ExitCode,
+    time::Duration,
 };
 
 use serde::Serialize;
 
 const PROBE_VARS: [&str; 2] = ["WINTER_SAMPLE_PROBE", "WINTER_DEV_SAMPLE_PATH"];
+
+/// How long `wait` stays up unsignalled. Whatever started it may be killed without ending it.
+const WAIT_LIMIT: Duration = Duration::from_secs(120);
 
 const USAGE: &str = "\
 Usage:
@@ -184,10 +188,8 @@ fn main() -> ExitCode {
             if flush_ready("ready\n").is_err() {
                 return ExitCode::FAILURE;
             }
-            loop {
-                // SAFETY: pause has no preconditions; it returns only after a handled signal.
-                unsafe { libc::pause() };
-            }
+            std::thread::sleep(WAIT_LIMIT);
+            ExitCode::FAILURE
         }
     }
 }

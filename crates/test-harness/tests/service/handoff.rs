@@ -285,7 +285,7 @@ fn assert_refused(call: Invocation, code: i32, prefix: &str, cause: i32) {
     assert_eq!(observed.termination, Termination::Code(code), "{text}");
     assert!(observed.stdout.is_empty(), "something was launched: {text}");
     assert!(observed.survivors.is_empty());
-    assert!(text.starts_with(prefix), "{text}");
+    assert!(text.lines().all(|line| line.starts_with(prefix)), "{text}");
     let cause = io::Error::from_raw_os_error(cause).to_string();
     assert!(text.contains(&cause), "{cause}: {text}");
 }
