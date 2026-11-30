@@ -54,8 +54,8 @@ mod running;
 mod script;
 
 pub use dispatch::{
-    HOST_TARGET, Record, StandIn, UvEnd, assert_no_ancestor_selection, enable_legacy,
-    write_cached_component, write_legacy_source, write_stub_uv,
+    Control, Descriptor, HOST_TARGET, Record, StandIn, UvEnd, assert_no_ancestor_selection,
+    enable_legacy, write_cached_component, write_legacy_source, write_linked_uv, write_stub_uv,
 };
 pub use running::{Running, invoke, live_processes, start};
 pub use script::write_script;

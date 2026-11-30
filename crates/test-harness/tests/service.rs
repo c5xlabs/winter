@@ -14,6 +14,8 @@ mod dispatch;
 mod process_adapter;
 #[path = "service/scope_child.rs"]
 mod scope_child;
+#[path = "service/stand_ins.rs"]
+mod stand_ins;
 
 fn process_field(pid: libc::pid_t, field: &str) -> Option<String> {
     let fixture = RuntimeFixture::new().ok()?;

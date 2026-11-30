@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use crate::write_script;
@@ -119,6 +119,60 @@ pub fn write_stub_uv(bin: &Path, entrypoint: StandIn, end: UvEnd) -> io::Result<
     )
 }
 
+/// The inputs that select what a `winter-process-fixture` stand-in does, as environment
+/// variables, and the lines it announces itself with. The launcher hands them on like any
+/// other inherited variable, so none is a name of the launch contract.
+pub struct Control;
+
+impl Control {
+    /// Program: a file that receives the [`Record`] in place of stdout.
+    pub const REPORT: &str = "WINTER_FIXTURE_REPORT";
+    /// Program: when set, copy stdin to stdout after reporting.
+    pub const ECHO: &str = "WINTER_FIXTURE_ECHO";
+    /// Program: bytes to write to stderr.
+    pub const STDERR: &str = "WINTER_FIXTURE_STDERR";
+    /// Program: the exit code.
+    pub const EXIT: &str = "WINTER_FIXTURE_EXIT";
+    /// Program: announce [`Control::HELD`], then wait until this file exists.
+    pub const HOLD: &str = "WINTER_FIXTURE_HOLD";
+    /// Component: when set, follow handoff version 1 instead of reporting.
+    pub const HANDOFF: &str = "WINTER_FIXTURE_HANDOFF";
+    /// `uv`: a file that receives its [`Record`].
+    pub const UV_REPORT: &str = "WINTER_FIXTURE_UV_REPORT";
+    /// `uv`: the entrypoint to leave: `none`, `unexecutable` (mode 0644) or `invalid` (no
+    /// executable format); unset installs a recording stand-in.
+    pub const UV_INSTALL: &str = "WINTER_FIXTURE_UV_INSTALL";
+    /// `uv`: after installing, announce [`Control::UV_HELD`] and wait until this file exists.
+    pub const UV_GATE: &str = "WINTER_FIXTURE_UV_GATE";
+    /// `uv`: the exit code.
+    pub const UV_EXIT: &str = "WINTER_FIXTURE_UV_EXIT";
+    /// `uv`: when set, leave a directory where the success stamp is published.
+    pub const UV_BLOCK_STAMP: &str = "WINTER_FIXTURE_UV_BLOCK_STAMP";
+    /// `uv`: when set, ignore the signals the launcher forwards.
+    pub const UV_IGNORE_SIGNALS: &str = "WINTER_FIXTURE_UV_IGNORE_SIGNALS";
+    /// `uv`: a file that gains one line, the `--project` source, per run.
+    pub const RUNS: &str = "RUNS";
+
+    /// The stderr line of a held program.
+    pub const HELD: &[u8] = b"fixture-held\n";
+    /// The stderr line of a held `uv`.
+    pub const UV_HELD: &[u8] = b"uv-held\n";
+    /// The file in a venv that names the source `uv` last synchronized it for.
+    pub const SOURCE_MARKER: &str = ".fixture-source";
+}
+
+/// Links `bin/uv` to the `winter-process-fixture` binary, which then stands in for `uv` as the
+/// [`Control`] variables say. It is one process and starts none.
+pub fn write_linked_uv(bin: &Path, process_fixture: &Path) -> io::Result<()> {
+    fs::create_dir_all(bin)?;
+    let uv = bin.join("uv");
+    match fs::remove_file(&uv) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    symlink(process_fixture, uv)
+}
+
 /// What a native stand-in was started with.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Record {
@@ -127,6 +181,18 @@ pub struct Record {
     pub argv: Vec<OsString>,
     pub cwd: PathBuf,
     pub env: Vec<(OsString, OsString)>,
+    /// The descriptors numbered 3 or higher that were open, by the file each one names.
+    pub descriptors: Vec<Descriptor>,
+    /// The source `$VIRTUAL_ENV` was last synchronized for, when it says.
+    pub source: Option<PathBuf>,
+}
+
+/// An open descriptor and the identity of its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Descriptor {
+    pub number: i32,
+    pub device: u64,
+    pub inode: u64,
 }
 
 impl Record {
@@ -147,6 +213,17 @@ impl Record {
         field("cwd", self.cwd.as_os_str().as_bytes());
         for (key, value) in &self.env {
             field("env", &[key.as_bytes(), b"=", value.as_bytes()].concat());
+        }
+        for Descriptor {
+            number,
+            device,
+            inode,
+        } in &self.descriptors
+        {
+            field("fd", format!("{number}:{device}:{inode}").as_bytes());
+        }
+        if let Some(source) = &self.source {
+            field("source", source.as_os_str().as_bytes());
         }
         bytes
     }
@@ -171,10 +248,31 @@ impl Record {
                         .env
                         .push((OsString::from_vec(key), OsString::from_vec(value)));
                 }
+                b"fd" => {
+                    let mut parts = std::str::from_utf8(&value).ok()?.split(':');
+                    record.descriptors.push(Descriptor {
+                        number: parts.next()?.parse().ok()?,
+                        device: parts.next()?.parse().ok()?,
+                        inode: parts.next()?.parse().ok()?,
+                    });
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                }
+                b"source" => record.source = Some(OsString::from_vec(value).into()),
                 _ => return None,
             }
         }
         Some(record)
+    }
+
+    /// Whether a descriptor of 3 or higher names `file`.
+    pub fn holds(&self, file: &Path) -> io::Result<bool> {
+        let metadata = fs::metadata(file)?;
+        Ok(self
+            .descriptors
+            .iter()
+            .any(|open| open.device == metadata.dev() && open.inode == metadata.ino()))
     }
 
     /// The value of the one entry named `key`; `None` when absent or repeated.
@@ -222,6 +320,19 @@ mod tests {
             ],
             cwd: "/work dir".into(),
             env: vec![("K".into(), "a=b".into()), ("E".into(), "".into())],
+            descriptors: vec![
+                Descriptor {
+                    number: 3,
+                    device: u64::MAX,
+                    inode: 7,
+                },
+                Descriptor {
+                    number: 9,
+                    device: 0,
+                    inode: u64::MAX,
+                },
+            ],
+            source: Some(OsString::from_vec(b"/src =\n\xff".to_vec()).into()),
         };
         let bytes = record.encode();
         assert_eq!(Record::decode(&bytes), Some(record));
@@ -229,6 +340,8 @@ mod tests {
             assert_eq!(Record::decode(&[noise, &bytes].concat()), None);
             assert_eq!(Record::decode(&[&bytes, noise].concat()), None);
         }
+        assert_eq!(Record::decode(b"fd=3:1\0"), None);
+        assert_eq!(Record::decode(b"fd=3:1:2:4\0"), None);
     }
 
     #[test]
