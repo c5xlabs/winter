@@ -7,7 +7,7 @@ use winter_test_harness::Invocation;
 
 /// Writes `0=open 1=closed ...` for the listed descriptors to `$1`. Every state is read before
 /// the redirection, which would itself occupy a closed descriptor.
-const DESCRIPTORS: &str = "r=; for n in 0 1 2 7; do \
+pub(super) const DESCRIPTORS: &str = "r=; for n in 0 1 2 7; do \
     if [ -e /dev/fd/$n ]; then r=\"$r $n=open\"; else r=\"$r $n=closed\"; fi; \
     done; printf '%s' \"$r\" > \"$1\"";
 
@@ -223,4 +223,29 @@ fn bare_names_are_never_searched_on_path() {
     // Positive control: the same file runs when named by its path.
     succeed(replace(&fixture, &[], &[text(&target)]));
     assert_eq!(fs::read(&marker).unwrap(), b"ran");
+}
+
+#[test]
+fn termination_by_signal_restores_the_default_disposition_and_unblocks() {
+    let fixture = RuntimeFixture::new().unwrap();
+    for setup in [
+        &[][..],
+        &["--ignore"],
+        &["--block"],
+        &["--ignore", "--block"],
+    ] {
+        let mut call = fixture.invocation(inputs().process_fixture);
+        call.args = args(&["--raise", &libc::SIGTERM.to_string()]);
+        call.args.extend(args(setup));
+        let result = invoke(call).unwrap();
+        assert_eq!(
+            result.termination,
+            Termination::Signal(libc::SIGTERM),
+            "{setup:?}"
+        );
+    }
+    // A signal that is ignored by default does not end the process, and the call returns.
+    let mut call = fixture.invocation(inputs().process_fixture);
+    call.args = args(&["--raise", &libc::SIGCHLD.to_string()]);
+    assert_eq!(invoke(call).unwrap().termination, Termination::Code(0));
 }

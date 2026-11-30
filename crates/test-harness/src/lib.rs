@@ -22,7 +22,7 @@
 //! The dispatch fixtures build the trees a launcher reads: [`write_cached_component`] caches a
 //! component under the [`HOST_TARGET`]; [`write_legacy_source`], [`enable_legacy`] and
 //! [`write_stub_uv`] make a legacy workspace or source tree whose synchronizer installs a
-//! [`StandIn`]. A recording stand-in is `winter-process-fixture` under the program's name; its
+//! [`StandIn`] and ends as a [`UvEnd`] says. A recording stand-in is `winter-process-fixture` under the program's name; its
 //! output decodes to a [`Record`]. Call [`assert_no_ancestor_selection`] before dispatching
 //! from a fixture tree.
 //!
@@ -53,7 +53,7 @@ mod dispatch;
 mod script;
 
 pub use dispatch::{
-    HOST_TARGET, Record, StandIn, assert_no_ancestor_selection, enable_legacy,
+    HOST_TARGET, Record, StandIn, UvEnd, assert_no_ancestor_selection, enable_legacy,
     write_cached_component, write_legacy_source, write_stub_uv,
 };
 pub use script::write_script;

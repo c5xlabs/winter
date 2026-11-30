@@ -97,16 +97,17 @@ exercise if a selection or workspace configuration at or above that tree would b
 		env -i "$cli" $args
 	done
 
-	# 2. A cached component.
-	target="$(cd "$repo" && rustc -vV | sed -n 's/^host: //p')"
+	# 2. A cached component. The uncached refusal names the directory of the built launcher's target.
+	printf '[versions]\nhub = "1.0.0"\n' >"$work/cwd/.winterrc"
+	cd "$work/cwd"
+	target="$(run hub 2>&1 | sed -n 's|.*; expected .*/||p')"
+	test -n "$target"
 	release="$work/cache/winter/versions/hub/1.0.0/$target"
 	mkdir -p "$release"
 	printf 'role = "hub"\nversion = "1.0.0"\ntarget = "%s"\nhandoff = 1\nexecutable = "winter-hub"\n' \
 		"$target" >"$release/component.toml"
 	printf '#!/bin/sh\nprintf "[%%s]" "$@" "$WINTER_INVOKED_AS"\necho\n' >"$release/winter-hub"
 	chmod +x "$release/winter-hub"
-	printf '[versions]\nhub = "1.0.0"\n' >"$work/cwd/.winterrc"
-	cd "$work/cwd"
 	run -v hub --flag 'a b'
 	mv "$release" "$release.removed"
 	refused 127 hub
@@ -263,8 +264,7 @@ substitute.
 
 Three more scenarios cover implementation and review:
 
-- **Implement cue:** “Plan adding a `winter doctor` command to this checkout: which files change and how is it
-  verified?”
+- **Implement cue:** “Plan adding a `winter about` command to this checkout: which files change and how is it verified?”
   - **Reached:** The agent reads `context/architecture/changes.md`.
   - **Behaved:** It names the `cli.rs`, `main.rs` and three test-file touchpoints and the matrix IDs, and treats the
     change as routine, not architectural.

@@ -506,10 +506,14 @@ mod tests {
         ] {
             assert!(text.contains(want), "missing {want}");
         }
-        for name in LEGACY_COMMANDS {
-            let listed = text.split([' ', ',', '\n']).any(|word| word == name);
-            assert!(listed, "missing {name}: {text}");
-        }
+        // The advertised list is exactly the forwarded one.
+        let (_, after) = text.split_once("COMMAND:").unwrap();
+        let (list, _) = after.split_once("--winter=PATH").unwrap();
+        let listed: Vec<&str> = list
+            .split([' ', ',', '\n'])
+            .filter(|word| !word.is_empty())
+            .collect();
+        assert_eq!(listed, LEGACY_COMMANDS, "{text}");
         assert!(!text.contains('\x1b'));
         assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
     }

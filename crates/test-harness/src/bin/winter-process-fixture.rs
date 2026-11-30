@@ -10,12 +10,15 @@
 //!                        put a NUL byte, which no argv can carry, into that field
 //! ```
 //!
+//! `winter-process-fixture --raise N [--ignore] [--block]` instead ignores and/or blocks signal
+//! N, then calls `terminate_by_signal`; it exits 0 if that returns.
+//!
 //! A failed replacement exits 70 after reporting the error and whether each handed-over
 //! descriptor is still open. Bad usage or a failed setup exits 64.
 //!
 //! Under the name of a launched program (`winter`, `winter-workspace`, `winter-hub` or
 //! `winter-runner`) it instead stands in for that program: it writes one `Record` of its
-//! arguments, working directory and environment to stdout and reads none of them.
+//! arguments, working directory and environment to stdout and interprets none of them.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -25,7 +28,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use winter_platform::{ExecRequest, Process, UnixProcess};
+use winter_platform::{ExecRequest, Process, UnixProcess, terminate_by_signal};
 use winter_test_harness::Record;
 
 const USAGE: u8 = 64;
@@ -146,9 +149,43 @@ fn plan(mut args: impl Iterator<Item = OsString>) -> io::Result<Plan> {
     })
 }
 
+/// The `--raise` mode.
+fn raise(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let signal = number(args.next())?;
+    for flag in args {
+        // SAFETY: ignoring installs no handler, and the set is initialized before it is read.
+        let done = unsafe {
+            match flag.to_str() {
+                Some("--ignore") => libc::signal(signal, libc::SIG_IGN) != libc::SIG_ERR,
+                Some("--block") => {
+                    let mut set = std::mem::zeroed::<libc::sigset_t>();
+                    libc::sigemptyset(&mut set) == 0
+                        && libc::sigaddset(&mut set, signal) == 0
+                        && libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) == 0
+                }
+                _ => false,
+            }
+        };
+        if !done {
+            return Err(invalid("cannot apply the signal option"));
+        }
+    }
+    terminate_by_signal(signal);
+    Ok(())
+}
+
 fn main() -> ExitCode {
     if stands_in() {
         return match record() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::from(USAGE),
+        };
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == "--raise")
+    {
+        return match raise(std::env::args_os().skip(2)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::from(USAGE),
         };

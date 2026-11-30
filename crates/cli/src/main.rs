@@ -1,12 +1,13 @@
 //! The `winter` executable: composition root and sole owner of the process streams.
 //!
 //! [`run`] classifies the command line, captures the host inputs of the selected route only and
-//! hands them to the platform. `main` alone reads `std::env`, the clock and the host adapters.
+//! hands them to the platform. `main` alone reads `std::env`, takes the wall-clock launch
+//! instant and wires the host adapters.
 
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,7 +17,8 @@ use winter_platform::{
     CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest, HostFiles,
     HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Process, Reply, Request,
     Route, UnixProcess, capture_failure_reply, classify, control_reply, dispatch_failure_reply,
-    legacy_failure_reply, run_dispatch, run_legacy, terminate_by_signal, usage_reply, xdg_homes,
+    legacy_failure_reply, note_closed_standard_streams, run_dispatch, run_legacy,
+    standard_stream_was_closed, terminate_by_signal, usage_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};
@@ -24,17 +26,51 @@ use winter_platform::{launch_failure_reply, run_sample};
 /// The target this launcher was built for, exported by the build script.
 const TARGET: &str = env!("WINTER_TARGET");
 
+/// Runs at load, before the Rust runtime reopens a closed standard stream.
+// SAFETY: both sections hold C function pointers the loader calls before `main`, and this one
+// only queries descriptor flags and sets an atomic.
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(
+    target_vendor = "apple",
+    unsafe(link_section = "__DATA,__mod_init_func")
+)]
+static NOTE_CLOSED_STREAMS: extern "C" fn() = note_closed_standard_streams;
+
+/// A standard stream as inherited: one closed at entry rejects every write.
+struct Inherited(Option<std::fs::File>);
+
+impl Inherited {
+    /// Takes descriptor `fd`, 1 or 2, directly: std's stdout and stderr wrappers suppress
+    /// `EBADF`, but write failures are part of the executable contract.
+    fn stream(fd: RawFd) -> Self {
+        // SAFETY: nothing else owns a standard descriptor, and the value lives until `main`
+        // returns, so it is not closed before a replacement.
+        Self((!standard_stream_was_closed(fd)).then(|| unsafe { std::fs::File::from_raw_fd(fd) }))
+    }
+}
+
+impl Write for Inherited {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Some(file) => file.write(bytes),
+            None => Err(io::Error::other("the stream is closed")),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
+
 fn main() -> ExitCode {
     // Read first: the launch instant is that of the launcher's entry.
     let launched = SystemTime::now();
     let identity = CliIdentity {
         version: env!("CARGO_PKG_VERSION"),
     };
-    // Use the inherited descriptors directly: std's stdout/stderr wrappers intentionally
-    // suppress EBADF, but write failures are part of the executable contract. Both live until
-    // `main` returns, so neither is closed before a replacement.
-    let mut stdout = unsafe { std::fs::File::from_raw_fd(1) };
-    let mut stderr = unsafe { std::fs::File::from_raw_fd(2) };
+    let mut stdout = Inherited::stream(1);
+    let mut stderr = Inherited::stream(2);
     let mut cwd = std::env::current_dir;
     let mut environment = || std::env::vars_os().collect();
     let host = Host {
@@ -522,6 +558,30 @@ mod tests {
             assert!(ran.diagnostics.is_empty(), "{args:?}");
             assert_eq!(ran.outcome.signal, None);
         }
+    }
+
+    #[cfg(feature = "dev-sample")]
+    #[test]
+    fn the_sample_captures_only_the_environment_and_writes_no_verbose_line() {
+        let scenario = Scenario {
+            cwd: None,
+            env: entries(&[("WINTER_DEV_SAMPLE_PATH", "/opt/sample")]),
+            ..Scenario::default()
+        };
+        let ran = scenario.run(&["-v", "sample", "x"]);
+        assert_eq!(ran.events, ["environment", "replace"]);
+        assert!(ran.diagnostics.is_empty());
+        assert_eq!(ran.replaced[0].args, ["x"]);
+    }
+
+    #[test]
+    fn a_closed_stream_rejects_bytes_and_accepts_an_empty_reply() {
+        let mut out = Inherited(None);
+        let mut err = Vec::new();
+        assert_eq!(write_reply(&reply("out", "", 0), &mut out, &mut err), 1);
+        let mut err = Inherited(None);
+        assert_eq!(write_reply(&reply("", "", 0), &mut out, &mut err), 0);
+        assert_eq!(write_reply(&reply("", "usage", 2), &mut out, &mut err), 1);
     }
 
     #[test]

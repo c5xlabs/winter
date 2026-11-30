@@ -19,9 +19,10 @@ const PROJECT: &str =
 /// What stands in for a launched program.
 #[derive(Clone, Copy, Debug)]
 pub enum StandIn<'a> {
-    /// The `winter-process-fixture` binary at this path, symlinked in under the program's name,
-    /// which reports a [`Record`]. Unlike a shell it leaves the environment as it is.
-    Recorder(&'a Path),
+    /// The program at this path, symlinked in under the stand-in's name. Linking the
+    /// `winter-process-fixture` binary gives a stand-in that reports a [`Record`] and, unlike a
+    /// shell, leaves the environment as it is.
+    Link(&'a Path),
     /// A `/bin/sh` script with this body.
     Script(&'a str),
 }
@@ -43,7 +44,7 @@ pub fn write_cached_component(
     let executable = release.join(&name);
     fs::create_dir_all(release.join("bin"))?;
     match stand_in {
-        StandIn::Recorder(recorder) => symlink(recorder, &executable)?,
+        StandIn::Link(recorder) => symlink(recorder, &executable)?,
         StandIn::Script(body) => write_script(&executable, body)?,
     }
     fs::write(
@@ -74,16 +75,26 @@ pub fn enable_legacy(root: &Path) -> io::Result<()> {
     )
 }
 
+/// How a stub `uv` ends once it has installed the entrypoint.
+#[derive(Clone, Copy, Debug)]
+pub enum UvEnd<'a> {
+    /// It exits 0.
+    Success,
+    /// It kills itself with this signal, named as `kill` takes it, such as `TERM`.
+    Signal(&'a str),
+}
+
 /// Writes `bin/uv`, a stub that appends `run` to `$RUNS` when that is set and installs
-/// `entrypoint` as the synchronized environment's `bin/winter`. It needs no `PATH`.
-pub fn write_stub_uv(bin: &Path, entrypoint: StandIn) -> io::Result<()> {
+/// `entrypoint` as the synchronized environment's `bin/winter`, then ends as `end` says. A
+/// failed step ends it first. It needs no `PATH`.
+pub fn write_stub_uv(bin: &Path, entrypoint: StandIn, end: UvEnd) -> io::Result<()> {
     fs::create_dir_all(bin)?;
     let quoted = |path: &Path| match path.to_str() {
         Some(path) if !path.contains('\'') => Ok(format!("'{path}'")),
         _ => Err(io::Error::other("the fixture path cannot be quoted")),
     };
     let install = match entrypoint {
-        StandIn::Recorder(recorder) => format!("/bin/ln -sf {}", quoted(recorder)?),
+        StandIn::Link(recorder) => format!("/bin/ln -sf {}", quoted(recorder)?),
         StandIn::Script(body) => {
             let template = bin.join("entrypoint-template");
             fs::write(&template, format!("#!/bin/sh\n{body}\n"))?;
@@ -93,12 +104,17 @@ pub fn write_stub_uv(bin: &Path, entrypoint: StandIn) -> io::Result<()> {
             format!("/bin/cp -p {}", quoted(&template)?)
         }
     };
+    let end = match end {
+        UvEnd::Success => String::new(),
+        UvEnd::Signal(name) => format!("\nkill -{name} $$"),
+    };
     write_script(
         &bin.join("uv"),
         &format!(
-            "[ -z \"${{RUNS-}}\" ] || echo run >> \"$RUNS\"\n\
+            "set -e\n\
+             [ -z \"${{RUNS-}}\" ] || echo run >> \"$RUNS\"\n\
              /bin/mkdir -p \"$UV_PROJECT_ENVIRONMENT/bin\"\n\
-             {install} \"$UV_PROJECT_ENVIRONMENT/bin/winter\""
+             {install} \"$UV_PROJECT_ENVIRONMENT/bin/winter\"{end}"
         ),
     )
 }

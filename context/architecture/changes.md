@@ -4,6 +4,9 @@
 
 Touch these in order. Each step names the method that verifies it (see [the matrix](../verification/matrix.md)).
 
+First check the name against `LEGACY_COMMANDS` in `cli.rs`. A registered subcommand takes that name over from the legacy
+CLI, so using one changes what existing invocations run and is not routine.
+
 1. `crates/platform/src/cli.rs`: the `Command` built in `command()`, a `Request` or `Control` variant, `classify`'s
    `select_route`, and the reply renderer. `select_route` answers a registered command with help until it maps the
    command's matches to its `Request`. Verify with `winter:unit-test`.
@@ -25,6 +28,7 @@ These are architectural decisions:
 - a workspace dependency edge
 - a facade contract other packages rely on
 - stream or exit-code ownership
+- taking a command name over from the legacy CLI
 - executable identity
 - the configuration and feature chain
 

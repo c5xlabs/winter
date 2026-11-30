@@ -1,4 +1,5 @@
-//! The process-replacement port, its Unix adapter, and termination of the launcher by a signal.
+//! The process-replacement port, its Unix adapter, the standard streams inherited closed, and
+//! termination of the launcher by a signal.
 
 use std::convert::Infallible;
 use std::ffi::{CString, OsString};
@@ -6,6 +7,7 @@ use std::io;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::exec_image::{ExecImage, cstring};
 
@@ -24,6 +26,29 @@ pub struct ExecRequest {
     pub inherited_fds: Vec<OwnedFd>,
 }
 
+/// The standard streams [`note_closed_standard_streams`] found closed, a bit per descriptor.
+static CLOSED_AT_ENTRY: AtomicU8 = AtomicU8::new(0);
+
+/// Records which of descriptors 0, 1 and 2 are closed.
+///
+/// The Rust runtime opens `/dev/null` over a closed standard stream before `main`, so an
+/// executable runs this from a load-time initializer. [`UnixProcess`] then hands those streams
+/// to the new image closed again.
+pub extern "C" fn note_closed_standard_streams() {
+    for fd in 0..=libc::STDERR_FILENO {
+        // SAFETY: querying descriptor flags takes no pointers and fails only when closed.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+            CLOSED_AT_ENTRY.fetch_or(1 << fd, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether [`note_closed_standard_streams`] found the standard stream `fd` closed.
+pub fn standard_stream_was_closed(fd: RawFd) -> bool {
+    (0..=libc::STDERR_FILENO).contains(&fd)
+        && CLOSED_AT_ENTRY.load(Ordering::Relaxed) & (1 << fd) != 0
+}
+
 /// Port: replaces the current process image. Returns only on failure.
 pub trait Process {
     fn replace(&mut self, request: ExecRequest) -> io::Result<Infallible>;
@@ -35,7 +60,8 @@ pub trait Process {
 /// for `ENOEXEC`, and neither searches `PATH` for an absolute handoff.
 ///
 /// The environment is the request's alone; the process's own is never read. Standard streams are
-/// left as they are, open or closed. A failed replacement closes every owned descriptor and may
+/// left as they are, open or closed, and one noted closed at entry is closed by the replacement.
+/// A failed replacement closes every owned descriptor and may
 /// leave the working directory changed, so the caller should only report and exit.
 #[derive(Debug, Default)]
 pub struct UnixProcess;
@@ -79,11 +105,16 @@ fn refuse_standard_streams(fds: Vec<OwnedFd>) -> io::Result<Vec<OwnedFd>> {
     ))
 }
 
-fn clear_close_on_exec(fd: RawFd) -> io::Result<()> {
-    // SAFETY: fcntl flag reads and writes take no pointers; the caller owns `fd`.
+fn set_close_on_exec(fd: RawFd, close: bool) -> io::Result<()> {
+    // SAFETY: fcntl flag reads and writes take no pointers.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
-        if flags == -1 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+        let wanted = if close {
+            flags | libc::FD_CLOEXEC
+        } else {
+            flags & !libc::FD_CLOEXEC
+        };
+        if flags == -1 || libc::fcntl(fd, libc::F_SETFD, wanted) == -1 {
             return Err(io::Error::last_os_error());
         }
     }
@@ -110,7 +141,13 @@ impl Process for UnixProcess {
             }
         }
         for fd in &inherited_fds {
-            clear_close_on_exec(fd.as_raw_fd())?;
+            set_close_on_exec(fd.as_raw_fd(), false)?;
+        }
+        // The runtime's stand-in stays usable if the replacement fails.
+        for fd in 0..=libc::STDERR_FILENO {
+            if standard_stream_was_closed(fd) {
+                set_close_on_exec(fd, true)?;
+            }
         }
         // The Rust runtime ignores SIGPIPE and ignored dispositions survive execve, so the new
         // image would inherit it. Reset to default for the handoff and restore on failure so

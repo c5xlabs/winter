@@ -920,7 +920,7 @@ mod legacy_launch {
 
     use super::*;
     use winter_test_harness::{
-        StandIn, enable_legacy, write_legacy_source, write_script, write_stub_uv,
+        StandIn, UvEnd, enable_legacy, write_legacy_source, write_script, write_stub_uv,
     };
 
     /// Records the request, drops it as a failed replacement does and fails with `errno`.
@@ -966,7 +966,7 @@ mod legacy_launch {
         let cli = write_legacy_source(&ws).unwrap();
         enable_legacy(&ws).unwrap();
         let bin = root.join("bin");
-        write_stub_uv(&bin, StandIn::Script("")).unwrap();
+        write_stub_uv(&bin, StandIn::Script(""), UvEnd::Success).unwrap();
         let marker = root.join("decoy-ran");
         let decoy = format!(": > '{}'", marker.display());
         write_script(&bin.join("winter"), &decoy).unwrap();

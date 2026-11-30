@@ -11,7 +11,8 @@
 //! executable identity and captured inputs. [`classify`] routes a command line to a [`Route`],
 //! whose foundation [`Request`] is answered with a [`Reply`]. [`xdg_homes`] derives the
 //! directories dispatch reads from a captured environment, and [`capture_failure_reply`] renders
-//! a [`CaptureError`].
+//! a [`CaptureError`]. [`note_closed_standard_streams`], run at load, lets a replacement hand
+//! over closed the standard streams the executable inherited closed.
 //!
 //! The [`Process`], [`ConfigFiles`] and [`LegacySetup`] ports, [`resolve`], [`prepare`],
 //! [`run_dispatch`], [`dispatch_failure_reply`] and the capture, dispatch and legacy launch
@@ -22,8 +23,9 @@
 //!     CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
 //!     HostFiles, HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Process,
 //!     Role, Selection, SelectionSource, UnixProcess, Version, VersionError, XdgHomes,
-//!     capture_failure_reply, dispatch_failure_reply, legacy_failure_reply, prepare, resolve,
-//!     run_dispatch, run_legacy, terminate_by_signal, xdg_homes,
+//!     capture_failure_reply, dispatch_failure_reply, legacy_failure_reply,
+//!     note_closed_standard_streams, prepare, resolve, run_dispatch, run_legacy,
+//!     standard_stream_was_closed, terminate_by_signal, xdg_homes,
 //! };
 //! ```
 #![cfg_attr(
@@ -53,7 +55,10 @@ pub use dispatch::{
     resolve, run_dispatch,
 };
 pub use legacy::{HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, run_legacy};
-pub use process::{ExecRequest, Process, UnixProcess, terminate_by_signal};
+pub use process::{
+    ExecRequest, Process, UnixProcess, note_closed_standard_streams, standard_stream_was_closed,
+    terminate_by_signal,
+};
 #[cfg(feature = "dev-sample")]
 pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
 pub use selection::{ConfigFiles, HostFiles, Version, VersionError};

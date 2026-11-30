@@ -21,7 +21,9 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   private modules. Only `sample.rs` is limited to the `dev-sample` feature.
 - `capture.rs` derives the XDG directories from an environment snapshot the caller passes in and renders the reply for
   an input that cannot be captured. It reads nothing from the process.
-- `process.rs` also owns ending the launcher by a signal.
+- `process.rs` also owns ending the launcher by a signal and the record of the standard streams closed at entry, which a
+  replacement closes again. `main.rs` takes that record from a load-time initializer, before the Rust runtime reopens
+  them, and fails its own writes to them.
 - `exec_image.rs` owns the argument and environment image for a direct `execve`, which the process adapter and the uv
   synchronizer share.
 - `legacy.rs` has three private children, each holding one adapter's effects. `legacy/venv.rs` owns the legacy venv
@@ -44,7 +46,7 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 - The platform returns `Reply`, `UsageError`, `LaunchError`, `LegacyError` or `CaptureError` values and never writes a
   stream. For legacy setup it points the synchronizer child's two output streams at the launcher's stderr; the platform
   itself writes nothing there.
-- `crates/cli/src/main.rs` alone reads `std::env`, the clock and the host adapters. It takes the launch instant at
+- `crates/cli/src/main.rs` alone reads `std::env` and wires the host adapters. It takes the wall-clock launch instant at
   entry, and captures the working directory and one environment snapshot only for the route that needs them. A
   foundation control or usage error captures nothing; only component dispatch derives XDG directories.
 - `crates/cli/build.rs` exports the compile target, which `main.rs` injects into dispatch.

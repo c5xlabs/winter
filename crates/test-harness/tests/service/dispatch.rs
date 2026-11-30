@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use winter_test_harness::{
-    Invocation, Observation, Record, ReplyStream, RuntimeFixture, StandIn, Termination,
+    Invocation, Observation, Record, ReplyStream, RuntimeFixture, StandIn, Termination, UvEnd,
     enable_legacy, invoke, write_cached_component, write_legacy_source, write_script,
     write_stub_uv,
 };
 
+use super::process_adapter::DESCRIPTORS;
 use super::{Inputs, inputs, isolated};
 
 const ROLES: [&str; 3] = ["workspace", "hub", "runner"];
@@ -105,7 +106,7 @@ impl Workspace {
         let cli = write_legacy_source(&root).unwrap();
         enable_legacy(&root).unwrap();
         let bin = fixture.path().join("bin");
-        write_stub_uv(&bin, entrypoint).unwrap();
+        write_stub_uv(&bin, entrypoint, UvEnd::Success).unwrap();
         let marker = fixture.path().join("tmp/decoy-ran");
         write_script(&bin.join("winter"), &format!(": > '{}'", marker.display())).unwrap();
         Self { fixture, root, cli }
@@ -138,7 +139,7 @@ fn each_cached_component_launches_with_the_others_absent() {
         let executable = cache(
             &fixture.path().join("cache"),
             role,
-            StandIn::Recorder(&input.process_fixture),
+            StandIn::Link(&input.process_fixture),
         );
         let tail = [
             OsString::from("a b"),
@@ -182,7 +183,7 @@ fn modern_directories_fall_back_to_home() {
         cache(
             &home.join(".cache"),
             "hub",
-            StandIn::Recorder(&input.process_fixture),
+            StandIn::Link(&input.process_fixture),
         );
         let mut call = launcher(&fixture, &input, &["hub"]);
         for key in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
@@ -199,7 +200,7 @@ fn modern_directories_fall_back_to_home() {
 #[test]
 fn modern_capture_failures_exit_126_and_legacy_needs_no_home() {
     let input = inputs();
-    let workspace = Workspace::new(StandIn::Recorder(&input.process_fixture));
+    let workspace = Workspace::new(StandIn::Link(&input.process_fixture));
     let homeless = |mut call: Invocation| {
         for key in ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
             call.env.remove(&OsString::from(key));
@@ -316,7 +317,7 @@ fn assert_python(call: Invocation, source: &Path, args: &[&str], cwd: &Path, inv
 #[test]
 fn enabled_python_launches_for_every_spelling() {
     let input = inputs();
-    let workspace = Workspace::new(StandIn::Recorder(&input.process_fixture));
+    let workspace = Workspace::new(StandIn::Link(&input.process_fixture));
     let nested = workspace.root.join("a/b");
     fs::create_dir_all(&nested).unwrap();
     let from_nested = |args: &[&str]| {
@@ -328,6 +329,8 @@ fn enabled_python_launches_for_every_spelling() {
         let call = from_nested(args);
         assert_python(call, &workspace.cli, args, &workspace.cli, &nested);
     }
+    // The run record that the refusal cases rely on is written.
+    assert!(workspace.synchronized());
 
     // The override tree supplies Python only: the target and its permission stay.
     let other = workspace.fixture.path().join("tmp/other source");
@@ -351,7 +354,7 @@ fn enabled_python_launches_for_every_spelling() {
 #[test]
 fn init_bootstraps_the_current_directory() {
     let input = inputs();
-    let workspace = Workspace::new(StandIn::Recorder(&input.process_fixture));
+    let workspace = Workspace::new(StandIn::Link(&input.process_fixture));
     let fresh = workspace.fixture.path().join("tmp/fresh");
     let cli = write_legacy_source(&fresh).unwrap();
     let mut call = workspace.call(&input, &["init", "--json"]);
@@ -367,7 +370,7 @@ fn init_bootstraps_the_current_directory() {
 fn explicit_groups_never_fall_back_to_python() {
     let input = inputs();
     // The flag is enabled, and a legacy launch from here would synchronize.
-    let workspace = Workspace::new(StandIn::Recorder(&input.process_fixture));
+    let workspace = Workspace::new(StandIn::Link(&input.process_fixture));
     for role in ROLES {
         let call = workspace.call(&input, &[role]);
         refused(call, 127, &["winter: cannot run", "no version is selected"]);
@@ -380,13 +383,13 @@ fn explicit_groups_never_fall_back_to_python() {
         .unwrap();
         let call = workspace.call(&input, &[role]);
         refused(call, 127, &["winter: cannot run", "is not cached"]);
-        let release = cache(
+        let executable = cache(
             &workspace.fixture.path().join("cache"),
             role,
-            StandIn::Recorder(&input.process_fixture),
+            StandIn::Link(&input.process_fixture),
         );
-        let manifest = release.parent().unwrap().parent().unwrap();
-        fs::write(manifest.join("component.toml"), "role = ").unwrap();
+        let release = executable.parent().unwrap().parent().unwrap();
+        fs::write(release.join("component.toml"), "role = ").unwrap();
         let call = workspace.call(&input, &[role]);
         refused(call, 126, &["winter: cannot run", "component.toml"]);
     }
@@ -396,7 +399,7 @@ fn explicit_groups_never_fall_back_to_python() {
 #[test]
 fn rejected_command_lines_dispatch_nothing() {
     let input = inputs();
-    let workspace = Workspace::new(StandIn::Recorder(&input.process_fixture));
+    let workspace = Workspace::new(StandIn::Link(&input.process_fixture));
     let cache_home = workspace.fixture.path().join("cache");
     fs::write(
         workspace.root.join(".winterrc"),
@@ -404,7 +407,7 @@ fn rejected_command_lines_dispatch_nothing() {
     )
     .unwrap();
     for role in ["workspace", "hub"] {
-        cache(&cache_home, role, StandIn::Recorder(&input.process_fixture));
+        cache(&cache_home, role, StandIn::Link(&input.process_fixture));
     }
     for args in [
         &["unknown"][..],
@@ -501,30 +504,100 @@ fn root_verbosity_stays_on_stderr() {
 #[test]
 fn a_signalled_synchronizer_ends_the_launcher_by_that_signal() {
     let input = inputs();
-    let workspace = Workspace::new(StandIn::Script("echo python-ran"));
-    // The environment it leaves would run, so only the launcher's stop keeps Python out.
-    write_script(
-        &workspace.fixture.path().join("bin/uv"),
-        "/bin/mkdir -p \"$UV_PROJECT_ENVIRONMENT/bin\"\n\
-         /bin/cp -p \"${0%/*}/entrypoint-template\" \"$UV_PROJECT_ENVIRONMENT/bin/winter\"\n\
-         kill -TERM $$",
-    )
-    .unwrap();
+    // The launcher ignores SIGPIPE and its synchronizer does not, so ending by it needs the
+    // default disposition back.
+    for (name, signal) in [("TERM", libc::SIGTERM), ("PIPE", libc::SIGPIPE)] {
+        let workspace = Workspace::new(StandIn::Script("echo python-ran"));
+        // The environment it leaves would run, so only the launcher's stop keeps Python out.
+        write_stub_uv(
+            &workspace.fixture.path().join("bin"),
+            StandIn::Script("echo python-ran"),
+            UvEnd::Signal(name),
+        )
+        .unwrap();
 
-    let result = observe(workspace.call(&input, &["ws"]));
-    let text = error_text(&result);
-    assert_eq!(
-        result.termination,
-        Termination::Signal(libc::SIGTERM),
-        "{text}"
-    );
-    assert!(result.stdout.is_empty());
-    assert!(text.starts_with(LEGACY_FAILURE), "{text}");
+        let result = observe(workspace.call(&input, &["ws"]));
+        let text = error_text(&result);
+        assert_eq!(result.termination, Termination::Signal(signal), "{text}");
+        assert!(workspace.synchronized());
+        assert!(workspace.cli.join(".venv/bin/winter").exists(), "{text}");
+        assert!(result.stdout.is_empty());
+        assert!(text.starts_with(LEGACY_FAILURE), "{text}");
 
-    // A diagnostic that cannot be written is an ordinary stream failure.
-    let mut unwritable = workspace.call(&input, &["ws"]);
-    unwritable.reject_reply_writes = Some(ReplyStream::Stderr);
-    let result = observe(unwritable);
-    assert_eq!(result.termination, Termination::Code(1));
-    assert!(result.stdout.is_empty());
+        // A diagnostic that cannot be written is an ordinary stream failure.
+        let mut unwritable = workspace.call(&input, &["ws"]);
+        unwritable.reject_reply_writes = Some(ReplyStream::Stderr);
+        let result = observe(unwritable);
+        assert_eq!(result.termination, Termination::Code(1));
+        assert!(result.stdout.is_empty());
+    }
+}
+
+/// Runs the launcher from a shell that applies `redirections` to it.
+fn redirected(mut call: Invocation, redirections: &str) -> Observation {
+    let mut args = vec![
+        "-c".into(),
+        format!("exec \"$@\" {redirections}").into(),
+        "redirected".into(),
+        call.executable.into_os_string(),
+    ];
+    args.append(&mut call.args);
+    call.executable = "/bin/sh".into();
+    call.args = args;
+    observe(call)
+}
+
+#[test]
+fn closed_standard_streams_reach_the_program_closed() {
+    let input = inputs();
+    // Both stand-ins are `/bin/sh` itself, given the probe with `-c`: a shell reading a script
+    // file may reopen a closed stream.
+    let shell = StandIn::Link(Path::new("/bin/sh"));
+    let workspace = Workspace::new(shell);
+    select(&workspace.root.join(".winterrc"), "hub");
+    cache(&workspace.fixture.path().join("cache"), "hub", shell);
+    let states = workspace.fixture.path().join("tmp/states");
+    let probe = |before: &[&str], after: &[&str]| {
+        let mut args: Vec<OsString> = before.iter().map(Into::into).collect();
+        args.extend(["-c", DESCRIPTORS, "probe"].map(OsString::from));
+        args.push(states.clone().into());
+        args.extend(after.iter().map(OsString::from));
+        args
+    };
+    // A legacy launch from an option prefix forwards the vector as it is.
+    for args in [probe(&["hub"], &[]), probe(&[], &["ws"])] {
+        for (redirections, closed) in [
+            ("", &[][..]),
+            ("<&-", &[0][..]),
+            (">&-", &[1]),
+            ("2>&-", &[2]),
+            ("<&- >&- 2>&-", &[0, 1, 2]),
+        ] {
+            let result = redirected(workspace.call(&input, &args), redirections);
+            let case = format!("{:?} {redirections}: {}", args[0], error_text(&result));
+            assert_eq!(result.termination, Termination::Code(0), "{case}");
+            let expected: String = [0, 1, 2, 7]
+                .map(|n| {
+                    let open = n != 7 && !closed.contains(&n);
+                    format!(" {n}={}", if open { "open" } else { "closed" })
+                })
+                .concat();
+            assert_eq!(fs::read_to_string(&states).unwrap(), expected, "{case}");
+            fs::remove_file(&states).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_write_to_a_closed_stream_fails() {
+    let input = inputs();
+    let workspace = Workspace::new(StandIn::Script(""));
+    let code = |args: &[&str], redirections| {
+        redirected(workspace.call(&input, args), redirections).termination
+    };
+    assert_eq!(code(&["--help"], ">&-"), Termination::Code(1));
+    assert_eq!(code(&["--help"], "2>&-"), Termination::Code(0));
+    assert_eq!(code(&["--bogus"], "2>&-"), Termination::Code(1));
+    // The verbose line cannot be written, so nothing is launched.
+    assert_eq!(code(&["-v", "ws"], "2>&-"), Termination::Code(1));
 }
