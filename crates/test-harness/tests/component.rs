@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use winter_platform::{
     CliIdentity, ConfigFiles, Control, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
     LegacyRequest, Process, Reply, Request, Role, Route, Selection, SelectionSource, classify,
-    control_reply, parse, resolve, usage_reply,
+    control_reply, resolve, usage_reply,
 };
 
 const ID: CliIdentity = CliIdentity {
@@ -23,8 +23,16 @@ fn argv(args: &[&str]) -> Vec<OsString> {
         .collect()
 }
 
+/// The request of a command line the platform answers itself.
+fn foundation(args: Vec<OsString>) -> Result<Request, winter_platform::UsageError> {
+    match classify(args, &ID)?.route {
+        Route::Foundation(request) => Ok(request),
+        other => panic!("expected a foundation route, got {other:?}"),
+    }
+}
+
 fn reply(args: Vec<OsString>) -> Reply {
-    match parse(args, &ID) {
+    match foundation(args) {
         Ok(Request::Control(control)) => control_reply(control, ID),
         #[cfg(feature = "dev-sample")]
         Ok(Request::Sample(_)) => panic!("unexpected sample request"),
@@ -45,10 +53,21 @@ fn facade_help_and_identity() {
     let text = String::from_utf8(bare.stdout.clone()).unwrap();
     assert!(text.contains("Usage: winter") && !text.contains('\x1b'));
     assert!(text.lines().all(|line| line.chars().count() <= 100));
+    for advertised in [
+        "winter workspace",
+        "winter hub",
+        "winter runner",
+        "enable-legacy-winter",
+        "--winter=PATH",
+        "winter init",
+        "--verbose",
+    ] {
+        assert!(text.contains(advertised), "missing {advertised}: {text}");
+    }
     assert_eq!(reply(vec![OsString::from_vec(vec![0xff])]), bare);
     for flag in ["-V", "--version"] {
         assert_eq!(
-            parse(argv(&[flag]), &ID).unwrap(),
+            foundation(argv(&[flag])).unwrap(),
             Request::Control(Control::Version)
         );
         let version = reply(argv(&[flag]));
@@ -833,7 +852,7 @@ mod sample {
         path: Option<OsString>,
         process: &mut RecordingProcess,
     ) -> Result<Infallible, LaunchError> {
-        let Request::Sample(request) = parse(args, &ID).unwrap() else {
+        let Request::Sample(request) = foundation(args).unwrap() else {
             panic!("expected sample request");
         };
         let mut inherited = vec![(OsString::from("KEEP"), OsString::from_vec(vec![0xfe]))];
@@ -900,7 +919,9 @@ mod legacy_launch {
     };
 
     use super::*;
-    use winter_test_harness::write_script;
+    use winter_test_harness::{
+        StandIn, UvEnd, enable_legacy, write_legacy_source, write_script, write_stub_uv,
+    };
 
     /// Records the request, drops it as a failed replacement does and fails with `errno`.
     struct Failing {
@@ -930,11 +951,6 @@ mod legacy_launch {
         }
     }
 
-    fn write(path: &Path, content: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-
     /// Whether nobody holds the lease on `lease_file`.
     fn lease_is_free(lease_file: &Path) -> bool {
         let file = fs::File::open(lease_file).unwrap();
@@ -947,25 +963,10 @@ mod legacy_launch {
         let tree = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tree.path()).unwrap();
         let ws = root.join("ws");
-        let cli = ws.join("tools/winter-cli");
-        write(
-            &cli.join("pyproject.toml"),
-            "[project]\nname = \"winter-cli\"\n[project.scripts]\nwinter = \"winter_cli.cli:cli\"\n",
-        );
-        write(&cli.join("src/winter_cli/cli.py"), "");
-        write(
-            &ws.join(".winter/config.toml"),
-            "enable-legacy-winter = true\n",
-        );
+        let cli = write_legacy_source(&ws).unwrap();
+        enable_legacy(&ws).unwrap();
         let bin = root.join("bin");
-        write_script(
-            &bin.join("uv"),
-            r#"echo run >> "$RUNS"
-mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
-printf '#!/bin/sh\n' > "$UV_PROJECT_ENVIRONMENT/bin/winter"
-chmod 700 "$UV_PROJECT_ENVIRONMENT/bin/winter""#,
-        )
-        .unwrap();
+        write_stub_uv(&bin, StandIn::Script(""), UvEnd::Success).unwrap();
         let marker = root.join("decoy-ran");
         let decoy = format!(": > '{}'", marker.display());
         write_script(&bin.join("winter"), &decoy).unwrap();
@@ -1029,5 +1030,61 @@ chmod 700 "$UV_PROJECT_ENVIRONMENT/bin/winter""#,
         // The second launch found the venv warm.
         assert_eq!(fs::read_to_string(runs).unwrap(), "run\n");
         assert!(!marker.exists());
+    }
+}
+
+mod capture {
+    use super::*;
+    use winter_platform::{CaptureError, XdgHomes, capture_failure_reply, xdg_homes};
+
+    fn snapshot(entries: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        entries
+            .iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect()
+    }
+
+    #[test]
+    fn xdg_homes_come_from_the_snapshot_alone() {
+        let derived = |entries: &[(&str, &str)]| xdg_homes(&snapshot(entries)).unwrap();
+        let homes = |config: &str, cache: &str| XdgHomes {
+            config_home: config.into(),
+            cache_home: cache.into(),
+        };
+        assert_eq!(
+            derived(&[("XDG_CONFIG_HOME", "/c"), ("XDG_CACHE_HOME", "/k")]),
+            homes("/c", "/k")
+        );
+        for ignored in ["", "relative"] {
+            assert_eq!(
+                derived(&[
+                    ("HOME", "/h"),
+                    ("XDG_CONFIG_HOME", ignored),
+                    ("XDG_CACHE_HOME", ignored),
+                ]),
+                homes("/h/.config", "/h/.cache")
+            );
+        }
+        for home in [&[][..], &[("HOME", "")], &[("HOME", "rel")]] {
+            assert!(matches!(
+                xdg_homes(&snapshot(home)),
+                Err(CaptureError::Home { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn capture_failures_name_their_route_and_exit_126() {
+        for (role, prefix) in [
+            (Some(Role::Runner), "winter: cannot run runner: "),
+            (None, "winter: cannot run legacy workspace: "),
+        ] {
+            let error = CaptureError::WorkingDirectory(io::ErrorKind::NotFound.into());
+            let reply = capture_failure_reply(role, error);
+            assert_eq!(reply.exit_code, 126);
+            assert!(reply.stdout.is_empty());
+            let text = String::from_utf8(reply.stderr).unwrap();
+            assert!(text.starts_with(prefix) && text.ends_with('\n'), "{text}");
+        }
     }
 }

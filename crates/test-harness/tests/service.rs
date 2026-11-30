@@ -4,8 +4,12 @@ use std::os::unix::ffi::OsStringExt;
 #[cfg(not(feature = "dev-sample"))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use winter_test_harness::{Observation, ReplyStream, RuntimeFixture, Termination, invoke};
+use winter_test_harness::{
+    Observation, ReplyStream, RuntimeFixture, Termination, assert_no_ancestor_selection, invoke,
+};
 
+#[path = "service/dispatch.rs"]
+mod dispatch;
 #[path = "service/process_adapter.rs"]
 mod process_adapter;
 #[path = "service/scope_child.rs"]
@@ -138,6 +142,13 @@ fn unrelated_live_process_is_not_a_driver_scope() {
     }
 }
 
+/// A fresh runtime tree with no version selection above it.
+fn isolated() -> RuntimeFixture {
+    let fixture = RuntimeFixture::new().unwrap();
+    assert_no_ancestor_selection(fixture.path());
+    fixture
+}
+
 fn run(fixture: &RuntimeFixture, cli: &PathBuf, args: Vec<OsString>) -> Observation {
     let mut call = fixture.invocation(cli);
     call.args = args;
@@ -161,7 +172,7 @@ fn clean(fixture: &RuntimeFixture) {
 #[test]
 fn executable_help_and_version() {
     let input = inputs();
-    let fixture = RuntimeFixture::new().unwrap();
+    let fixture = isolated();
     let bare = run(&fixture, &input.cli, args(&[]));
     assert_eq!(bare.termination, Termination::Code(0));
     assert!(
@@ -170,13 +181,19 @@ fn executable_help_and_version() {
     let text = String::from_utf8(bare.stdout.clone()).unwrap();
     assert!(text.contains("Usage: winter") && !text.contains('\x1b') && !text.contains('\r'));
     assert!(text.lines().all(|line| line.chars().count() <= 100));
-    #[cfg(not(feature = "dev-sample"))]
-    for forbidden in ["sample", "workspace", "hub", "runner"] {
-        assert!(
-            !text.contains(forbidden),
-            "unexpected help entry: {forbidden}"
-        );
+    for advertised in [
+        "winter workspace",
+        "winter hub",
+        "winter runner",
+        "enable-legacy-winter",
+        "--winter=PATH",
+        "winter init",
+        "-v, --verbose",
+    ] {
+        assert!(text.contains(advertised), "missing {advertised}: {text}");
     }
+    #[cfg(not(feature = "dev-sample"))]
+    assert!(!text.contains("sample"), "{text}");
     #[cfg(feature = "dev-sample")]
     assert!(text.contains("winter sample [ARG...]"), "{text}");
     for flag in ["-h", "--help"] {
@@ -200,7 +217,7 @@ fn executable_help_and_version() {
 #[test]
 fn executable_unknown_arguments() {
     let input = inputs();
-    let fixture = RuntimeFixture::new().unwrap();
+    let fixture = isolated();
     let cases = [
         (args(&["--bogus"]), Some("--bogus")),
         (args(&["unknown"]), Some("unknown")),
@@ -223,7 +240,7 @@ fn executable_unknown_arguments() {
 #[test]
 fn production_rejects_commands_and_decoys() {
     let input = inputs();
-    let fixture = RuntimeFixture::new().unwrap();
+    let fixture = isolated();
     let marker = fixture.path().join("cwd/decoy-ran");
     for name in ["winter", "sample", "winter-dev-sample"] {
         let path = fixture.path().join("bin").join(name);
@@ -246,13 +263,7 @@ fn production_rejects_commands_and_decoys() {
         fs::remove_file(&marker).unwrap();
     }
     for mode in 0..3 {
-        for case in [
-            args(&["workspace"]),
-            args(&["hub"]),
-            args(&["runner"]),
-            args(&["sample"]),
-            args(&["sample", "--help"]),
-        ] {
+        for case in [args(&["sample"]), args(&["sample", "--help"])] {
             let mut call = fixture.invocation(&input.cli);
             call.args = case.clone();
             call.env
@@ -289,7 +300,7 @@ fn production_rejects_commands_and_decoys() {
 #[test]
 fn executable_reply_write_failures() {
     let input = inputs();
-    let fixture = RuntimeFixture::new().unwrap();
+    let fixture = isolated();
     for flag in ["--help", "--version"] {
         let mut call = fixture.invocation(&input.cli);
         call.args = args(&[flag]);
@@ -353,7 +364,7 @@ mod sample {
     #[test]
     fn replacement_preserves_pid_argv_cwd_and_environment() {
         let input = inputs();
-        let fixture = RuntimeFixture::new().unwrap();
+        let fixture = isolated();
         let mut c = call(
             &fixture,
             &input,
@@ -399,7 +410,7 @@ mod sample {
     #[test]
     fn environment_is_preserved_except_the_exact_sample_key() {
         let input = inputs();
-        let fixture = RuntimeFixture::new().unwrap();
+        let fixture = isolated();
         let mut c = call(&fixture, &input, vec![]);
         c.executable = input.cli.clone();
         c.env.insert(PATH_VAR.into(), "/usr/bin/env".into());
@@ -429,7 +440,7 @@ mod sample {
     #[test]
     fn non_utf8_spaced_executable_path_is_argv0() {
         let input = inputs();
-        let fixture = RuntimeFixture::new().unwrap();
+        let fixture = isolated();
         let mut name = b"sample ".to_vec();
         // macOS filesystems reject names that are not valid UTF-8; use a non-ASCII name there.
         if cfg!(target_os = "macos") {
@@ -449,7 +460,7 @@ mod sample {
     #[test]
     fn streams_stdin_and_exit_status_pass_through() {
         let input = inputs();
-        let fixture = RuntimeFixture::new().unwrap();
+        let fixture = isolated();
         let mut c = call(&fixture, &input, vec!["copy-stdin".into()]);
         c.stdin = vec![0xff, 0x00, b'\n', 0xfe];
         let r = invoke(c).unwrap();
@@ -511,7 +522,7 @@ mod sample {
     #[test]
     fn invalid_targets_fail_without_shell_or_path_fallback() {
         let input = inputs();
-        let fixture = RuntimeFixture::new().unwrap();
+        let fixture = isolated();
         let cwd = fixture.path().join("cwd");
         let marker = fixture.path().join("tmp/marker");
         let body = format!("printf ran > '{}'\n", marker.display());
@@ -558,7 +569,7 @@ mod sample {
     #[test]
     fn failed_replacement_differs_from_failing_sample() {
         let input = inputs();
-        let fixture = RuntimeFixture::new().unwrap();
+        let fixture = isolated();
         let sample = invoke(call(&fixture, &input, vec!["exit".into(), "1".into()])).unwrap();
         assert_eq!(sample.termination, Termination::Code(1));
         assert_eq!(sample.stdout, b"sample exit 1\n");
@@ -573,7 +584,7 @@ mod sample {
     #[test]
     fn timeout_leaves_no_owned_fixture() {
         let input = inputs();
-        let fixture = RuntimeFixture::new().unwrap();
+        let fixture = isolated();
         let mut c = call(&fixture, &input, vec!["wait".into()]);
         c.timeout = Duration::from_millis(500);
         let failure = invoke(c).unwrap_err();
@@ -596,7 +607,7 @@ mod sample {
     #[test]
     fn sigpipe_is_not_ignored_in_the_sample() {
         let input = inputs();
-        let fixture = RuntimeFixture::new().unwrap();
+        let fixture = isolated();
         let probe = |c: winter_test_harness::Invocation| -> u64 {
             let r = invoke(c).unwrap();
             let text = String::from_utf8(r.stdout).unwrap();

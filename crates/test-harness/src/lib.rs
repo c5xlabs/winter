@@ -19,6 +19,13 @@
 //!
 //! [`write_script`] writes an executable shell script that stands in for an external program.
 //!
+//! The dispatch fixtures build the trees a launcher reads: [`write_cached_component`] caches a
+//! component under the [`HOST_TARGET`]; [`write_legacy_source`], [`enable_legacy`] and
+//! [`write_stub_uv`] make a legacy workspace or source tree whose synchronizer installs a
+//! [`StandIn`] and ends as a [`UvEnd`] says. A recording stand-in is `winter-process-fixture` under the program's name; its
+//! output decodes to a [`Record`]. Call [`assert_no_ancestor_selection`] before dispatching
+//! from a fixture tree.
+//!
 //! The `winter-dev` binary is a private build/test driver, not part of this library's
 //! public API. It owns its Cargo child process groups and selects artifacts using Cargo
 //! metadata and JSON. Build-time Cargo configuration, flags and caches are not the
@@ -42,8 +49,13 @@
 //! for bootstrap, commands and tiers, and the [verification matrix](../../../context/verification/matrix.md).
 
 pub mod architecture;
+mod dispatch;
 mod script;
 
+pub use dispatch::{
+    HOST_TARGET, Record, StandIn, UvEnd, assert_no_ancestor_selection, enable_legacy,
+    write_cached_component, write_legacy_source, write_stub_uv,
+};
 pub use script::write_script;
 
 use std::collections::BTreeMap;

@@ -1,35 +1,264 @@
 //! The `winter` executable: composition root and sole owner of the process streams.
+//!
+//! [`run`] classifies the command line, captures the host inputs of the selected route only and
+//! hands them to the platform. `main` alone reads `std::env`, takes the wall-clock launch
+//! instant and wires the host adapters.
 
-use std::io::Write;
-use std::os::fd::FromRawFd;
+use std::convert::Infallible;
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use winter_platform::{CliIdentity, Reply, Request, control_reply, parse, usage_reply};
+use winter_platform::{
+    CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest, HostFiles,
+    HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Process, Reply, Request,
+    Route, UnixProcess, capture_failure_reply, classify, control_reply, dispatch_failure_reply,
+    legacy_failure_reply, note_closed_standard_streams, run_dispatch, run_legacy,
+    standard_stream_was_closed, terminate_by_signal, usage_reply, xdg_homes,
+};
 #[cfg(feature = "dev-sample")]
-use winter_platform::{UnixProcess, launch_failure_reply, run_sample};
+use winter_platform::{launch_failure_reply, run_sample};
+
+/// The target this launcher was built for, exported by the build script.
+const TARGET: &str = env!("WINTER_TARGET");
+
+/// Runs at load, before the Rust runtime reopens a closed standard stream.
+// SAFETY: both sections hold C function pointers the loader calls before `main`, and this one
+// only queries descriptor flags and sets an atomic.
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(
+    target_vendor = "apple",
+    unsafe(link_section = "__DATA,__mod_init_func")
+)]
+static NOTE_CLOSED_STREAMS: extern "C" fn() = note_closed_standard_streams;
+
+/// A standard stream as inherited: one closed at entry rejects every write.
+struct Inherited(Option<std::fs::File>);
+
+impl Inherited {
+    /// Takes descriptor `fd`, 1 or 2, directly: std's stdout and stderr wrappers suppress
+    /// `EBADF`, but write failures are part of the executable contract.
+    fn stream(fd: RawFd) -> Self {
+        // SAFETY: nothing else owns a standard descriptor, and the value lives until `main`
+        // returns, so it is not closed before a replacement.
+        Self((!standard_stream_was_closed(fd)).then(|| unsafe { std::fs::File::from_raw_fd(fd) }))
+    }
+}
+
+impl Write for Inherited {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Some(file) => file.write(bytes),
+            None => Err(io::Error::other("the stream is closed")),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
 
 fn main() -> ExitCode {
+    // Read first: the launch instant is that of the launcher's entry.
+    let launched = SystemTime::now();
     let identity = CliIdentity {
         version: env!("CARGO_PKG_VERSION"),
     };
-    let reply = match parse(std::env::args_os(), &identity) {
-        Ok(Request::Control(control)) => control_reply(control, identity),
+    let mut stdout = Inherited::stream(1);
+    let mut stderr = Inherited::stream(2);
+    let mut cwd = std::env::current_dir;
+    let mut environment = || std::env::vars_os().collect();
+    let host = Host {
+        cwd: &mut cwd,
+        environment: &mut environment,
+        files: &HostFiles,
+        legacy: &mut HostLegacySetup,
+        process: &mut UnixProcess,
+        diagnostics: &mut stderr,
+    };
+    let outcome = run(std::env::args_os().collect(), launched, identity, host);
+    let code = write_reply(&outcome.reply, &mut stdout, &mut stderr);
+    // A reply that could not be written exits 1 instead of repeating the signal.
+    if let Some(signal) = outcome.signal
+        && code == outcome.reply.exit_code
+    {
+        terminate_by_signal(signal);
+    }
+    ExitCode::from(code)
+}
+
+/// The host effects a route may use. Foundation controls and usage errors use none of them.
+struct Host<'a> {
+    cwd: &'a mut dyn FnMut() -> io::Result<PathBuf>,
+    /// One snapshot of the inherited environment.
+    environment: &'a mut dyn FnMut() -> Vec<(OsString, OsString)>,
+    files: &'a dyn ConfigFiles,
+    legacy: &'a mut dyn LegacySetup,
+    process: &'a mut dyn Process,
+    /// Receives the launcher's verbose line.
+    diagnostics: &'a mut dyn Write,
+}
+
+/// How the launcher ends when it was not replaced.
+struct Outcome {
+    reply: Reply,
+    /// The signal to end by once the reply is written.
+    signal: Option<i32>,
+}
+
+impl From<Reply> for Outcome {
+    fn from(reply: Reply) -> Self {
+        Self {
+            reply,
+            signal: None,
+        }
+    }
+}
+
+/// Routes `argv`. A successful dispatch replaces the process and does not return.
+fn run(argv: Vec<OsString>, launched: SystemTime, identity: CliIdentity, host: Host) -> Outcome {
+    let classification = match classify(argv, &identity) {
+        Ok(classification) => classification,
+        Err(error) => return usage_reply(error).into(),
+    };
+    let verbose = classification.verbose;
+    match classification.route {
+        Route::Foundation(Request::Control(control)) => control_reply(control, identity).into(),
         #[cfg(feature = "dev-sample")]
-        Ok(Request::Sample(request)) => {
-            let inherited = std::env::vars_os().collect();
-            match run_sample(request, inherited, &mut UnixProcess) {
+        Route::Foundation(Request::Sample(request)) => {
+            match run_sample(request, (host.environment)(), host.process) {
                 Ok(never) => match never {},
-                Err(error) => launch_failure_reply(error),
+                Err(error) => launch_failure_reply(error).into(),
             }
         }
-        Err(error) => usage_reply(error),
+        Route::Modern(request) => modern(request, verbose, host),
+        Route::Legacy(request) => legacy(request, verbose, launched, host),
+    }
+}
+
+/// Dispatches a component group to its cached release.
+fn modern(request: DispatchRequest, verbose: bool, host: Host) -> Outcome {
+    let role = request.role;
+    let refused = |error| Outcome::from(capture_failure_reply(Some(role), error));
+    let cwd = match (host.cwd)() {
+        Ok(cwd) => cwd,
+        Err(error) => return refused(CaptureError::WorkingDirectory(error)),
     };
-    // Use the inherited descriptors directly: std's stdout/stderr wrappers intentionally
-    // suppress EBADF, but reply-write failures are part of the executable contract.
-    let mut stdout = unsafe { std::fs::File::from_raw_fd(1) };
-    let mut stderr = unsafe { std::fs::File::from_raw_fd(2) };
-    let code = write_reply(&reply, &mut stdout, &mut stderr);
-    ExitCode::from(code)
+    let inherited = (host.environment)();
+    let homes = match xdg_homes(&inherited) {
+        Ok(homes) => homes,
+        Err(error) => return refused(error),
+    };
+    let env = DispatchEnv {
+        cwd,
+        config_home: homes.config_home,
+        cache_home: homes.cache_home,
+        target: TARGET,
+        inherited,
+    };
+    let mut process = Announcing::new(verbose, host.process, host.diagnostics);
+    match run_dispatch(request, &env, host.files, &mut process) {
+        Ok(never) => match never {},
+        Err(_) if process.failed => unwritten().into(),
+        Err(error) => dispatch_failure_reply(error).into(),
+    }
+}
+
+/// Hands a legacy command, or `init`, to the Python CLI. Needs no XDG directory and no `HOME`.
+fn legacy(request: LegacyRequest, verbose: bool, launched: SystemTime, host: Host) -> Outcome {
+    let refused = |error| Outcome::from(capture_failure_reply(None, error));
+    let launch_time = match launch_time(launched) {
+        Ok(launch_time) => launch_time,
+        Err(error) => return refused(error),
+    };
+    let cwd = match (host.cwd)() {
+        Ok(cwd) => cwd,
+        Err(error) => return refused(CaptureError::WorkingDirectory(error)),
+    };
+    let env = LegacyEnv {
+        cwd,
+        inherited: (host.environment)(),
+        launch_time,
+    };
+    let mut process = Announcing::new(verbose, host.process, host.diagnostics);
+    match run_legacy(request, &env, host.legacy, &mut process) {
+        Ok(never) => match never {},
+        Err(_) if process.failed => unwritten().into(),
+        Err(error) => {
+            let signal = match &error {
+                LegacyError::Sync { status, .. } => status.signal(),
+                _ => None,
+            };
+            Outcome {
+                reply: legacy_failure_reply(error),
+                signal,
+            }
+        }
+    }
+}
+
+/// `launched` as decimal epoch seconds with a fraction.
+fn launch_time(launched: SystemTime) -> Result<OsString, CaptureError> {
+    let since = launched
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| CaptureError::Clock)?;
+    Ok(format!("{}.{:09}", since.as_secs(), since.subsec_nanos()).into())
+}
+
+/// A [`Process`] that, when verbose, writes one launcher line before the replacement. The line
+/// failing to be written stops the replacement.
+struct Announcing<'a> {
+    verbose: bool,
+    process: &'a mut dyn Process,
+    diagnostics: &'a mut dyn Write,
+    failed: bool,
+}
+
+impl<'a> Announcing<'a> {
+    fn new(verbose: bool, process: &'a mut dyn Process, diagnostics: &'a mut dyn Write) -> Self {
+        Self {
+            verbose,
+            process,
+            diagnostics,
+            failed: false,
+        }
+    }
+
+    fn announce(&mut self, request: &ExecRequest) -> io::Result<()> {
+        let mut line = format!("winter: executing {}", request.executable.display());
+        if let Some(cwd) = &request.cwd {
+            line.push_str(&format!(" in {}", cwd.display()));
+        }
+        line.push('\n');
+        self.diagnostics.write_all(line.as_bytes())?;
+        self.diagnostics.flush()
+    }
+}
+
+impl Process for Announcing<'_> {
+    fn replace(&mut self, request: ExecRequest) -> io::Result<Infallible> {
+        if self.verbose
+            && let Err(error) = self.announce(&request)
+        {
+            self.failed = true;
+            return Err(error);
+        }
+        self.process.replace(request)
+    }
+}
+
+/// The reply once a launcher diagnostic could not be written: nothing more, and exit 1.
+fn unwritten() -> Reply {
+    Reply {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        exit_code: 1,
+    }
 }
 
 /// Writes the reply and returns the process exit code; any stream failure yields `1`.
@@ -51,8 +280,17 @@ fn write_reply(reply: &Reply, out: &mut impl Write, err: &mut impl Write) -> u8 
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::Path;
+    use std::process::ExitStatus;
+    use std::time::Duration;
+
     use super::*;
-    use std::io;
+
+    const ID: CliIdentity = CliIdentity {
+        version: "4.5.6-test",
+    };
 
     struct FailWrite;
     impl Write for FailWrite {
@@ -114,5 +352,416 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(write_reply(&r, &mut out, &mut FailWrite), 1);
         assert!(out.is_empty());
+    }
+
+    /// Every host effect, recorded in the order it happened.
+    #[derive(Default)]
+    struct Log(RefCell<Vec<String>>);
+
+    impl Log {
+        fn push(&self, event: impl Into<String>) {
+            self.0.borrow_mut().push(event.into());
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.0.borrow().clone()
+        }
+    }
+
+    /// Selects hub 1.0.0 from `/work/.winterrc` and caches it under `/cache`.
+    struct Files<'a>(&'a Log);
+
+    impl ConfigFiles for Files<'_> {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            self.0.push(format!("read {}", path.display()));
+            if path == Path::new("/work/.winterrc") {
+                return Ok(b"[versions]\nhub = \"1.0.0\"\n".to_vec());
+            }
+            if path == release("/cache").join("component.toml") {
+                let manifest = format!(
+                    "role = \"hub\"\nversion = \"1.0.0\"\ntarget = \"{TARGET}\"\n\
+                     handoff = 1\nexecutable = \"winter-hub\"\n"
+                );
+                return Ok(manifest.into_bytes());
+            }
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+
+    fn release(cache: &str) -> PathBuf {
+        Path::new(cache)
+            .join("winter/versions/hub/1.0.0")
+            .join(TARGET)
+    }
+
+    /// Records what it is given, then answers with `fail` or a request for `/venv/winter`.
+    struct Setup<'a> {
+        log: &'a Log,
+        seen: Vec<(LegacyRequest, LegacyEnv)>,
+        fail: Option<LegacyError>,
+    }
+
+    impl LegacySetup for Setup<'_> {
+        fn prepare(
+            &mut self,
+            request: LegacyRequest,
+            env: &LegacyEnv,
+        ) -> Result<ExecRequest, LegacyError> {
+            self.log.push("setup");
+            self.seen.push((request, env.clone()));
+            match self.fail.take() {
+                Some(error) => Err(error),
+                None => Ok(ExecRequest {
+                    executable: "/venv/winter".into(),
+                    args: vec![],
+                    cwd: Some("/ws/tools/winter-cli".into()),
+                    env: vec![],
+                    inherited_fds: vec![],
+                }),
+            }
+        }
+    }
+
+    /// Records each request and fails as a missing executable does.
+    struct Recording<'a> {
+        log: &'a Log,
+        seen: Vec<ExecRequest>,
+    }
+
+    impl Process for Recording<'_> {
+        fn replace(&mut self, request: ExecRequest) -> io::Result<Infallible> {
+            self.log.push("replace");
+            self.seen.push(request);
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+
+    struct Ran {
+        outcome: Outcome,
+        events: Vec<String>,
+        setup: Vec<(LegacyRequest, LegacyEnv)>,
+        replaced: Vec<ExecRequest>,
+        diagnostics: String,
+    }
+
+    struct Scenario {
+        cwd: Option<&'static str>,
+        env: Vec<(OsString, OsString)>,
+        fail: Option<LegacyError>,
+        launched: SystemTime,
+        unwritable: bool,
+    }
+
+    impl Default for Scenario {
+        fn default() -> Self {
+            Self {
+                cwd: Some("/work"),
+                env: entries(&[("XDG_CONFIG_HOME", "/config"), ("XDG_CACHE_HOME", "/cache")]),
+                fail: None,
+                launched: UNIX_EPOCH + Duration::new(1_700_000_000, 5_000),
+                unwritable: false,
+            }
+        }
+    }
+
+    fn entries(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect()
+    }
+
+    impl Scenario {
+        fn run(self, args: &[&str]) -> Ran {
+            let log = Log::default();
+            let mut cwd = || {
+                log.push("cwd");
+                self.cwd
+                    .map(PathBuf::from)
+                    .ok_or_else(|| io::Error::other("cwd-cause"))
+            };
+            let mut environment = || {
+                log.push("environment");
+                self.env.clone()
+            };
+            let mut setup = Setup {
+                log: &log,
+                seen: vec![],
+                fail: self.fail,
+            };
+            let mut process = Recording {
+                log: &log,
+                seen: vec![],
+            };
+            let mut written = Vec::new();
+            let mut broken = FailWrite;
+            let host = Host {
+                cwd: &mut cwd,
+                environment: &mut environment,
+                files: &Files(&log),
+                legacy: &mut setup,
+                process: &mut process,
+                diagnostics: if self.unwritable {
+                    &mut broken
+                } else {
+                    &mut written
+                },
+            };
+            let argv = std::iter::once("winter")
+                .chain(args.iter().copied())
+                .map(OsString::from)
+                .collect();
+            let outcome = run(argv, self.launched, ID, host);
+            Ran {
+                outcome,
+                events: log.events(),
+                setup: setup.seen,
+                replaced: process.seen,
+                diagnostics: String::from_utf8(written).unwrap(),
+            }
+        }
+    }
+
+    fn stderr(ran: &Ran) -> String {
+        String::from_utf8_lossy(&ran.outcome.reply.stderr).into_owned()
+    }
+
+    fn count(ran: &Ran, event: &str) -> usize {
+        ran.events.iter().filter(|seen| *seen == event).count()
+    }
+
+    #[test]
+    fn foundation_routes_and_usage_errors_touch_no_host_effect() {
+        for (args, code) in [
+            (&[][..], 0),
+            (&["-v"], 0),
+            (&["--verbose"], 0),
+            (&["-h"], 0),
+            (&["--help"], 0),
+            (&["-V"], 0),
+            (&["--version"], 0),
+            (&["-vV"], 0),
+            (&["-v", "--version"], 0),
+            (&["unknown"], 2),
+            (&["--winter"], 2),
+            (&["--winter=x"], 2),
+            (&["--winter=x", "hub"], 2),
+        ] {
+            let scenario = Scenario {
+                cwd: None,
+                env: vec![],
+                ..Scenario::default()
+            };
+            let ran = scenario.run(args);
+            assert_eq!(ran.outcome.reply.exit_code, code, "{args:?}");
+            assert!(ran.events.is_empty(), "{args:?}: {:?}", ran.events);
+            assert!(ran.diagnostics.is_empty(), "{args:?}");
+            assert_eq!(ran.outcome.signal, None);
+        }
+    }
+
+    #[cfg(feature = "dev-sample")]
+    #[test]
+    fn the_sample_captures_only_the_environment_and_writes_no_verbose_line() {
+        let scenario = Scenario {
+            cwd: None,
+            env: entries(&[("WINTER_DEV_SAMPLE_PATH", "/opt/sample")]),
+            ..Scenario::default()
+        };
+        let ran = scenario.run(&["-v", "sample", "x"]);
+        assert_eq!(ran.events, ["environment", "replace"]);
+        assert!(ran.diagnostics.is_empty());
+        assert_eq!(ran.replaced[0].args, ["x"]);
+    }
+
+    #[test]
+    fn a_closed_stream_rejects_bytes_and_accepts_an_empty_reply() {
+        let mut out = Inherited(None);
+        let mut err = Vec::new();
+        assert_eq!(write_reply(&reply("out", "", 0), &mut out, &mut err), 1);
+        let mut err = Inherited(None);
+        assert_eq!(write_reply(&reply("", "", 0), &mut out, &mut err), 0);
+        assert_eq!(write_reply(&reply("", "usage", 2), &mut out, &mut err), 1);
+    }
+
+    #[test]
+    fn modern_captures_once_and_hands_the_inputs_to_dispatch() {
+        let mut scenario = Scenario::default();
+        let native = OsString::from_vec(b"\xff".to_vec());
+        scenario.env.push(("PROBE".into(), native.clone()));
+        let inherited = scenario.env.clone();
+
+        let ran = scenario.run(&["hub", "--flag", "-v"]);
+
+        assert_eq!(count(&ran, "cwd"), 1);
+        assert_eq!(count(&ran, "environment"), 1);
+        assert!(ran.setup.is_empty());
+        let [exec] = &ran.replaced[..] else {
+            panic!("expected one replacement: {:?}", ran.events);
+        };
+        assert_eq!(exec.executable, release("/cache").join("winter-hub"));
+        assert_eq!(exec.args, ["--flag", "-v"]);
+        let mut expected = inherited;
+        expected.push(("WINTER_INVOKED_AS".into(), "winter hub".into()));
+        assert_eq!(exec.env, expected);
+        // The recorder fails as a missing file does.
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        assert!(ran.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn modern_derives_its_directories_from_the_same_snapshot() {
+        let scenario = Scenario {
+            cwd: Some("/elsewhere"),
+            env: entries(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "relative")]),
+            ..Scenario::default()
+        };
+        let ran = scenario.run(&["hub"]);
+        assert_eq!(count(&ran, "environment"), 1);
+        assert!(
+            ran.events
+                .contains(&"read /h/.config/winter/config.toml".to_owned()),
+            "{:?}",
+            ran.events
+        );
+        assert_eq!(ran.outcome.reply.exit_code, 127);
+    }
+
+    #[test]
+    fn legacy_captures_once_without_xdg_or_home() {
+        let scenario = Scenario {
+            env: entries(&[("PATH", "/bin"), ("WINTER_LAUNCH_TIME", "1")]),
+            ..Scenario::default()
+        };
+        let inherited = scenario.env.clone();
+
+        let ran = scenario.run(&["--winter=src", "-v", "init", "--json"]);
+
+        assert_eq!(
+            ran.events,
+            ["cwd", "environment", "setup", "replace"],
+            "legacy reads no selection file"
+        );
+        let [(request, env)] = &ran.setup[..] else {
+            panic!("expected one setup");
+        };
+        assert_eq!(request.args, ["-v", "init", "--json"]);
+        assert_eq!(request.source_override, Some(PathBuf::from("src")));
+        assert_eq!(request.init_index, Some(1));
+        assert_eq!(
+            *env,
+            LegacyEnv {
+                cwd: "/work".into(),
+                inherited,
+                launch_time: "1700000000.000005000".into(),
+            }
+        );
+        assert_eq!(ran.outcome.reply.exit_code, 127);
+    }
+
+    #[test]
+    fn capture_failures_exit_126_and_reach_no_adapter() {
+        let no_cwd = || Scenario {
+            cwd: None,
+            ..Scenario::default()
+        };
+        let no_home = || Scenario {
+            env: vec![],
+            ..Scenario::default()
+        };
+        let early = || Scenario {
+            launched: UNIX_EPOCH - Duration::from_secs(1),
+            ..Scenario::default()
+        };
+        for (scenario, args, prefix, cause) in [
+            (no_cwd(), "hub", "winter: cannot run hub: ", "cwd-cause"),
+            (no_home(), "hub", "winter: cannot run hub: ", "HOME"),
+            (
+                no_cwd(),
+                "ws",
+                "winter: cannot run legacy workspace: ",
+                "cwd-cause",
+            ),
+            (
+                early(),
+                "ws",
+                "winter: cannot run legacy workspace: ",
+                "clock",
+            ),
+        ] {
+            let ran = scenario.run(&["-v", args]);
+            let text = stderr(&ran);
+            assert_eq!(ran.outcome.reply.exit_code, 126, "{text}");
+            assert!(text.starts_with(prefix) && text.contains(cause), "{text}");
+            assert!(ran.setup.is_empty() && ran.replaced.is_empty());
+            assert!(ran.events.iter().all(|event| !event.starts_with("read")));
+        }
+    }
+
+    #[test]
+    fn verbosity_writes_one_line_before_the_replacement() {
+        for (args, line) in [
+            (
+                &["-v", "hub"][..],
+                format!(
+                    "winter: executing {}\n",
+                    release("/cache").join("winter-hub").display()
+                ),
+            ),
+            (
+                &["--verbose", "ws"],
+                "winter: executing /venv/winter in /ws/tools/winter-cli\n".to_owned(),
+            ),
+            (&["hub", "-v"], String::new()),
+        ] {
+            let ran = Scenario::default().run(args);
+            assert_eq!(ran.diagnostics, line, "{args:?}");
+            assert_eq!(ran.replaced.len(), 1);
+            assert!(ran.outcome.reply.stdout.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_unwritable_verbose_line_exits_one_without_replacing() {
+        for args in [["-v", "hub"], ["-v", "ws"]] {
+            let scenario = Scenario {
+                unwritable: true,
+                ..Scenario::default()
+            };
+            let ran = scenario.run(&args);
+            assert!(ran.replaced.is_empty(), "{args:?}");
+            assert_eq!(ran.outcome.reply, unwritten());
+        }
+    }
+
+    #[test]
+    fn only_a_signalled_synchronizer_asks_for_its_signal() {
+        let sync = |raw| LegacyError::Sync {
+            executable: "/bin/uv".into(),
+            status: ExitStatus::from_raw(raw),
+        };
+        // A raw wait status: an exit code is in the high byte, a signal in the low one.
+        const SIGTERM: i32 = 15;
+        for (error, signal, code) in [
+            (sync(SIGTERM), Some(SIGTERM), 143),
+            (sync(3 << 8), None, 3),
+            (LegacyError::NoWorkspace, None, 1),
+        ] {
+            let scenario = Scenario {
+                fail: Some(error),
+                ..Scenario::default()
+            };
+            let ran = scenario.run(&["ws"]);
+            assert_eq!(ran.outcome.signal, signal);
+            assert_eq!(ran.outcome.reply.exit_code, code);
+            assert!(ran.replaced.is_empty());
+        }
+    }
+
+    #[test]
+    fn launch_time_is_epoch_seconds_with_a_fraction() {
+        let at = |secs, nanos| launch_time(UNIX_EPOCH + Duration::new(secs, nanos)).unwrap();
+        assert_eq!(at(1_700_000_000, 0), "1700000000.000000000");
+        assert_eq!(at(7, 999_999_999), "7.999999999");
     }
 }

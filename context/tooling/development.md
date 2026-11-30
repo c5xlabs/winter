@@ -104,3 +104,15 @@ public `winter` executable or its help and version identity, and needs no alias,
 
 This checkout does not install `winter` or change an existing installation. Use `cargo dev run -- ...` or the absolute
 path to `scripts/winter-cli` rather than an unqualified `winter`; an installed workspace CLI can coexist on PATH.
+
+Dispatch commands run through `cargo dev run -- ...` or `scripts/winter-cli` act on the caller's real environment:
+
+| Route                        | Reads                                                                                             | Writes                                                                                          |
+| ---------------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `workspace`, `hub`, `runner` | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)     | Nothing itself; the component it becomes does as it will                                        |
+| Legacy commands              | The nearest `.winter/config.toml` and the selected source tree; no `HOME` or XDG directory needed | When stale, the selected source's environment and its lease, which may be outside the workspace |
+| `init`                       | The working directory's `tools/winter-cli` or the selected source tree                            | The working directory's `.winter/config.toml` if absent, then as a legacy command               |
+
+A legacy synchronization also runs `uv` from `PATH`, which has caches of its own. Exercise dispatch only inside fixture
+trees with an isolated `HOME`, XDG directories and `PATH`, as
+[the production exercise](../verification/exercises.md#production-terminal-exercise) does.
