@@ -765,6 +765,24 @@ mod tests {
     }
 
     #[test]
+    fn only_the_venv_variable_selects_the_destination() {
+        let tree = Tree::new();
+        let entry = |key: &str, name: &str| -> (OsString, OsString) {
+            (key.into(), tree.root.join(name).into())
+        };
+        let mut inherited = vec![
+            entry("HOME", "home"),
+            entry("UV_PROJECT_ENVIRONMENT_OLD", "old"),
+        ];
+        let resolve = |inherited: &[(OsString, OsString)]| {
+            Destination::resolve(&tree.cli, inherited).unwrap().venv
+        };
+        assert_eq!(resolve(&inherited), tree.cli.join(".venv"));
+        inherited.push(entry(VENV_VARIABLE, "selected"));
+        assert_eq!(resolve(&inherited), tree.root.join("selected"));
+    }
+
+    #[test]
     fn symlink_aliases_share_one_physical_lease() {
         let tree = Tree::new();
         fs::create_dir(tree.root.join("real")).unwrap();
@@ -885,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_reader_must_release_before_it_can_be_exclusive() {
+    fn an_upgrade_is_busy_while_another_reader_holds_shared() {
         let tree = Tree::new();
         let destination = tree.destination();
         let first = stale_lease(&destination);
@@ -1028,34 +1046,38 @@ mod tests {
         fd.as_raw_fd() > libc::STDERR_FILENO && flags != -1 && flags & libc::FD_CLOEXEC != 0
     }
 
-    /// Takes a lease through every state and reports whether its descriptor stayed private.
-    fn private_through_every_state(destination: &Destination) -> bool {
+    /// Takes a lease through every state. The error is the position, counted from one, of the
+    /// first state whose descriptor was not private.
+    fn private_through_every_state(destination: &Destination) -> Result<(), u8> {
+        fn check(fd: &OwnedFd, state: u8) -> Result<(), u8> {
+            if is_private(fd) { Ok(()) } else { Err(state) }
+        }
         let unlocked = unlocked(destination);
-        let mut private = is_private(&unlocked.0.fd);
+        check(&unlocked.0.fd, 1)?;
         fs::remove_file(destination.stamp()).unwrap();
         let Shared::Stale(stale) = unlocked.shared().unwrap() else {
-            return false;
+            panic!("expected a stale venv");
         };
-        private &= is_private(&stale.0.fd);
+        check(&stale.0.fd, 2)?;
         let upgrading = stale.release().unwrap();
-        private &= is_private(&upgrading.0.fd);
+        check(&upgrading.0.fd, 3)?;
         let (exclusive, _) = upgrading.exclusive().unwrap();
-        private &= is_private(&exclusive.0.fd);
+        check(&exclusive.0.fd, 4)?;
         let invalidated = exclusive.invalidate().unwrap();
-        private &= is_private(&invalidated.0.fd);
+        check(&invalidated.0.fd, 5)?;
         let exclusive = invalidated.publish().unwrap();
-        private &= is_private(&exclusive.0.fd);
+        check(&exclusive.0.fd, 6)?;
         let downgrading = exclusive.release().unwrap();
-        private &= is_private(&downgrading.0.fd);
+        check(&downgrading.0.fd, 7)?;
         let warm = downgrading.shared().unwrap();
-        private &= is_private(&warm.0.fd);
-        private & is_private(&warm.into_fd())
+        check(&warm.0.fd, 8)?;
+        check(&warm.into_fd(), 9)
     }
 
     #[test]
     fn lease_descriptors_stay_private_through_every_state() {
         let tree = Tree::warm();
-        assert!(private_through_every_state(&tree.destination()));
+        assert_eq!(private_through_every_state(&tree.destination()), Ok(()));
     }
 
     #[test]
@@ -1071,9 +1093,14 @@ mod tests {
     }
 
     const CHILD_CLI: &str = "WINTER_TEST_CLOSED_STREAMS_CLI";
+    // The child has no streams to report on, so each failed claim has its own exit status.
     const CHILD_PASSED: i32 = 42;
     const CHILD_OPEN_FAILED: i32 = 43;
-    const CHILD_FAILED: i32 = 44;
+    const CHILD_OPENED_NOT_PRIVATE: i32 = 44;
+    const CHILD_OPEN_FILLED_A_STREAM: i32 = 45;
+    const CHILD_STATES_FILLED_A_STREAM: i32 = 46;
+    /// Plus the position of the state whose descriptor was not private.
+    const CHILD_STATE_NOT_PRIVATE: i32 = 50;
 
     fn closed(fd: RawFd) -> bool {
         // SAFETY: querying descriptor flags has no preconditions.
@@ -1092,14 +1119,28 @@ mod tests {
             // SAFETY: nothing in this child holds a standard stream as an owned value.
             unsafe { libc::close(fd) };
         }
-        let Ok(unlocked) = destination.clone().open() else {
-            std::process::exit(CHILD_OPEN_FAILED);
-        };
-        let opened = is_private(&unlocked.0.fd) && (0..=2).all(closed);
-        drop(unlocked);
-        let passed = opened && private_through_every_state(&destination) && (0..=2).all(closed);
         // Exiting here keeps the test runner from writing to the closed streams.
-        std::process::exit(if passed { CHILD_PASSED } else { CHILD_FAILED });
+        std::process::exit(closed_streams_status(&destination));
+    }
+
+    fn closed_streams_status(destination: &Destination) -> i32 {
+        let Ok(unlocked) = destination.clone().open() else {
+            return CHILD_OPEN_FAILED;
+        };
+        if !is_private(&unlocked.0.fd) {
+            return CHILD_OPENED_NOT_PRIVATE;
+        }
+        if !(0..=2).all(closed) {
+            return CHILD_OPEN_FILLED_A_STREAM;
+        }
+        drop(unlocked);
+        if let Err(state) = private_through_every_state(destination) {
+            return CHILD_STATE_NOT_PRIVATE + i32::from(state);
+        }
+        if !(0..=2).all(closed) {
+            return CHILD_STATES_FILLED_A_STREAM;
+        }
+        CHILD_PASSED
     }
 
     #[test]
@@ -1109,7 +1150,9 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("{module}::closed_streams_child")])
             .arg("--test-threads=1")
+            .env_clear()
             .env(CHILD_CLI, &tree.cli)
+            .current_dir(&tree.root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
