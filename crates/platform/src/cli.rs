@@ -84,37 +84,44 @@ pub struct Reply {
 #[error("{0}")]
 pub struct UsageError(String);
 
+/// The dispatch surface, advertised as text only: a registered clap subcommand would take
+/// precedence over a legacy command name.
+const SURFACE: &str = "\
+Component commands (run the selected cached release with the arguments after the group):
+  winter workspace [ARG...]
+  winter hub [ARG...]
+  winter runner [ARG...]
+
+Legacy commands (Python CLI; need `enable-legacy-winter = true` in .winter/config.toml):
+  winter [PYTHON-OPTION...] <COMMAND> [ARG...]
+  COMMAND: agents, capabilities, clean, dashboard, doctor, env, ext, graph, lint,
+           provision, repo, service, space, ws
+  --winter=PATH         First argument only, Python only: run the CLI from the source at PATH
+  winter init [ARG...]  Temporary: bootstrap a legacy workspace here, without the opt-in";
+
 fn command(identity: &CliIdentity) -> Command {
-    let command = Command::new("winter")
+    #[cfg(feature = "dev-sample")]
+    let after_help = format!(
+        "{SURFACE}\n\nDevelopment commands:\n  \
+         winter sample [ARG...]  Replace this process with the development sample"
+    );
+    #[cfg(not(feature = "dev-sample"))]
+    let after_help = SURFACE;
+    Command::new("winter")
         .bin_name("winter")
         .about("Winter platform command")
         .version(identity.version)
+        .override_usage("winter [OPTIONS] [COMMAND] [ARG]...")
         .disable_help_subcommand(true)
-        .no_binary_name(true);
-    #[cfg(feature = "dev-sample")]
-    let command = command.after_help(
-        "Development commands:\n  winter sample [ARG...]  Replace this process with the development sample",
-    );
-    command
-}
-
-/// Parses `argv` (including `argv[0]`, which is discarded undecoded).
-pub fn parse(
-    argv: impl IntoIterator<Item = OsString>,
-    identity: &CliIdentity,
-) -> Result<Request, UsageError> {
-    let rest = argv.into_iter().skip(1);
-    #[cfg(feature = "dev-sample")]
-    let mut rest = rest.peekable();
-    // The sample tail is raw: it never reaches clap, so `--`, `--help` and non-UTF-8 pass through.
-    #[cfg(feature = "dev-sample")]
-    if rest.peek().is_some_and(|first| first == "sample") {
-        rest.next();
-        return Ok(Request::Sample(SampleRequest {
-            args: rest.collect(),
-        }));
-    }
-    control(command(identity).try_get_matches_from(rest)).map(Request::Control)
+        .no_binary_name(true)
+        .arg(
+            Arg::new("verbose")
+                .short('v')
+                .long("verbose")
+                .action(ArgAction::Count)
+                .help("Report launcher diagnostics on stderr; give it before the command"),
+        )
+        .after_help(after_help)
 }
 
 /// Reads the control a root parser result asks for.
@@ -144,15 +151,10 @@ pub fn classify(
 }
 
 /// Classifies the arguments after `argv[0]` against the platform's registered commands.
-fn classify_with(command: Command, mut args: Vec<OsString>) -> Result<Classification, UsageError> {
-    // Hidden: lets the root parser read combinations such as `-vV` without listing the flag.
-    let mut command = command.arg(
-        Arg::new("verbose")
-            .short('v')
-            .long("verbose")
-            .action(ArgAction::Count)
-            .hide(true),
-    );
+fn classify_with(
+    mut command: Command,
+    mut args: Vec<OsString>,
+) -> Result<Classification, UsageError> {
     let source_override = take_source_override(&mut command, &mut args)?;
     let position = args
         .iter()
@@ -459,8 +461,15 @@ mod tests {
             .collect()
     }
 
+    fn parse(argv: Vec<OsString>) -> Result<Request, UsageError> {
+        match classify(argv, &ID)?.route {
+            Route::Foundation(request) => Ok(request),
+            other => panic!("expected a foundation route, got {other:?}"),
+        }
+    }
+
     fn help_for(argv: Vec<OsString>) -> Reply {
-        let Request::Control(c) = parse(argv, &ID).unwrap() else {
+        let Request::Control(c) = parse(argv).unwrap() else {
             panic!("expected a control request");
         };
         control_reply(c, ID)
@@ -470,10 +479,7 @@ mod tests {
     fn bare_short_and_long_help_are_identical() {
         let bare = help_for(argv(&[]));
         for args in [&["-h"][..], &["--help"][..], &["--"][..]] {
-            assert_eq!(
-                parse(argv(args), &ID).unwrap(),
-                Request::Control(Control::Help)
-            );
+            assert_eq!(parse(argv(args)).unwrap(), Request::Control(Control::Help));
             assert_eq!(help_for(argv(args)), bare);
         }
         assert!(bare.stdout.ends_with(b"\n") && !bare.stdout.ends_with(b"\n\n"));
@@ -481,15 +487,38 @@ mod tests {
         assert_eq!(bare.exit_code, 0);
     }
 
+    #[test]
+    fn help_advertises_the_dispatch_surface_within_width() {
+        let text = String::from_utf8(help_for(argv(&[])).stdout).unwrap();
+        assert!(text.contains("Winter platform"));
+        for want in [
+            "Usage: winter",
+            "winter workspace",
+            "winter hub",
+            "winter runner",
+            "enable-legacy-winter",
+            "--winter=PATH",
+            "Python only",
+            "winter init",
+            "-v, --verbose",
+            "-h, --help",
+            "-V, --version",
+        ] {
+            assert!(text.contains(want), "missing {want}");
+        }
+        for name in LEGACY_COMMANDS {
+            let listed = text.split([' ', ',', '\n']).any(|word| word == name);
+            assert!(listed, "missing {name}: {text}");
+        }
+        assert!(!text.contains('\x1b'));
+        assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
+    }
+
     #[cfg(not(feature = "dev-sample"))]
     #[test]
     fn help_content_is_production_only() {
         let text = String::from_utf8(help_for(argv(&[])).stdout).unwrap();
-        assert!(text.contains("Winter platform"));
-        for want in ["Usage: winter", "-h, --help", "-V, --version"] {
-            assert!(text.contains(want), "missing {want}");
-        }
-        for banned in ["sample", "workspace", "hub", "runner", "install", "\x1b"] {
+        for banned in ["sample", "Development", "install", "\x1b"] {
             assert!(!text.contains(banned), "unexpected {banned}");
         }
         assert!(text.lines().all(|l| l.chars().count() <= 100));
@@ -498,7 +527,7 @@ mod tests {
     #[test]
     fn version_uses_injected_identity() {
         for flag in ["-V", "--version"] {
-            let Request::Control(c) = parse(argv(&[flag]), &ID).unwrap() else {
+            let Request::Control(c) = parse(argv(&[flag])).unwrap() else {
                 panic!("expected a control request");
             };
             assert_eq!(c, Control::Version);
@@ -526,12 +555,7 @@ mod tests {
 
     #[test]
     fn unsupported_input_is_a_usage_error() {
-        let mut cases: Vec<(&[&str], Option<&str>)> = vec![
-            (&["--bogus"], Some("--bogus")),
-            (&["workspace"], Some("workspace")),
-            (&["hub"], Some("hub")),
-            (&["runner"], Some("runner")),
-        ];
+        let mut cases: Vec<(&[&str], Option<&str>)> = vec![(&["--bogus"], Some("--bogus"))];
         #[cfg(not(feature = "dev-sample"))]
         cases.extend([
             (&["sample"][..], Some("sample")),
@@ -543,7 +567,7 @@ mod tests {
             (&["--bogus", "sample"][..], Some("--bogus")),
         ]);
         for (args, token) in cases {
-            let err = parse(argv(args), &ID).unwrap_err();
+            let err = parse(argv(args)).unwrap_err();
             let reply = usage_reply(err);
             let stderr = String::from_utf8(reply.stderr).unwrap();
             assert!(reply.stdout.is_empty());
@@ -556,7 +580,7 @@ mod tests {
         }
         let mut bad = argv(&[]);
         bad.push(OsString::from_vec(vec![0xff, 0xfe]));
-        let reply = usage_reply(parse(bad, &ID).unwrap_err());
+        let reply = usage_reply(parse(bad).unwrap_err());
         assert!(reply.stdout.is_empty() && reply.exit_code == 2);
         assert!(String::from_utf8_lossy(&reply.stderr).contains("--help"));
     }
@@ -899,18 +923,6 @@ mod tests {
         }
 
         #[test]
-        fn the_verbosity_flag_is_not_advertised() {
-            // Only the classifier's parser knows the flag; a listed one would put `[OPTIONS]`
-            // in that parser's usage line.
-            let reply = usage_reply(run(&["--bogus"]).unwrap_err());
-            let stderr = String::from_utf8(reply.stderr).unwrap();
-            assert!(
-                stderr.lines().any(|line| line == "Usage: winter"),
-                "{stderr}"
-            );
-        }
-
-        #[test]
         fn unsupported_input_is_a_usage_error() {
             assert_usage(&["unknown"], "unknown");
             assert_usage(&["unknown", "--help"], "unknown");
@@ -998,7 +1010,7 @@ mod tests {
         use super::*;
 
         fn sample_args(args: &[&str]) -> Vec<OsString> {
-            match parse(argv(args), &ID).unwrap() {
+            match parse(argv(args)).unwrap() {
                 Request::Sample(s) => s.args,
                 other => panic!("expected sample, got {other:?}"),
             }
@@ -1015,7 +1027,7 @@ mod tests {
             }
             let mut bad = argv(&["sample", "inspect", "--unknown"]);
             bad.push(OsString::from_vec(vec![0xff]));
-            let Request::Sample(s) = parse(bad, &ID).unwrap() else {
+            let Request::Sample(s) = parse(bad).unwrap() else {
                 panic!("expected sample");
             };
             assert_eq!(s.args.len(), 3);

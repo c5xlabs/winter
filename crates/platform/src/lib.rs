@@ -42,7 +42,7 @@ pub use capture::{CaptureError, XdgHomes, capture_failure_reply, xdg_homes};
 pub use cli::launch_failure_reply;
 pub use cli::{
     Classification, CliIdentity, Control, Reply, Request, Route, UsageError, classify,
-    control_reply, dispatch_failure_reply, legacy_failure_reply, parse, usage_reply,
+    control_reply, dispatch_failure_reply, legacy_failure_reply, usage_reply,
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,
