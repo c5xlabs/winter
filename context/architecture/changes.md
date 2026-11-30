@@ -20,26 +20,28 @@ Gate a development-only command behind `#[cfg(feature = "dev-sample")]`, as `sam
 
 ## Changing dispatch
 
-Read [Dispatch ownership](./structure.md#dispatch-ownership) first. Each row names the code that owns one kind of change
-and the tests that pin it. A rule that changes what a fixture tree must contain also touches the harness fixture that
-writes the tree. The focused commands are in [the matrix](../verification/matrix.md#focused-dispatch-runs).
+Read [Dispatch ownership](./structure.md#dispatch-ownership) first. Each row names the code that owns one kind of
+change. A rule that changes what a fixture tree must contain also touches the harness fixture that writes the tree. The
+tests that pin each owner, and the focused run of each, are in [Dispatch tests](../standards/testing.md#dispatch-tests).
 
-| Change                                    | Touch                                                                                                                                                       |
-| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A token's route                           | `cli.rs::select_route`, the `SURFACE` help text, and the `classification` unit tests beside them                                                            |
-| A legacy command name                     | `LEGACY_COMMANDS` with its length and `SURFACE` in `cli.rs`; the name list of its `classification` unit test                                                |
-| Which file selects a version              | `selection.rs::Search`, `dispatch.rs::resolve` and `SelectionSource`; the unit tests in `selection.rs` and the `selection` module of `component.rs`         |
-| What a cached release must declare        | `dispatch.rs::validate` and `prepare`; `write_cached_component` in the harness; the unit tests in `dispatch.rs` and the `dispatch` module of `component.rs` |
-| Legacy target or source selection         | `legacy.rs::select`, through `LegacyFiles` only; the `FakeFiles` and `host_` unit tests in `legacy.rs`                                                      |
-| Venv freshness or the lease               | `legacy/venv.rs`; its unit tests and `tests/service/legacy_leases.rs`                                                                                       |
-| How the synchronizer runs or is cancelled | `legacy/uv.rs`; its unit tests, `tests/service/legacy_leases.rs` and the signalled-synchronizer case of `tests/service/dispatch.rs`                         |
-| A host input a route reads                | The route's function in `main.rs` and the field of `DispatchEnv` or `LegacyEnv` that carries it; the capture unit tests in `main.rs`                        |
-| A failure                                 | The variant of the module's error enum, its arm and exit code in the `cli.rs` or `capture.rs` renderer, and the renderer's unit test                        |
-| What the replacement receives             | The builder of that route's `ExecRequest`; `tests/service/handoff.rs`, and `tests/service/process_adapter.rs` when `UnixProcess` itself changes             |
+| Change                                    | Touch                                                                                                       |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| A token's route                           | `cli.rs::select_route` and the `SURFACE` help text; `dispatch.rs::Role` for a component-group token         |
+| A legacy command name                     | `LEGACY_COMMANDS` with its length and `SURFACE` in `cli.rs`, and the name list of its `classification` test |
+| Which file selects a version              | `selection.rs::Search`, `dispatch.rs::resolve` and `SelectionSource`                                        |
+| What a cached release must declare        | `dispatch.rs::validate` and `prepare`, and `write_cached_component` in the harness                          |
+| Legacy target or source selection         | `legacy.rs::select`, through `LegacyFiles` only                                                             |
+| Venv freshness or the lease               | `legacy/venv.rs`                                                                                            |
+| How the synchronizer runs or is cancelled | `legacy/uv.rs`                                                                                              |
+| A host input a route reads                | The route's function in `main.rs` and the field of `DispatchEnv` or `LegacyEnv` that carries it             |
+| A failure                                 | The variant of the module's error enum, and its arm and exit code in the `cli.rs` or `capture.rs` renderer  |
+| What the replacement receives             | The builder of that route's `ExecRequest`, and `UnixProcess` when the replacement itself changes            |
 
-A new effect is a port in `winter-platform`, a host adapter beside it, a field of `Host` and its wiring in `main`. The
-platform function takes the port as a parameter and never constructs the adapter, except `HostLegacySetup`, which
-composes the legacy ones.
+A new effect outside legacy setup is a port in `winter-platform`, a host adapter beside it, a field of `Host` and its
+wiring in `main`; the platform function takes the port as a parameter and never constructs the adapter. A legacy setup
+effect adds no `Host` field. It is a private port that `prepare_launch` takes and `HostLegacySetup` composes, as
+`LegacyFiles` and `Synchronizer` are, or a portless `legacy/` child tested against a temporary directory, as `venv.rs`
+and `bootstrap.rs` are.
 
 ## Routine or architectural
 
