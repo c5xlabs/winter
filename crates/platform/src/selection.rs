@@ -59,7 +59,7 @@ fn is_exact_release(value: &str) -> bool {
         && prerelease.is_none_or(|prerelease| prerelease.split('.').all(identifier))
 }
 
-/// Port: reads the files that select versions.
+/// Port: reads the files that select versions and the manifests of cached components.
 pub trait ConfigFiles {
     /// The whole content of the file at `path`. Only [`io::ErrorKind::NotFound`] means the file
     /// is absent.
@@ -82,13 +82,15 @@ pub(crate) type Found = (Version, PathBuf);
 /// One resolution's reads, recording every path consulted in order.
 pub(crate) struct Search<'a> {
     files: &'a dyn ConfigFiles,
+    role: Role,
     searched: Vec<PathBuf>,
 }
 
 impl<'a> Search<'a> {
-    pub(crate) fn new(files: &'a dyn ConfigFiles) -> Self {
+    pub(crate) fn new(files: &'a dyn ConfigFiles, role: Role) -> Self {
         Self {
             files,
+            role,
             searched: Vec::new(),
         }
     }
@@ -99,7 +101,7 @@ impl<'a> Search<'a> {
         for dir in cwd.ancestors() {
             let file = dir.join(".winter/config.toml");
             if let Some(table) = self.table(&file)? {
-                let pin = versions(&table, &file, &[Role::Workspace])?.pop();
+                let pin = self.versions(&table, &file, &[Role::Workspace])?.pop();
                 return Ok(pin.map(|(_, version)| (version, file)));
             }
         }
@@ -107,17 +109,13 @@ impl<'a> Search<'a> {
     }
 
     /// The role's value after merging every ancestor `.winterrc` from the root to `cwd`.
-    pub(crate) fn directory(
-        &mut self,
-        cwd: &Path,
-        role: Role,
-    ) -> Result<Option<Found>, DispatchError> {
+    pub(crate) fn directory(&mut self, cwd: &Path) -> Result<Option<Found>, DispatchError> {
         let mut dirs: Vec<&Path> = cwd.ancestors().collect();
         dirs.reverse();
         let mut winner = None;
         for dir in dirs {
             // Every file is read and validated, including values a child overrides.
-            if let Some(found) = self.selected(dir.join(".winterrc"), role)? {
+            if let Some(found) = self.selected(dir.join(".winterrc"))? {
                 winner = Some(found);
             }
         }
@@ -128,9 +126,8 @@ impl<'a> Search<'a> {
     pub(crate) fn user_default(
         &mut self,
         config_home: &Path,
-        role: Role,
     ) -> Result<Option<Found>, DispatchError> {
-        self.selected(config_home.join("winter/config.toml"), role)
+        self.selected(config_home.join("winter/config.toml"))
     }
 
     pub(crate) fn into_searched(self) -> Vec<PathBuf> {
@@ -138,13 +135,14 @@ impl<'a> Search<'a> {
     }
 
     /// The role's value in a file whose every recognized `versions` key must be valid.
-    fn selected(&mut self, file: PathBuf, role: Role) -> Result<Option<Found>, DispatchError> {
+    fn selected(&mut self, file: PathBuf) -> Result<Option<Found>, DispatchError> {
         let Some(table) = self.table(&file)? else {
             return Ok(None);
         };
-        let found = versions(&table, &file, &Role::ALL)?
+        let found = self
+            .versions(&table, &file, &Role::ALL)?
             .into_iter()
-            .find(|(candidate, _)| *candidate == role);
+            .find(|(candidate, _)| *candidate == self.role);
         Ok(found.map(|(_, version)| (version, file)))
     }
 
@@ -154,47 +152,50 @@ impl<'a> Search<'a> {
         let bytes = match self.files.read(file) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(invalid(file, error.to_string())),
+            Err(error) => return Err(self.invalid(file, error.to_string())),
         };
-        let text = String::from_utf8(bytes).map_err(|error| invalid(file, error.to_string()))?;
+        let text =
+            String::from_utf8(bytes).map_err(|error| self.invalid(file, error.to_string()))?;
         toml::from_str(&text)
             .map(Some)
-            .map_err(|error| invalid(file, error.to_string()))
+            .map_err(|error| self.invalid(file, error.to_string()))
     }
-}
 
-/// The valid `versions` values of `roles` present in `table`; other keys are ignored.
-fn versions(
-    table: &toml::Table,
-    file: &Path,
-    roles: &[Role],
-) -> Result<Vec<(Role, Version)>, DispatchError> {
-    let Some(value) = table.get("versions") else {
-        return Ok(Vec::new());
-    };
-    let Some(versions) = value.as_table() else {
-        return Err(invalid(file, "`versions` must be a table".to_owned()));
-    };
-    let mut found = Vec::new();
-    for &role in roles {
-        let key = role.name();
-        let Some(value) = versions.get(key) else {
-            continue;
+    /// The valid `versions` values of `roles` present in `table`; other keys are ignored.
+    fn versions(
+        &self,
+        table: &toml::Table,
+        file: &Path,
+        roles: &[Role],
+    ) -> Result<Vec<(Role, Version)>, DispatchError> {
+        let Some(value) = table.get("versions") else {
+            return Ok(Vec::new());
         };
-        let Some(text) = value.as_str() else {
-            return Err(invalid(file, format!("`versions.{key}` must be a string")));
+        let Some(versions) = value.as_table() else {
+            return Err(self.invalid(file, "`versions` must be a table".to_owned()));
         };
-        let version = Version::parse(text)
-            .map_err(|error| invalid(file, format!("`versions.{key}`: {error}")))?;
-        found.push((role, version));
+        let mut found = Vec::new();
+        for &role in roles {
+            let key = role.name();
+            let Some(value) = versions.get(key) else {
+                continue;
+            };
+            let Some(text) = value.as_str() else {
+                return Err(self.invalid(file, format!("`versions.{key}` must be a string")));
+            };
+            let version = Version::parse(text)
+                .map_err(|error| self.invalid(file, format!("`versions.{key}`: {error}")))?;
+            found.push((role, version));
+        }
+        Ok(found)
     }
-    Ok(found)
-}
 
-fn invalid(file: &Path, reason: String) -> DispatchError {
-    DispatchError::InvalidConfig {
-        file: file.to_owned(),
-        reason,
+    fn invalid(&self, file: &Path, reason: String) -> DispatchError {
+        DispatchError::InvalidConfig {
+            role: self.role,
+            file: file.to_owned(),
+            reason,
+        }
     }
 }
 
@@ -259,6 +260,25 @@ mod tests {
         ] {
             let error = Version::parse(value).unwrap_err();
             assert_eq!(error.value, value);
+        }
+    }
+
+    #[test]
+    fn invalid_configuration_names_the_requested_role_not_the_faulty_key() {
+        struct Files;
+        impl ConfigFiles for Files {
+            fn read(&self, _: &Path) -> io::Result<Vec<u8>> {
+                Ok(b"[versions]\nhub = \"latest\"\n".to_vec())
+            }
+        }
+        for role in [Role::Workspace, Role::Runner] {
+            let mut search = Search::new(&Files, role);
+            let Err(DispatchError::InvalidConfig { role: found, .. }) =
+                search.user_default(Path::new("/xdg"))
+            else {
+                panic!("expected invalid configuration");
+            };
+            assert_eq!(found, role);
         }
     }
 

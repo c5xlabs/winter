@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
-use crate::dispatch::{DispatchRequest, Role};
+use crate::dispatch::{DispatchError, DispatchRequest, HANDOFF, Role, Selection};
 use crate::legacy::LegacyRequest;
 #[cfg(feature = "dev-sample")]
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
@@ -340,6 +340,55 @@ pub fn launch_failure_reply(error: LaunchError) -> Reply {
     }
 }
 
+/// Renders the reply for a failed component dispatch: exit 127 when nothing is selected or
+/// cached, 126 otherwise.
+pub fn dispatch_failure_reply(error: DispatchError) -> Reply {
+    let selected = |selection: &Selection| {
+        format!(
+            "{} {} (from {})",
+            selection.role.name(),
+            selection.version.as_str(),
+            selection.source.file().display()
+        )
+    };
+    let (subject, detail, exit_code) = match &error {
+        DispatchError::NoSelection { role, searched } => {
+            let mut detail = "no version is selected; searched:".to_owned();
+            for file in searched {
+                detail.push_str(&format!("\n  {}", file.display()));
+            }
+            (role.name().to_owned(), detail, 127)
+        }
+        DispatchError::NotCached { selection, dir } => (
+            selection.role.name().to_owned(),
+            format!(
+                "version {} (from {}) is not cached; expected {}",
+                selection.version.as_str(),
+                selection.source.file().display(),
+                dir.display()
+            ),
+            127,
+        ),
+        DispatchError::InvalidConfig { role, .. } => {
+            (role.name().to_owned(), error.to_string(), 126)
+        }
+        DispatchError::InvalidManifest { selection, .. }
+        | DispatchError::Replacement { selection, .. } => {
+            (selected(selection), error.to_string(), 126)
+        }
+        DispatchError::IncompatibleHandoff { selection, .. } => (
+            selected(selection),
+            format!("{error}; this launcher supports {HANDOFF}"),
+            126,
+        ),
+    };
+    Reply {
+        stdout: Vec::new(),
+        stderr: format!("winter: cannot run {subject}: {}\n", detail.trim_end()).into_bytes(),
+        exit_code,
+    }
+}
+
 /// Renders the reply for a usage error.
 pub fn usage_reply(error: UsageError) -> Reply {
     Reply {
@@ -355,6 +404,8 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
 
     use super::*;
+    use crate::dispatch::SelectionSource;
+    use crate::selection::Version;
 
     const ID: CliIdentity = CliIdentity {
         version: "9.8.7-test",
@@ -950,6 +1001,89 @@ mod tests {
                 assert!(r.stdout.is_empty() && r.exit_code == 1);
                 assert!(text.starts_with("winter: development sample handoff failed:"));
                 assert!(text.contains(SAMPLE_PATH_ENV), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_failures_render_their_subject_cause_and_exit_code() {
+        let selection = || Selection {
+            role: Role::Runner,
+            version: Version::parse("1.9.2").unwrap(),
+            source: SelectionSource::Pin {
+                file: "/src/pin.toml".into(),
+            },
+        };
+        let selected = "winter: cannot run runner 1.9.2 (from /src/pin.toml): ";
+        let role = "winter: cannot run runner: ";
+        let cases: [(DispatchError, u8, &str, &[&str]); 6] = [
+            (
+                DispatchError::NoSelection {
+                    role: Role::Runner,
+                    searched: vec!["/a/.winterrc".into(), "/xdg/config.toml".into()],
+                },
+                127,
+                role,
+                &["/a/.winterrc", "/xdg/config.toml"],
+            ),
+            (
+                DispatchError::NotCached {
+                    selection: selection(),
+                    dir: "/cache/dir".into(),
+                },
+                127,
+                role,
+                &["1.9.2", "/src/pin.toml", "/cache/dir"],
+            ),
+            (
+                DispatchError::InvalidConfig {
+                    role: Role::Runner,
+                    file: "/a/.winterrc".into(),
+                    reason: "broken".into(),
+                },
+                126,
+                role,
+                &["/a/.winterrc", "broken"],
+            ),
+            (
+                DispatchError::InvalidManifest {
+                    selection: selection(),
+                    file: "/cache/component.toml".into(),
+                    reason: "broken".into(),
+                },
+                126,
+                selected,
+                &["/cache/component.toml", "broken"],
+            ),
+            (
+                DispatchError::IncompatibleHandoff {
+                    selection: selection(),
+                    handoff: 7,
+                },
+                126,
+                selected,
+                &["handoff version 7", "supports 1"],
+            ),
+            (
+                DispatchError::Replacement {
+                    selection: selection(),
+                    executable: "/cache/bin".into(),
+                    source: std::io::ErrorKind::NotFound.into(),
+                },
+                126,
+                selected,
+                &["/cache/bin", "not found"],
+            ),
+        ];
+        for (error, exit_code, prefix, body) in cases {
+            let reply = dispatch_failure_reply(error);
+            let text = String::from_utf8(reply.stderr).unwrap();
+            assert!(reply.stdout.is_empty());
+            assert_eq!(reply.exit_code, exit_code, "{text}");
+            assert!(text.starts_with(prefix), "{text}");
+            assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
+            for part in body {
+                assert!(text.contains(part), "{part}: {text}");
             }
         }
     }

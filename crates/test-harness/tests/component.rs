@@ -145,47 +145,47 @@ fn facade_process_port_takes_ownership_of_the_request() {
     assert_eq!(reader.read(&mut [0]).unwrap(), 0);
 }
 
+/// A virtual tree from `/`: unlisted paths are not found, and every read is recorded.
+#[derive(Default)]
+struct MemoryFiles {
+    files: HashMap<PathBuf, Result<Vec<u8>, io::ErrorKind>>,
+    reads: RefCell<Vec<PathBuf>>,
+}
+
+impl MemoryFiles {
+    fn with(mut self, path: &str, content: impl AsRef<[u8]>) -> Self {
+        self.files
+            .insert(path.into(), Ok(content.as_ref().to_vec()));
+        self
+    }
+
+    fn failing(mut self, path: &str, kind: io::ErrorKind) -> Self {
+        self.files.insert(path.into(), Err(kind));
+        self
+    }
+
+    fn reads(&self) -> Vec<PathBuf> {
+        self.reads.borrow().clone()
+    }
+}
+
+impl ConfigFiles for MemoryFiles {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.reads.borrow_mut().push(path.to_owned());
+        match self.files.get(path) {
+            Some(Ok(content)) => Ok(content.clone()),
+            Some(Err(kind)) => Err(io::Error::new(*kind, "injected failure")),
+            None => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+}
+
 mod selection {
     use super::*;
 
     const ROLES: [Role; 3] = [Role::Workspace, Role::Hub, Role::Runner];
     const CWD: &str = "/srv/deployment/app";
     const USER: &str = "/xdg/winter/config.toml";
-
-    /// A virtual tree from `/`: unlisted paths are not found, and every read is recorded.
-    #[derive(Default)]
-    struct MemoryFiles {
-        files: HashMap<PathBuf, Result<Vec<u8>, io::ErrorKind>>,
-        reads: RefCell<Vec<PathBuf>>,
-    }
-
-    impl MemoryFiles {
-        fn with(mut self, path: &str, content: impl AsRef<[u8]>) -> Self {
-            self.files
-                .insert(path.into(), Ok(content.as_ref().to_vec()));
-            self
-        }
-
-        fn failing(mut self, path: &str, kind: io::ErrorKind) -> Self {
-            self.files.insert(path.into(), Err(kind));
-            self
-        }
-
-        fn reads(&self) -> Vec<PathBuf> {
-            self.reads.borrow().clone()
-        }
-    }
-
-    impl ConfigFiles for MemoryFiles {
-        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-            self.reads.borrow_mut().push(path.to_owned());
-            match self.files.get(path) {
-                Some(Ok(content)) => Ok(content.clone()),
-                Some(Err(kind)) => Err(io::Error::new(*kind, "injected failure")),
-                None => Err(io::ErrorKind::NotFound.into()),
-            }
-        }
-    }
 
     fn env(cwd: &str) -> DispatchEnv {
         DispatchEnv {
@@ -233,7 +233,14 @@ mod selection {
 
     fn invalid(role: Role, files: &MemoryFiles) -> (PathBuf, String) {
         match resolve(role, &env(CWD), files) {
-            Err(DispatchError::InvalidConfig { file, reason }) => (file, reason),
+            Err(DispatchError::InvalidConfig {
+                role: requested,
+                file,
+                reason,
+            }) => {
+                assert_eq!(requested, role);
+                (file, reason)
+            }
             other => panic!("expected invalid configuration for {role:?}, got {other:?}"),
         }
     }
@@ -500,6 +507,326 @@ mod selection {
             let files = MemoryFiles::default().with(file, content);
             assert_selects(role, &files, "2.0.0", source);
         }
+    }
+}
+
+mod dispatch {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use winter_platform::{HostFiles, dispatch_failure_reply, run_dispatch};
+
+    const CACHE: &str = "/cache/winter/versions";
+
+    /// Fails every replacement with a chosen errno, recording the request.
+    struct FailingProcess {
+        errno: i32,
+        seen: Vec<ExecRequest>,
+    }
+
+    impl FailingProcess {
+        fn new(errno: i32) -> Self {
+            Self {
+                errno,
+                seen: Vec::new(),
+            }
+        }
+    }
+
+    impl Process for FailingProcess {
+        fn replace(&mut self, request: ExecRequest) -> io::Result<Infallible> {
+            self.seen.push(request);
+            Err(io::Error::from_raw_os_error(self.errno))
+        }
+    }
+
+    fn env(cwd: &str, target: &'static str) -> DispatchEnv {
+        DispatchEnv {
+            cwd: cwd.into(),
+            config_home: "/xdg".into(),
+            cache_home: "/cache".into(),
+            target,
+            inherited: vec![],
+        }
+    }
+
+    fn manifest(role: &str, version: &str, target: &str) -> String {
+        format!(
+            "role = \"{role}\"\nversion = \"{version}\"\ntarget = \"{target}\"\n\
+             handoff = 1\nexecutable = \"bin/winter-{role}\"\n"
+        )
+    }
+
+    fn release(role: &str, version: &str, target: &str) -> String {
+        format!("{CACHE}/{role}/{version}/{target}")
+    }
+
+    fn cached(files: MemoryFiles, role: &str, version: &str, target: &str) -> MemoryFiles {
+        let path = format!("{}/component.toml", release(role, version, target));
+        files.with(&path, manifest(role, version, target))
+    }
+
+    fn selecting(files: MemoryFiles, file: &str, role: &str, version: &str) -> MemoryFiles {
+        files.with(file, format!("[versions]\n{role} = \"{version}\"\n"))
+    }
+
+    fn dispatch(
+        role: Role,
+        env: &DispatchEnv,
+        files: &dyn ConfigFiles,
+        process: &mut dyn Process,
+    ) -> DispatchError {
+        let request = DispatchRequest { role, args: vec![] };
+        run_dispatch(request, env, files, process).unwrap_err()
+    }
+
+    /// The executable the process double received, and the manifests read.
+    fn handed_off(role: Role, env: &DispatchEnv, files: &MemoryFiles) -> (PathBuf, Vec<PathBuf>) {
+        let mut process = RecordingProcess::default();
+        let before = files.reads().len();
+        let error = dispatch(role, env, files, &mut process);
+        assert!(
+            matches!(error, DispatchError::Replacement { .. }),
+            "{error:?}"
+        );
+        let [request] = &process.seen[..] else {
+            panic!("expected one request");
+        };
+        let manifests = files.reads()[before..]
+            .iter()
+            .filter(|path| path.starts_with("/cache"))
+            .cloned()
+            .collect();
+        (request.executable.clone(), manifests)
+    }
+
+    fn assert_runs(role: Role, env: &DispatchEnv, files: &MemoryFiles, name: &str, version: &str) {
+        let dir = PathBuf::from(release(name, version, env.target));
+        let (executable, manifests) = handed_off(role, env, files);
+        assert_eq!(executable, dir.join(format!("bin/winter-{name}")));
+        assert_eq!(manifests, [dir.join("component.toml")]);
+    }
+
+    const NAMED: [(Role, &str); 3] = [
+        (Role::Workspace, "workspace"),
+        (Role::Hub, "hub"),
+        (Role::Runner, "runner"),
+    ];
+
+    #[test]
+    fn each_role_dispatches_with_the_others_absent() {
+        for (role, name) in NAMED {
+            let files = selecting(MemoryFiles::default(), "/work/.winterrc", name, "1.0.0");
+            let files = cached(files, name, "1.0.0", "x");
+            assert_runs(role, &env("/work", "x"), &files, name, "1.0.0");
+        }
+    }
+
+    #[test]
+    fn versions_and_targets_coexist_and_directories_share_one_release() {
+        let mut files = MemoryFiles::default();
+        for (cwd, version) in [("/a", "1.0.0"), ("/b", "2.0.0"), ("/c", "1.0.0")] {
+            files = selecting(files, &format!("{cwd}/.winterrc"), "hub", version);
+        }
+        for version in ["1.0.0", "2.0.0"] {
+            for target in ["x", "y"] {
+                files = cached(files, "hub", version, target);
+            }
+        }
+        for target in ["x", "y"] {
+            for (cwd, version) in [("/a", "1.0.0"), ("/b", "2.0.0"), ("/c", "1.0.0")] {
+                assert_runs(Role::Hub, &env(cwd, target), &files, "hub", version);
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_faults_have_their_own_errors_and_never_reach_the_process() {
+        let path = format!("{}/component.toml", release("hub", "1.0.0", "x"));
+        let valid = manifest("hub", "1.0.0", "x");
+        let selected = || selecting(MemoryFiles::default(), "/work/.winterrc", "hub", "1.0.0");
+        let failure = |content: Option<String>| {
+            let files = match content {
+                Some(content) => selected().with(&path, content),
+                None => selected(),
+            };
+            let mut process = RecordingProcess::default();
+            let error = dispatch(Role::Hub, &env("/work", "x"), &files, &mut process);
+            assert!(process.seen.is_empty());
+            error
+        };
+
+        assert!(matches!(failure(None), DispatchError::NotCached { .. }));
+        for invalid in [
+            "role = [".to_owned(),
+            manifest("runner", "1.0.0", "x"),
+            manifest("hub", "1.0.1", "x"),
+            manifest("hub", "1.0.0", "y"),
+            valid.replace("handoff = 1\n", ""),
+            valid.replace("bin/winter-hub", "/bin/winter-hub"),
+            valid.replace("bin/winter-hub", "../winter-hub"),
+        ] {
+            let error = failure(Some(invalid));
+            assert!(
+                matches!(error, DispatchError::InvalidManifest { .. }),
+                "{error:?}"
+            );
+        }
+        assert!(matches!(
+            failure(Some(valid.replace("handoff = 1", "handoff = 2"))),
+            DispatchError::IncompatibleHandoff { handoff: 2, .. }
+        ));
+
+        let extended = format!("later = true\n{valid}\n[extra]\nrole = 7\n");
+        let files = selected().with(&path, extended);
+        assert_runs(Role::Hub, &env("/work", "x"), &files, "hub", "1.0.0");
+    }
+
+    #[test]
+    fn native_arguments_and_environment_reach_the_process() {
+        let native = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
+        let files = selecting(MemoryFiles::default(), "/work/.winterrc", "hub", "1.0.0");
+        let files = cached(files, "hub", "1.0.0", "x");
+        let mut env = env("/work", "x");
+        env.inherited = vec![
+            (native(b"K\xfc"), native(b"\xfb")),
+            ("WINTER_INVOKED_AS".into(), "stale".into()),
+        ];
+        let args = vec![native(b"--help"), native(b"a\xfe")];
+        let mut process = RecordingProcess::default();
+
+        let request = DispatchRequest {
+            role: Role::Hub,
+            args: args.clone(),
+        };
+        run_dispatch(request, &env, &files, &mut process).unwrap_err();
+
+        let [seen] = &process.seen[..] else {
+            panic!("expected one request");
+        };
+        assert_eq!(seen.args, args);
+        assert_eq!(
+            seen.env,
+            [
+                env.inherited[0].clone(),
+                ("WINTER_INVOKED_AS".into(), "winter hub".into()),
+            ]
+        );
+        assert_eq!(seen.cwd, None);
+        assert!(seen.inherited_fds.is_empty());
+    }
+
+    /// Reads the host filesystem under `root` only, so no real selection file is ever read.
+    struct Confined(PathBuf);
+
+    impl ConfigFiles for Confined {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            if path.starts_with(&self.0) {
+                HostFiles.read(path)
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            }
+        }
+    }
+
+    /// Every entry under `dir`, with the content of each file.
+    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut entries = BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                entries.extend(snapshot(&path));
+                entries.insert(path, None);
+            } else {
+                let content = fs::read(&path).unwrap();
+                entries.insert(path, Some(content));
+            }
+        }
+        entries
+    }
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn failures_neither_fall_back_nor_write_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let env = DispatchEnv {
+            cwd: root.join("work/app"),
+            config_home: root.join("config"),
+            cache_home: root.join("cache"),
+            target: "x",
+            inherited: vec![("PATH".into(), root.join("decoy").into())],
+        };
+        for name in ["hub", "runner", "workspace"] {
+            write(&root.join(format!("decoy/winter-{name}")), "#!/bin/sh\n");
+        }
+        // The nearest selections are unusable; each lower-precedence version is cached.
+        write(
+            &root.join("config/winter/config.toml"),
+            "[versions]\nhub = \"1.0.0\"\nrunner = \"1.0.0\"\n",
+        );
+        write(
+            &root.join("work/.winterrc"),
+            "[versions]\nhub = \"1.0.0\"\nrunner = \"1.0.0\"\n",
+        );
+        write(
+            &root.join("work/app/.winterrc"),
+            "[versions]\nhub = \"2.0.0\"\n",
+        );
+        let versions = root.join("cache/winter/versions");
+        for name in ["hub", "runner"] {
+            write(
+                &versions.join(name).join("1.0.0/x/component.toml"),
+                &manifest(name, "1.0.0", "x"),
+            );
+        }
+        let files = Confined(root.to_owned());
+        let before = snapshot(root);
+
+        // Selected but not cached, then nothing selected at all.
+        for (role, searched_or_expected) in [
+            (Role::Hub, "hub/2.0.0/x"),
+            (Role::Workspace, "config/winter/config.toml"),
+        ] {
+            let mut process = RecordingProcess::default();
+            let reply = dispatch_failure_reply(dispatch(role, &env, &files, &mut process));
+            assert!(process.seen.is_empty());
+            assert_eq!(reply.exit_code, 127);
+            assert!(reply.stdout.is_empty());
+            let text = String::from_utf8(reply.stderr).unwrap();
+            assert!(text.starts_with("winter: cannot run "), "{text}");
+            assert!(text.contains(searched_or_expected), "{text}");
+        }
+
+        // The fixture ships no executable: only the cache path is ever tried.
+        for errno in [libc::ENOENT, libc::EACCES] {
+            let mut process = FailingProcess::new(errno);
+            let error = dispatch(Role::Runner, &env, &files, &mut process);
+            let DispatchError::Replacement { source, .. } = &error else {
+                panic!("expected a replacement failure, got {error:?}");
+            };
+            assert_eq!(source.raw_os_error(), Some(errno));
+            let [request] = &process.seen[..] else {
+                panic!("expected one request");
+            };
+            assert_eq!(
+                request.executable,
+                versions.join("runner/1.0.0/x/bin/winter-runner")
+            );
+            let reply = dispatch_failure_reply(error);
+            assert_eq!(reply.exit_code, 126);
+            assert!(reply.stdout.is_empty());
+            let text = String::from_utf8(reply.stderr).unwrap();
+            let rc = root.join("work/.winterrc");
+            let prefix = format!("winter: cannot run runner 1.0.0 (from {}): ", rc.display());
+            assert!(text.starts_with(&prefix), "{text}");
+        }
+
+        assert_eq!(snapshot(root), before);
     }
 }
 
