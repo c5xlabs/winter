@@ -1,25 +1,29 @@
-//! Winter platform: command parsing, reply rendering, version resolution, cached-component
-//! dispatch, process replacement and launch contracts for the `winter` executable.
+//! Winter platform: command routing, reply rendering, version resolution, cached-component
+//! dispatch, legacy launch, process replacement and launch contracts for the `winter`
+//! executable.
 //!
-//! The platform has five effectful adapters: [`UnixProcess`] process replacement, the
+//! The platform's effects are [`UnixProcess`] process replacement, [`terminate_by_signal`], the
 //! [`HostFiles`] adapter, which reads configuration files, component manifests and legacy
 //! sources, and three private legacy adapters: the venv adapter, which holds the lease and sync
 //! stamp of the legacy CLI's environment, the uv synchronizer, and the bootstrap write of an
 //! absent workspace configuration. [`HostLegacySetup`] composes the legacy ones. Everything else
-//! performs no I/O. Callers pass argument vectors and an executable identity and receive
-//! [`Request`] and [`Reply`] values. [`classify`] also routes component and legacy command lines
-//! to a [`Route`].
+//! performs no I/O and reads nothing from the process: callers pass argument vectors, an
+//! executable identity and captured inputs. [`classify`] routes a command line to a [`Route`],
+//! whose foundation [`Request`] is answered with a [`Reply`]. [`xdg_homes`] derives the
+//! directories dispatch reads from a captured environment, and [`capture_failure_reply`] renders
+//! a [`CaptureError`].
 //!
 //! The [`Process`], [`ConfigFiles`] and [`LegacySetup`] ports, [`resolve`], [`prepare`],
-//! [`run_dispatch`], [`dispatch_failure_reply`] and the dispatch and legacy launch contracts
-//! exist in every configuration:
+//! [`run_dispatch`], [`dispatch_failure_reply`] and the capture, dispatch and legacy launch
+//! contracts exist in every configuration:
 //!
 //! ```
 //! use winter_platform::{
-//!     ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest, HostFiles,
-//!     HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Process, Role,
-//!     Selection, SelectionSource, UnixProcess, Version, VersionError, dispatch_failure_reply,
-//!     legacy_failure_reply, prepare, resolve, run_dispatch, run_legacy,
+//!     CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
+//!     HostFiles, HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Process,
+//!     Role, Selection, SelectionSource, UnixProcess, Version, VersionError, XdgHomes,
+//!     capture_failure_reply, dispatch_failure_reply, legacy_failure_reply, prepare, resolve,
+//!     run_dispatch, run_legacy, terminate_by_signal, xdg_homes,
 //! };
 //! ```
 #![cfg_attr(

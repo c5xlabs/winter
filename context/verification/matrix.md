@@ -26,9 +26,9 @@ Steps are in [exercises.md](./exercises.md).
 
 ### `winter:manual`
 
-Production artifact selection, isolation and wrapper behavior. Setup: bootstrapped checkout with Python 3. Success: help
-and version print, production `sample` exits 2, no decoy marker appears. See
-[the production exercise](./exercises.md#production-terminal-exercise).
+Production artifact selection, isolation, wrapper behavior and dispatch. Setup: bootstrapped checkout with Python 3.
+Success: help and version print, production `sample` exits 2, cached and legacy stand-ins are dispatched or refused as
+described, no decoy marker appears. See [the production exercise](./exercises.md#production-terminal-exercise).
 
 ### `winter:manual-sample`
 

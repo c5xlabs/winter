@@ -59,7 +59,96 @@ printf 'Inspect the output and temporary tree: %s\n' "$work"
 
 Confirm help and version are printed, the production `sample` request is rejected with exit 2, and no decoy marker or
 unexpected runtime files appear. The wrapper must print this checkout's version despite the conflicting toolchain and
-PATH decoy. Remove the printed temporary tree when finished.
+PATH decoy.
+
+Then exercise dispatch in the same shell, with the stand-ins inside the temporary tree. The first loop stops the
+exercise if a selection or workspace configuration at or above that tree would be read.
+
+```sh
+(
+	set -e
+	d="$work"
+	while :; do
+		for f in "$d/.winterrc" "$d/.winter/config.toml"; do
+			if [ -e "$f" ]; then
+				echo "stop: $f would be read by a dispatch" >&2
+				exit 1
+			fi
+		done
+		[ "$d" = / ] && break
+		d="$(dirname "$d")"
+	done
+	run() {
+		env -i HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" \
+			PATH="$work/bin" MARKER="$work/decoy-ran" "$cli" "$@"
+	}
+	refused() {
+		want="$1"
+		shift
+		if run "$@"; then exit 1; else test "$?" -eq "$want"; fi
+	}
+
+	# 1. Controls need no directory and no environment.
+	run --help
+	mkdir "$work/gone"
+	cd "$work/gone"
+	rmdir "$work/gone"
+	for args in '' -v -V '--verbose --version'; do
+		env -i "$cli" $args
+	done
+
+	# 2. A cached component.
+	target="$(cd "$repo" && rustc -vV | sed -n 's/^host: //p')"
+	release="$work/cache/winter/versions/hub/1.0.0/$target"
+	mkdir -p "$release"
+	printf 'role = "hub"\nversion = "1.0.0"\ntarget = "%s"\nhandoff = 1\nexecutable = "winter-hub"\n' \
+		"$target" >"$release/component.toml"
+	printf '#!/bin/sh\nprintf "[%%s]" "$@" "$WINTER_INVOKED_AS"\necho\n' >"$release/winter-hub"
+	chmod +x "$release/winter-hub"
+	printf '[versions]\nhub = "1.0.0"\n' >"$work/cwd/.winterrc"
+	cd "$work/cwd"
+	run -v hub --flag 'a b'
+	mv "$release" "$release.removed"
+	refused 127 hub
+
+	# 3. A legacy workspace, a separate source tree and a bootstrap directory.
+	for root in "$work/legacy" "$work/source" "$work/fresh"; do
+		mkdir -p "$root/tools/winter-cli/src/winter_cli"
+		printf '[project]\nname = "winter-cli"\n[project.scripts]\nwinter = "winter_cli.cli:cli"\n' \
+			>"$root/tools/winter-cli/pyproject.toml"
+		: >"$root/tools/winter-cli/src/winter_cli/cli.py"
+	done
+	mkdir "$work/legacy/.winter"
+	echo 'enable-legacy-winter = true' >"$work/legacy/.winter/config.toml"
+	printf '#!/bin/sh\nprintf "%%s\\n" "cwd=$PWD" "$0" "$@"\n' >"$work/entrypoint"
+	chmod +x "$work/entrypoint"
+	printf '#!/bin/sh\n/bin/mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"\n/bin/cp -p "%s" "$UV_PROJECT_ENVIRONMENT/bin/winter"\n' \
+		"$work/entrypoint" >"$work/bin/uv"
+	chmod +x "$work/bin/uv"
+	cd "$work/legacy"
+	run ws status
+	run --winter="$work/source" service status
+	cd "$work/fresh"
+	run init --json
+	: >"$work/legacy/.winter/config.toml"
+	cd "$work/legacy"
+	refused 2 ws status
+	test ! -e "$work/decoy-ran"
+	echo 'dispatch exercise passed'
+)
+```
+
+Confirm each of these in the output:
+
+1. Help lists `workspace`, `hub` and `runner`, the legacy opt-in, `--winter=PATH`, `init` and `-v, --verbose`. The four
+   controls succeed from the deleted directory.
+2. The hub stand-in prints `[--flag][a b][winter hub]` on stdout, and stderr has one `winter: executing` line. Without
+   the cached release the launcher prints `winter: cannot run hub` and nothing else runs.
+3. `ws status` reaches `legacy/tools/winter-cli/.venv/bin/winter` and `service status` reaches the one under `source/`,
+   both with `cwd` at `legacy/tools/winter-cli`. `init --json` reaches the entrypoint under `fresh/` with `ws init
+   --json`. With the flag removed, `ws status` exits 2 naming `enable-legacy-winter`.
+
+The last line is `dispatch exercise passed`. Remove the printed temporary tree when finished.
 
 ## Development sample exercise
 

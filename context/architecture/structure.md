@@ -5,20 +5,23 @@
 The workspace has exactly four members. `crates/test-harness/src/architecture.rs` enforces the allowed edges, and `cargo
 dev architecture` runs it.
 
-| Package               | Target                                                 | Responsibility                                                                                                                                           | May depend on     |
-| --------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `winter-platform`     | library                                                | Commands, replies, version resolution, cached-component preparation, process, configuration-file, legacy-lookup and legacy-setup ports, launch contracts | nothing           |
-| `winter-cli`          | binary `winter`                                        | Process entry point: streams and exit codes                                                                                                              | `winter-platform` |
-| `winter-test-harness` | library, `winter-dev` driver, `winter-process-fixture` | Shared fixtures, the architecture checker, the driver                                                                                                    | `winter-platform` |
-| `winter-dev-sample`   | binary                                                 | Development-only sample executable                                                                                                                       | nothing           |
+| Package               | Target                                                 | Responsibility                                                                                                                                                               | May depend on     |
+| --------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `winter-platform`     | library                                                | Commands, replies, version resolution, cached-component preparation, capture derivation, process, configuration-file, legacy-lookup and legacy-setup ports, launch contracts | nothing           |
+| `winter-cli`          | binary `winter`                                        | Composition root: routing, host-input capture per route, the build-time target, streams and exit codes                                                                       | `winter-platform` |
+| `winter-test-harness` | library, `winter-dev` driver, `winter-process-fixture` | Shared fixtures, the architecture checker, the driver                                                                                                                        | `winter-platform` |
+| `winter-dev-sample`   | binary                                                 | Development-only sample executable                                                                                                                                           | nothing           |
 
 Every declared edge counts, whatever its kind, `optional` flag, rename or target condition.
 
 ## `winter-platform` modules
 
 - `lib.rs` is the facade. It re-exports each public item explicitly; it has no glob exports.
-- `cli.rs`, `process.rs`, `dispatch.rs`, `selection.rs`, `legacy.rs`, `exec_image.rs` and `sample.rs` are private
-  modules. Only `sample.rs` is limited to the `dev-sample` feature.
+- `capture.rs`, `cli.rs`, `process.rs`, `dispatch.rs`, `selection.rs`, `legacy.rs`, `exec_image.rs` and `sample.rs` are
+  private modules. Only `sample.rs` is limited to the `dev-sample` feature.
+- `capture.rs` derives the XDG directories from an environment snapshot the caller passes in and renders the reply for
+  an input that cannot be captured. It reads nothing from the process.
+- `process.rs` also owns ending the launcher by a signal.
 - `exec_image.rs` owns the argument and environment image for a direct `execve`, which the process adapter and the uv
   synchronizer share.
 - `legacy.rs` has three private children, each holding one adapter's effects. `legacy/venv.rs` owns the legacy venv
@@ -34,15 +37,20 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 
 ## Conventions
 
-- `cli.rs::command` builds the clap `Command`. `parse` returns a `Request`, discards argv[0], and never passes the raw
-  `sample` tail to clap.
-- `cli.rs::classify` routes native tokens to a `Route` (foundation, component or legacy) and leaves each route's tail
-  unread. The executable calls `parse`, not `classify`.
-- The platform returns `Reply`, `UsageError`, `LaunchError` or `LegacyError` values and never writes a stream. For
-  legacy setup it points the synchronizer child's two output streams at the launcher's stderr; the platform itself
-  writes nothing there.
-- `crates/cli/src/main.rs` alone writes stdout and stderr and maps exit codes: 0 for success, 1 on a stream failure, 2
-  on a usage error.
+- `cli.rs::command` builds the clap `Command`. The component groups, legacy forwarding and `init` appear in it as help
+  text only: a registered subcommand would take precedence over a legacy command name.
+- `cli.rs::classify` is the one parser. It discards argv[0] and routes native tokens to a `Route` (foundation, component
+  or legacy), leaving each route's tail unread; the raw `sample` tail never reaches clap.
+- The platform returns `Reply`, `UsageError`, `LaunchError`, `LegacyError` or `CaptureError` values and never writes a
+  stream. For legacy setup it points the synchronizer child's two output streams at the launcher's stderr; the platform
+  itself writes nothing there.
+- `crates/cli/src/main.rs` alone reads `std::env`, the clock and the host adapters. It takes the launch instant at
+  entry, and captures the working directory and one environment snapshot only for the route that needs them. A
+  foundation control or usage error captures nothing; only component dispatch derives XDG directories.
+- `crates/cli/build.rs` exports the compile target, which `main.rs` injects into dispatch.
+- `crates/cli/src/main.rs` alone writes stdout and stderr, including the one verbose line before a replacement. Exit
+  codes come from the platform's replies; `main.rs` adds 1 for a stream failure, and ends by the signal of a signalled
+  synchronizer once its reply is written.
 - `CliIdentity.version` comes from `winter-cli`'s `CARGO_PKG_VERSION`. It never comes from platform metadata, argv[0] or
   the working directory.
 
