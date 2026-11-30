@@ -4,12 +4,12 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winter_test_harness::{
-    Invocation, Observation, Record, ReplyStream, RuntimeFixture, StandIn, Termination, UvEnd,
-    enable_legacy, invoke, write_cached_component, write_legacy_source, write_script,
-    write_stub_uv,
+    FailureKind, Invocation, Observation, Record, ReplyStream, RuntimeFixture, StandIn,
+    Termination, UvEnd, enable_legacy, invoke, live_processes, write_cached_component,
+    write_legacy_source, write_script, write_stub_uv,
 };
 
 use super::process_adapter::DESCRIPTORS;
@@ -600,4 +600,42 @@ fn a_write_to_a_closed_stream_fails() {
     assert_eq!(code(&["--bogus"], "2>&-"), Termination::Code(1));
     // The verbose line cannot be written, so nothing is launched.
     assert_eq!(code(&["-v", "ws"], "2>&-"), Termination::Code(1));
+}
+
+#[test]
+fn a_timed_out_launch_leaves_no_member_of_its_group() {
+    let input = inputs();
+    let workspace = Workspace::new(StandIn::Script("exit 0"));
+    let held = workspace.fixture.path().join("tmp/held-pids");
+    // A synchronizer with a child of its own: neither is the harness's direct child.
+    write_script(
+        &workspace.fixture.path().join("bin/uv"),
+        &format!("/bin/sleep 30 &\necho $$ $! > '{}'\nwait", held.display()),
+    )
+    .unwrap();
+    let mut call = workspace.call(&input, &["ws"]);
+    call.timeout = Duration::from_secs(2);
+
+    let failure = invoke(call).unwrap_err();
+
+    assert!(
+        matches!(failure.kind, FailureKind::Timeout),
+        "{:?}",
+        failure.kind
+    );
+    assert!(failure.cleanup_error.is_none());
+    let group = libc::pid_t::try_from(failure.spawned_pid.unwrap()).unwrap();
+    let pids: Vec<libc::pid_t> = fs::read_to_string(&held)
+        .unwrap()
+        .split_whitespace()
+        .map(|pid| pid.parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2);
+    let live = live_processes(Instant::now() + Duration::from_secs(2)).unwrap();
+    assert!(
+        !live
+            .iter()
+            .any(|&(pid, of)| of == group || pids.contains(&pid)),
+        "{pids:?} or group {group} still runs"
+    );
 }
