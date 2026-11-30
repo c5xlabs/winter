@@ -187,8 +187,18 @@ fn target_at(
     fs: &impl FileSystem,
 ) -> Result<LegacyTarget, LegacyError> {
     let cli_dir = root.join(CLI_DIR);
-    if !matches!(fs.kind(&cli_dir), Ok(PathKind::Directory)) {
-        return Err(LegacyError::MissingCli { dir: cli_dir });
+    // A failed lookup does not show the directory is absent, so it keeps its cause.
+    match fs.kind(&cli_dir) {
+        Ok(PathKind::Directory) => {}
+        Err(error)
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(invalid_source(&cli_dir, error.to_string()));
+        }
+        Ok(_) | Err(_) => return Err(LegacyError::MissingCli { dir: cli_dir }),
     }
     Ok(LegacyTarget {
         root: root.to_path_buf(),
@@ -416,7 +426,10 @@ mod tests {
     fn unusable_nearest_configuration_is_invalid_without_fallback() {
         let config = Path::new("/outer/ws/a/.winter/config.toml");
         type Break = fn(&mut FakeFileSystem, &Path);
-        let cases: [Break; 6] = [
+        let cases: [Break; 7] = [
+            |fs, config| {
+                fs.file(config.parent().unwrap(), "");
+            },
             |fs, config| {
                 fs.file(config, "enable-legacy-winter = ");
             },
@@ -459,12 +472,33 @@ mod tests {
         assert!(missing(&fs));
         fs.file("/ws/tools/winter-cli", "");
         assert!(missing(&fs));
+        fs.remove("/ws/tools/winter-cli").file("/ws/tools", "");
+        assert!(missing(&fs));
+        fs.dir("/ws/tools");
         // A valid override does not stand in for the target's directory.
         add_source(&mut fs, "/other");
         assert!(matches!(
             select(&ordinary(Some(Path::new("/other"))), Path::new("/ws"), &fs),
             Err(LegacyError::MissingCli { .. })
         ));
+    }
+
+    #[test]
+    fn failed_target_cli_lookup_keeps_its_cause() {
+        for request in [ordinary(None), init(None)] {
+            let mut fs = workspace();
+            fs.fail_lookup(
+                "/outer/ws/tools/winter-cli",
+                io::ErrorKind::PermissionDenied,
+            );
+            let error = select(&request, Path::new("/outer/ws"), &fs).unwrap_err();
+            assert!(
+                matches!(&error, LegacyError::InvalidSource { path, reason }
+                    if path == Path::new("/outer/ws/tools/winter-cli")
+                        && reason.contains("permission denied")),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
@@ -723,23 +757,51 @@ mod tests {
             }));
         }
         for (case, break_source) in cases.iter().enumerate() {
-            let (_tree, root) = host_workspace();
-            let target = root.join("ws");
-            write_warm_venv(&target);
-            write_source(&root.join("impl"));
-            write_warm_venv(&root.join("impl"));
-            for source in [&target, &root.join("impl")] {
-                break_source(&source.join(CLI_DIR));
-            }
-            let before = snapshot(&root);
-            for request in [ordinary(None), ordinary(Some(&root.join("impl")))] {
+            // Only the selected tree is broken, so a fallback to the other one would succeed.
+            for overridden in [false, true] {
+                let (_tree, root) = host_workspace();
+                let target = root.join("ws");
+                let implementation = root.join("impl");
+                write_source(&implementation);
+                write_warm_venv(&target);
+                write_warm_venv(&implementation);
+                let (selected, request) = if overridden {
+                    (&implementation, ordinary(Some(&implementation)))
+                } else {
+                    (&target, ordinary(None))
+                };
+                let cli = selected.join(CLI_DIR);
+                break_source(&cli);
+                let before = snapshot(&root);
                 let result = select(&request, &target, &HostFileSystem);
                 assert!(
-                    matches!(result, Err(LegacyError::InvalidSource { .. })),
-                    "case {case}: {result:?}"
+                    matches!(&result, Err(LegacyError::InvalidSource { path, .. })
+                        if path.starts_with(&cli)),
+                    "case {case}, override {overridden}: {result:?}"
                 );
+                assert_eq!(snapshot(&root), before, "case {case}");
             }
-            assert_eq!(snapshot(&root), before, "case {case}");
+        }
+    }
+
+    #[test]
+    fn host_special_files_are_refused() {
+        let config = Path::new(CONFIG_FILE).to_path_buf();
+        let project = Path::new(CLI_DIR).join(PROJECT_FILE);
+        let entry = Path::new(CLI_DIR).join(ENTRY_MODULE);
+        for name in [config, project, entry] {
+            let (_tree, root) = host_workspace();
+            let target = root.join("ws");
+            let path = target.join(&name);
+            fs::remove_file(&path).unwrap();
+            symlink("/dev/null", &path).unwrap();
+            let error = select(&ordinary(None), &target, &HostFileSystem).unwrap_err();
+            let reason = match &error {
+                LegacyError::InvalidConfig { file, reason } if *file == path => reason,
+                LegacyError::InvalidSource { path: at, reason } if *at == path => reason,
+                other => panic!("{name:?}: {other:?}"),
+            };
+            assert_eq!(reason, "not a regular file", "{name:?}");
         }
     }
 

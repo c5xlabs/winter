@@ -142,9 +142,18 @@ pub(crate) mod fake {
             if let Some(kind) = self.lookup_errors.get(&path) {
                 return Err((*kind).into());
             }
-            self.entries
-                .get(&path)
-                .ok_or_else(|| io::ErrorKind::NotFound.into())
+            if let Some(entry) = self.entries.get(&path) {
+                return Ok(entry);
+            }
+            let below_file = path
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| matches!(self.entries.get(ancestor), Some(Entry::File(_))));
+            Err(if below_file {
+                io::ErrorKind::NotADirectory.into()
+            } else {
+                io::ErrorKind::NotFound.into()
+            })
         }
     }
 
@@ -178,6 +187,7 @@ mod tests {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    use super::fake::FakeFileSystem;
     use super::*;
 
     fn kind_of(result: io::Result<impl std::fmt::Debug>) -> io::ErrorKind {
@@ -237,12 +247,45 @@ mod tests {
     }
 
     #[test]
+    fn fake_distinguishes_absent_from_below_a_file_as_the_host_does() {
+        let mut fake = FakeFileSystem::default();
+        fake.file("/root/file", "");
+        for (path, expected) in [
+            ("/root/missing", io::ErrorKind::NotFound),
+            ("/root/missing/child", io::ErrorKind::NotFound),
+            ("/root/file/child", io::ErrorKind::NotADirectory),
+            ("/root/file/child/deeper", io::ErrorKind::NotADirectory),
+        ] {
+            let path = Path::new(path);
+            assert_eq!(kind_of(fake.kind(path)), expected, "{path:?}");
+            assert_eq!(kind_of(fake.read(path)), expected, "{path:?}");
+            assert_eq!(kind_of(fake.canonicalize(path)), expected, "{path:?}");
+        }
+    }
+
+    /// Restores a directory's mode on drop, so a failed assertion cannot leave it unremovable.
+    struct Locked<'a>(&'a Path);
+
+    impl<'a> Locked<'a> {
+        fn new(dir: &'a Path) -> Self {
+            fs::set_permissions(dir, Permissions::from_mode(0o000)).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Locked<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, Permissions::from_mode(0o700));
+        }
+    }
+
+    #[test]
     fn host_reports_permission_denial_unchanged() {
         let tree = tempfile::tempdir().unwrap();
         let locked = tree.path().join("locked");
         fs::create_dir(&locked).unwrap();
         fs::write(locked.join("file"), b"").unwrap();
-        fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+        let _restore = Locked::new(&locked);
         // A privileged user bypasses permissions, so there is nothing to observe.
         let denied = fs::metadata(locked.join("file")).is_err();
         if denied {
@@ -255,6 +298,5 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
         }
-        fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
     }
 }
