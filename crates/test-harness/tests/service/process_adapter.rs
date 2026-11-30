@@ -2,7 +2,6 @@
 
 use super::*;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use winter_test_harness::Invocation;
 
@@ -33,6 +32,20 @@ fn succeed(call: Invocation) -> Observation {
         String::from_utf8_lossy(&result.stderr)
     );
     result
+}
+
+/// Writes an executable from a child process. A write descriptor held by this process could be
+/// copied into another test's fork and make the fixture's `execve` fail with `ETXTBSY`.
+fn executable(fixture: &RuntimeFixture, path: &Path, body: &str) {
+    let mut call = fixture.invocation("/bin/sh");
+    call.args = args(&[
+        "-c",
+        "printf '%s' \"$2\" > \"$1\" && /bin/chmod 700 \"$1\"",
+        "writer",
+        text(path),
+        body,
+    ]);
+    succeed(call);
 }
 
 /// Runs a call whose replacement must fail and returns the fixture's report.
@@ -160,8 +173,8 @@ fn failed_replacement_closes_descriptors_and_never_falls_back_to_a_shell() {
     let fixture = RuntimeFixture::new().unwrap();
     let marker = fixture.path().join("tmp/marker");
     let script = fixture.path().join("tmp/noshebang");
-    fs::write(&script, format!("printf ran > '{}'\n", marker.display())).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let body = format!("printf ran > '{}'\n", marker.display());
+    executable(&fixture, &script, &body);
     let absent = fixture.path().join("tmp/absent");
     let cwd = fixture.path().join("cwd");
 
@@ -184,4 +197,30 @@ fn failed_replacement_closes_descriptors_and_never_falls_back_to_a_shell() {
         assert!(report.contains("fd 7 closed"), "{report}");
         assert!(!marker.exists(), "a shell ran the script");
     }
+}
+
+#[test]
+fn bare_names_are_never_searched_on_path() {
+    let fixture = RuntimeFixture::new().unwrap();
+    let marker = fixture.path().join("tmp/marker");
+    let directory = fixture.path().join("bin");
+    let target = directory.join("bare-target");
+    let body = format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display());
+    executable(&fixture, &target, &body);
+    let entry = format!("PATH={}", text(&directory));
+
+    // Both environments offer the directory: the fixture's own and the request's.
+    let mut call = replace(&fixture, &["--env", &entry], &["bare-target"]);
+    call.env
+        .insert("PATH".into(), directory.clone().into_os_string());
+    let report = fail(call);
+
+    assert!(
+        report.contains(&format!("errno={}\n", libc::ENOENT)),
+        "{report}"
+    );
+    assert!(!marker.exists(), "the name was searched on PATH");
+    // Positive control: the same file runs when named by its path.
+    succeed(replace(&fixture, &[], &[text(&target)]));
+    assert_eq!(fs::read(&marker).unwrap(), b"ran");
 }

@@ -1,10 +1,12 @@
-//! Winter platform: command parsing and reply rendering for the `winter` executable.
+//! Winter platform: command parsing, reply rendering, process replacement and launch contracts
+//! for the `winter` executable.
 //!
 //! The platform performs no I/O except the [`UnixProcess`] replacement adapter.
 //! Callers pass argument vectors and an executable identity and receive [`Request`] and
 //! [`Reply`] values.
 //!
-//! The process port and the dispatch contracts exist in every configuration:
+//! The [`Process`] and [`LegacySetup`] ports and the dispatch and legacy launch contracts exist
+//! in every configuration:
 //!
 //! ```
 //! use winter_platform::{
