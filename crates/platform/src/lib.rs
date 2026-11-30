@@ -1,10 +1,10 @@
 //! Winter platform: command parsing, reply rendering, version resolution, process replacement
 //! and launch contracts for the `winter` executable.
 //!
-//! The platform performs no I/O except the [`UnixProcess`] replacement adapter and the
-//! [`HostFiles`] configuration reader.
-//! Callers pass argument vectors and an executable identity and receive [`Request`] and
-//! [`Reply`] values.
+//! The platform has three effectful adapters: [`UnixProcess`] process replacement, the
+//! [`HostFiles`] configuration reader, and the private legacy venv adapter, which holds the lease
+//! and sync stamp of the legacy CLI's environment. Everything else performs no I/O. Callers pass
+//! argument vectors and an executable identity and receive [`Request`] and [`Reply`] values.
 //!
 //! The [`Process`], [`ConfigFiles`] and [`LegacySetup`] ports, [`resolve`] and the dispatch and
 //! legacy launch contracts exist in every configuration:

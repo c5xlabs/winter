@@ -1,5 +1,11 @@
 //! Contracts for handing a command to the legacy Python CLI.
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "legacy setup preparation is not composed yet")
+)]
+mod venv;
+
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
