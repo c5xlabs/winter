@@ -11,8 +11,15 @@
 )]
 mod venv;
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "legacy setup preparation is not composed yet")
+)]
+mod uv;
+
 use std::ffi::OsString;
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
@@ -89,6 +96,36 @@ pub trait LegacySetup {
         request: LegacyRequest,
         env: &LegacyEnv,
     ) -> Result<ExecRequest, LegacyError>;
+}
+
+/// One synchronizer run.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "legacy setup preparation is not composed yet")
+)]
+pub(crate) struct SyncRun<'a> {
+    /// The synchronizer, as [`Synchronizer::locate`] found it.
+    pub(crate) executable: &'a Path,
+    /// The canonical project directory to synchronize.
+    pub(crate) selected_cli: &'a Path,
+    pub(crate) cwd: &'a Path,
+    /// The child's whole environment.
+    pub(crate) env: Vec<(OsString, OsString)>,
+    /// Receives both of the child's output streams.
+    pub(crate) output: BorrowedFd<'a>,
+}
+
+/// Port: the dependency synchronizer for the legacy CLI's environment.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "legacy setup preparation is not composed yet")
+)]
+pub(crate) trait Synchronizer {
+    /// Finds the synchronizer on the inherited `PATH`.
+    fn locate(&mut self, inherited: &[(OsString, OsString)]) -> Result<PathBuf, LegacyError>;
+
+    /// Runs it to completion. The child has been reaped when this returns.
+    fn sync(&mut self, run: SyncRun<'_>) -> Result<(), LegacyError>;
 }
 
 /// What a path names once symlinks are followed.

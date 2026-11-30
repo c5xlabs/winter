@@ -39,10 +39,10 @@ pub trait Process {
 pub struct UnixProcess;
 
 /// Owned, NUL-free storage for `chdir` and `execve` arguments.
-struct ExecStorage {
-    executable: CString,
-    argv: Vec<CString>,
-    envp: Vec<CString>,
+pub(crate) struct ExecStorage {
+    pub(crate) executable: CString,
+    pub(crate) argv: Vec<CString>,
+    pub(crate) envp: Vec<CString>,
     cwd: Option<CString>,
 }
 
@@ -56,7 +56,7 @@ fn cstring(bytes: Vec<u8>) -> io::Result<CString> {
 }
 
 impl ExecStorage {
-    fn new(
+    pub(crate) fn new(
         executable: PathBuf,
         args: Vec<OsString>,
         env: Vec<(OsString, OsString)>,
@@ -86,7 +86,8 @@ impl ExecStorage {
     }
 }
 
-fn pointers(items: &[CString]) -> Vec<*const libc::c_char> {
+/// A NULL-terminated vector over `items`, valid while they are.
+pub(crate) fn pointers(items: &[CString]) -> Vec<*const libc::c_char> {
     items
         .iter()
         .map(|item| item.as_ptr())

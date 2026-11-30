@@ -399,6 +399,12 @@ impl Upgrading {
 }
 
 impl Exclusive {
+    /// The lease descriptor's number, for tests of what a child inherits.
+    #[cfg(test)]
+    pub(super) fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.fd.as_raw_fd()
+    }
+
     /// Removes the success stamp, which must precede any change to the venv.
     pub(super) fn invalidate(self) -> Result<Invalidated, LegacyError> {
         let stamp = self.0.destination.stamp();
