@@ -22,6 +22,7 @@
 //! metadata and JSON. Build-time Cargo configuration, flags and caches are not the
 //! isolated child runtime environment. The driver supplies service tests with
 //! `WINTER_TEST_CLI_PATH` (absolute file), `WINTER_TEST_EXPECTED_VERSION` (nonempty),
+//! `WINTER_TEST_PROCESS_FIXTURE_PATH` (absolute file, the `winter-process-fixture` binary)
 //! and `WINTER_TEST_PROCESS_SCOPE` (driver PID for scope validation). Development also
 //! requires `WINTER_TEST_SAMPLE_PATH` (absolute file); production requires it absent.
 //! Service tests must run through the driver, which establishes the process scope.

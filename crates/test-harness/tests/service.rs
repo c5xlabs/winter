@@ -6,6 +6,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use winter_test_harness::{Observation, ReplyStream, RuntimeFixture, Termination, invoke};
 
+#[path = "service/process_adapter.rs"]
+mod process_adapter;
 #[path = "service/scope_child.rs"]
 mod scope_child;
 
@@ -33,6 +35,7 @@ fn process_name_is(pid: libc::pid_t, name: &str) -> bool {
 struct Inputs {
     cli: PathBuf,
     version: String,
+    process_fixture: PathBuf,
     #[cfg(feature = "dev-sample")]
     sample: PathBuf,
 }
@@ -46,6 +49,12 @@ fn inputs() -> Inputs {
     );
     let version = std::env::var("WINTER_TEST_EXPECTED_VERSION").expect(guidance);
     assert!(!version.is_empty(), "{guidance}: empty version");
+    let process_fixture =
+        PathBuf::from(std::env::var_os("WINTER_TEST_PROCESS_FIXTURE_PATH").expect(guidance));
+    assert!(
+        process_fixture.is_absolute() && process_fixture.is_file(),
+        "{guidance}: process fixture path must be an absolute file"
+    );
     #[cfg(feature = "dev-sample")]
     let sample = PathBuf::from(std::env::var_os("WINTER_TEST_SAMPLE_PATH").expect(guidance));
     #[cfg(feature = "dev-sample")]
@@ -91,6 +100,7 @@ fn inputs() -> Inputs {
     Inputs {
         cli,
         version,
+        process_fixture,
         #[cfg(feature = "dev-sample")]
         sample,
     }

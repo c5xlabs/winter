@@ -575,10 +575,19 @@ fn test(
     filter: Option<OsString>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let artifacts = if tier == Tier::Service {
-        Some(build(root, config, cancel)?)
+    let (artifacts, process_fixture) = if tier == Tier::Service {
+        let artifacts = build(root, config, cancel)?;
+        let fixture = build_one(
+            root,
+            config,
+            &metadata(root, config, cancel)?,
+            "winter-test-harness",
+            "winter-process-fixture",
+            cancel,
+        )?;
+        (Some(artifacts), Some(fixture))
     } else {
-        None
+        (None, None)
     };
     let packages: &[&str] = if tier == Tier::Unit {
         if config == Configuration::Development {
@@ -617,18 +626,21 @@ fn test(
                 cmd.args(["--test", "service"]);
             }
         }
-        if let Some(a) = &artifacts {
+        if let (Some(a), Some(fixture)) = (&artifacts, &process_fixture) {
             if !a.cli.is_absolute()
                 || !a.cli.is_file()
                 || a.version.is_empty()
                 || a.sample
                     .as_ref()
                     .is_some_and(|p| !p.is_absolute() || !p.is_file())
+                || !fixture.is_absolute()
+                || !fixture.is_file()
             {
                 return Err("invalid service artifact inputs".into());
             }
             cmd.env("WINTER_TEST_CLI_PATH", &a.cli)
                 .env("WINTER_TEST_EXPECTED_VERSION", &a.version)
+                .env("WINTER_TEST_PROCESS_FIXTURE_PATH", fixture)
                 .env("WINTER_TEST_PROCESS_SCOPE", std::process::id().to_string());
             if let Some(sample) = &a.sample {
                 cmd.env("WINTER_TEST_SAMPLE_PATH", sample);

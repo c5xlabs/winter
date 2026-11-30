@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use winter_platform::{CliIdentity, Reply, Request, control_reply, parse, usage_reply};
 #[cfg(feature = "dev-sample")]
-use winter_platform::{SAMPLE_PATH_ENV, UnixProcess, launch_failure_reply, run_sample};
+use winter_platform::{UnixProcess, launch_failure_reply, run_sample};
 
 fn main() -> ExitCode {
     let identity = CliIdentity {
@@ -16,8 +16,8 @@ fn main() -> ExitCode {
         Ok(Request::Control(control)) => control_reply(control, identity),
         #[cfg(feature = "dev-sample")]
         Ok(Request::Sample(request)) => {
-            let path = std::env::var_os(SAMPLE_PATH_ENV);
-            match run_sample(request, path, &mut UnixProcess) {
+            let inherited = std::env::vars_os().collect();
+            match run_sample(request, inherited, &mut UnixProcess) {
                 Ok(never) => match never {},
                 Err(error) => launch_failure_reply(error),
             }
