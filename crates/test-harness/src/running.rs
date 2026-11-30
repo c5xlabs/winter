@@ -68,10 +68,15 @@ pub fn live_processes(deadline: Instant) -> io::Result<Vec<(libc::pid_t, libc::p
                 .next()
                 .ok_or_else(|| io::Error::other("incomplete process listing"))
         };
-        let pid = field()?.parse().map_err(io::Error::other)?;
-        let group = field()?.parse().map_err(io::Error::other)?;
+        let pid: i64 = field()?.parse().map_err(io::Error::other)?;
+        let group: i64 = field()?.parse().map_err(io::Error::other)?;
         let state = field()?;
-        if !state.starts_with('Z') && !state.starts_with('X') {
+        // A process being torn down has no group left, which `ps` can print as a number no
+        // process id reaches.
+        if !state.starts_with('Z')
+            && !state.starts_with('X')
+            && let (Ok(pid), Ok(group)) = (pid.try_into(), group.try_into())
+        {
             processes.push((pid, group));
         }
     }
