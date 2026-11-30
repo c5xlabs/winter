@@ -1,8 +1,8 @@
 //! Winter platform: command parsing, reply rendering, version resolution, process replacement
 //! and launch contracts for the `winter` executable.
 //!
-//! The platform performs no I/O except the [`UnixProcess`] replacement adapter and the
-//! [`HostFiles`] configuration reader.
+//! The platform's host I/O is the [`UnixProcess`] replacement adapter, the [`HostFiles`]
+//! configuration reader and a private read-only filesystem adapter that nothing public reaches.
 //! Callers pass argument vectors and an executable identity and receive [`Request`] and
 //! [`Reply`] values. [`classify`] also routes component and legacy command lines to a
 //! [`Route`].
@@ -24,6 +24,7 @@
 
 mod cli;
 mod dispatch;
+mod fs;
 mod legacy;
 mod process;
 #[cfg(feature = "dev-sample")]
