@@ -5,6 +5,7 @@
 //! [`HostFiles`] configuration reader, and the private legacy venv adapter, which holds the lease
 //! and sync stamp of the legacy CLI's environment. Everything else performs no I/O. Callers pass
 //! argument vectors and an executable identity and receive [`Request`] and [`Reply`] values.
+//! [`classify`] also routes component and legacy command lines to a [`Route`].
 //!
 //! The [`Process`], [`ConfigFiles`] and [`LegacySetup`] ports, [`resolve`] and the dispatch and
 //! legacy launch contracts exist in every configuration:
@@ -32,7 +33,8 @@ mod selection;
 #[cfg(feature = "dev-sample")]
 pub use cli::launch_failure_reply;
 pub use cli::{
-    CliIdentity, Control, Reply, Request, UsageError, control_reply, parse, usage_reply,
+    Classification, CliIdentity, Control, Reply, Request, Route, UsageError, classify,
+    control_reply, parse, usage_reply,
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, resolve,

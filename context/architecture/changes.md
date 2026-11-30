@@ -4,8 +4,9 @@
 
 Touch these in order. Each step names the method that verifies it (see [the matrix](../verification/matrix.md)).
 
-1. `crates/platform/src/cli.rs`: the `Command` built in `command()`, a `Request` or `Control` variant, `parse`, and the
-   reply renderer. Verify with `winter:unit-test`.
+1. `crates/platform/src/cli.rs`: the `Command` built in `command()`, a `Request` or `Control` variant, `parse`,
+   `classify`'s `select_route`, and the reply renderer. `select_route` answers a registered command with help until it
+   maps the command's matches to its `Request`. Verify with `winter:unit-test`.
 2. `crates/platform/src/lib.rs`: re-export, only for new public types. Verify with `winter:architecture`.
 3. `crates/cli/src/main.rs`: the match arm. Verify with `winter:unit-test`.
 4. Tests: inline unit tests in `cli.rs`; a facade case in `crates/test-harness/tests/component.rs`

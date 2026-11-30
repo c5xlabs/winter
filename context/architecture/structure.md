@@ -33,6 +33,8 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 
 - `cli.rs::command` builds the clap `Command`. `parse` returns a `Request`, discards argv[0], and never passes the raw
   `sample` tail to clap.
+- `cli.rs::classify` routes native tokens to a `Route` (foundation, component or legacy) and leaves each route's tail
+  unread. The executable calls `parse`, not `classify`.
 - The platform returns `Reply`, `UsageError` or `LaunchError` values and never writes a stream.
 - `crates/cli/src/main.rs` alone writes stdout and stderr and maps exit codes: 0 for success, 1 on a stream failure, 2
   on a usage error.
