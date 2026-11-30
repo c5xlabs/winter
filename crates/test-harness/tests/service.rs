@@ -1,19 +1,25 @@
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
-#[cfg(not(feature = "dev-sample"))]
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use winter_test_harness::{
     Observation, ReplyStream, RuntimeFixture, Termination, assert_no_ancestor_selection, invoke,
 };
 
 #[path = "service/dispatch.rs"]
 mod dispatch;
+#[path = "service/handoff.rs"]
+mod handoff;
+#[path = "service/legacy_fixture.rs"]
+mod legacy_fixture;
+#[path = "service/legacy_leases.rs"]
+mod legacy_leases;
 #[path = "service/process_adapter.rs"]
 mod process_adapter;
 #[path = "service/scope_child.rs"]
 mod scope_child;
+#[path = "service/stand_ins.rs"]
+mod stand_ins;
 
 fn process_field(pid: libc::pid_t, field: &str) -> Option<String> {
     let fixture = RuntimeFixture::new().ok()?;
@@ -149,6 +155,16 @@ fn isolated() -> RuntimeFixture {
     fixture
 }
 
+/// Writes an executable from a child process. A write descriptor held by this process could be
+/// copied into another test's fork and make a later `execve` of the file fail with `ETXTBSY`.
+fn executable(fixture: &RuntimeFixture, path: &Path, body: &[u8]) {
+    let mut call = fixture.invocation("/bin/sh");
+    call.args = args(&["-c", "/bin/cat > \"$1\" && /bin/chmod 700 \"$1\"", "writer"]);
+    call.args.push(path.into());
+    call.stdin = body.to_vec();
+    assert_eq!(invoke(call).unwrap().termination, Termination::Code(0));
+}
+
 fn run(fixture: &RuntimeFixture, cli: &PathBuf, args: Vec<OsString>) -> Observation {
     let mut call = fixture.invocation(cli);
     call.args = args;
@@ -244,8 +260,7 @@ fn production_rejects_commands_and_decoys() {
     let marker = fixture.path().join("cwd/decoy-ran");
     for name in ["winter", "sample", "winter-dev-sample"] {
         let path = fixture.path().join("bin").join(name);
-        fs::write(&path, b"#!/bin/sh\nprintf ran > \"$MARKER\"\n").unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        executable(&fixture, &path, b"#!/bin/sh\nprintf ran > \"$MARKER\"\n");
     }
     for name in ["winter", "sample", "winter-dev-sample"] {
         let mut probe = fixture.invocation("/bin/sh");
@@ -356,11 +371,6 @@ mod sample {
         serde_json::from_slice(&observation.stdout).unwrap()
     }
 
-    fn executable(path: &std::path::Path, body: &[u8]) {
-        fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
     #[test]
     fn replacement_preserves_pid_argv_cwd_and_environment() {
         let input = inputs();
@@ -449,8 +459,7 @@ mod sample {
             name.push(0xff);
         }
         let copy = fixture.path().join("bin").join(OsString::from_vec(name));
-        fs::copy(&input.sample, &copy).unwrap();
-        fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+        executable(&fixture, &copy, &fs::read(&input.sample).unwrap());
         let mut c = call(&fixture, &input, vec!["inspect".into()]);
         c.env.insert(PATH_VAR.into(), copy.clone().into_os_string());
         let result = invoke(c).unwrap();
@@ -527,6 +536,7 @@ mod sample {
         let marker = fixture.path().join("tmp/marker");
         let body = format!("printf ran > '{}'\n", marker.display());
         executable(
+            &fixture,
             &fixture.path().join("bin/winter-dev-sample"),
             format!("#!/bin/sh\n{body}").as_bytes(),
         );
@@ -536,11 +546,12 @@ mod sample {
         fs::set_permissions(&zero_six, fs::Permissions::from_mode(0o600)).unwrap();
         let garbage = fixture.path().join("tmp/garbage");
         executable(
+            &fixture,
             &garbage,
             &[0x7f, b'X', 0xff, 0x01, 0x02, 0x03, 0xde, 0xad, 0xbe, 0xef],
         );
         let noshebang = fixture.path().join("tmp/noshebang");
-        executable(&noshebang, body.as_bytes());
+        executable(&fixture, &noshebang, body.as_bytes());
 
         for path in [
             None,
@@ -558,7 +569,7 @@ mod sample {
         }
         // Positive control: the same body with a kernel interpreter line does run.
         let shebang = fixture.path().join("tmp/shebang");
-        executable(&shebang, format!("#!/bin/sh\n{body}").as_bytes());
+        executable(&fixture, &shebang, format!("#!/bin/sh\n{body}").as_bytes());
         let mut c = call(&fixture, &input, vec![]);
         c.env.insert(PATH_VAR.into(), shebang.into_os_string());
         assert_eq!(invoke(c).unwrap().termination, Termination::Code(0));

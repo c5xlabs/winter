@@ -1,85 +1,19 @@
 //! Bounded owner for the regression's deliberately separate session.
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek};
+use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use winter_test_harness::live_processes;
 
 const LIMIT: u64 = 1024 * 1024;
 const POLL: Duration = Duration::from_millis(10);
 
+/// Kept apart from the harness's own group owner: this child leads a new session, not only a
+/// group, and a failed cleanup retains its directory. Both read liveness through
+/// `live_processes`.
 struct GroupChild(Option<Child>, Option<tempfile::TempDir>);
-
-// ps works on both supported Unix hosts. Bound the inspector as well as its
-// output; never wait indefinitely on a subprocess while cleaning up.
-fn live_processes(deadline: Instant) -> io::Result<Vec<(libc::pid_t, libc::pid_t)>> {
-    let mut file = tempfile::tempfile()?;
-    let mut ps = Command::new("/bin/ps")
-        .args(["-axo", "pid=,pgid=,stat="])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(file.try_clone()?))
-        .stderr(Stdio::null())
-        .spawn()?;
-    let status = loop {
-        match ps.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
-            result => {
-                let _ = ps.kill();
-                thread::spawn(move || {
-                    let _ = ps.wait();
-                });
-                return Err(match result {
-                    Err(error) => error,
-                    _ => io::Error::new(io::ErrorKind::TimedOut, "process inspection timed out"),
-                });
-            }
-        }
-    };
-    if !status.success() {
-        return Err(io::Error::other("process inspection failed"));
-    }
-    file.rewind()?;
-    let mut reader = BufReader::new(file.take(LIMIT + 1));
-    let mut processes = Vec::new();
-    let mut consumed = 0u64;
-    loop {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "process inspection timed out",
-            ));
-        }
-        let mut line = String::new();
-        let size = reader.read_line(&mut line)?;
-        if size == 0 {
-            break;
-        }
-        consumed += size as u64;
-        if consumed > LIMIT {
-            return Err(io::Error::other("process inspection output limit exceeded"));
-        }
-        let mut fields = line.split_whitespace();
-        let pid = fields
-            .next()
-            .ok_or_else(|| io::Error::other("missing process ID"))?
-            .parse()
-            .map_err(io::Error::other)?;
-        let group = fields
-            .next()
-            .ok_or_else(|| io::Error::other("missing process group"))?
-            .parse()
-            .map_err(io::Error::other)?;
-        let state = fields
-            .next()
-            .ok_or_else(|| io::Error::other("missing process state"))?;
-        if !state.starts_with('Z') && !state.starts_with('X') {
-            processes.push((pid, group));
-        }
-    }
-    Ok(processes)
-}
 
 impl GroupChild {
     fn kill_group(&mut self) -> io::Result<()> {

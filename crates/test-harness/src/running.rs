@@ -1,0 +1,628 @@
+//! The invocation lifecycle: starting a program as the leader of its own process group,
+//! watching and signalling it while it runs, and leaving no member of that group behind.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::{
+    Completion, FailureKind, Invocation, InvocationFailure, Observation, ReplyStream, TestSignal,
+    tempdir, termination,
+};
+
+pub(crate) const OUTPUT_LIMIT: usize = 1024 * 1024;
+const POLL: Duration = Duration::from_millis(10);
+const REAP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Every process that has not exited, as `(pid, process group)`. Gives up at `deadline`.
+pub fn live_processes(deadline: Instant) -> io::Result<Vec<(libc::pid_t, libc::pid_t)>> {
+    // `ps` works on both supported hosts. The inspector and its output are bounded too.
+    let mut file = tempfile::tempfile()?;
+    let mut ps = Command::new("/bin/ps")
+        .args(["-axo", "pid=,pgid=,stat="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(file.try_clone()?))
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = loop {
+        match ps.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+            result => {
+                let _ = ps.kill();
+                thread::spawn(move || {
+                    let _ = ps.wait();
+                });
+                return Err(match result {
+                    Err(error) => error,
+                    _ => io::Error::new(io::ErrorKind::TimedOut, "process inspection timed out"),
+                });
+            }
+        }
+    };
+    if !status.success() {
+        return Err(io::Error::other("process inspection failed"));
+    }
+    file.rewind()?;
+    parse_processes(file)
+}
+
+/// Reads `ps`'s `pid pgid stat` lines, keeping the processes that have not exited.
+fn parse_processes(listing: impl Read) -> io::Result<Vec<(libc::pid_t, libc::pid_t)>> {
+    let limit = OUTPUT_LIMIT as u64;
+    let mut reader = BufReader::new(listing.take(limit + 1));
+    let mut processes = Vec::new();
+    let mut consumed = 0;
+    loop {
+        let mut line = String::new();
+        let size = reader.read_line(&mut line)?;
+        if size == 0 {
+            return Ok(processes);
+        }
+        consumed += size as u64;
+        if consumed > limit {
+            return Err(io::Error::other("process inspection output limit exceeded"));
+        }
+        let mut fields = line.split_whitespace();
+        let mut field = || {
+            fields
+                .next()
+                .ok_or_else(|| io::Error::other("incomplete process listing"))
+        };
+        let pid: i64 = field()?.parse().map_err(io::Error::other)?;
+        let group: i64 = field()?.parse().map_err(io::Error::other)?;
+        let state = field()?;
+        // A process being torn down has no group left, which `ps` can print as a number no
+        // process id reaches.
+        if !state.starts_with('Z')
+            && !state.starts_with('X')
+            && let (Ok(pid), Ok(group)) = (pid.try_into(), group.try_into())
+        {
+            processes.push((pid, group));
+        }
+    }
+}
+
+/// A child that leads its own process group, and so owns whatever stays in it.
+///
+/// The leader is not reaped until the group holds no live member: its process id is what keeps
+/// the group id from being reused while the group is inspected and signalled.
+struct Group {
+    child: Child,
+    reaped: bool,
+}
+
+impl Group {
+    fn id(&self) -> io::Result<libc::pid_t> {
+        match libc::pid_t::try_from(self.child.id()) {
+            // Zero and negative values would name other processes to `kill`.
+            Ok(pid) if pid > 1 => Ok(pid),
+            _ => Err(io::Error::other("invalid child PID")),
+        }
+    }
+
+    /// Whether the leader has exited, observed without reaping it.
+    fn exited(&self) -> io::Result<bool> {
+        let id = self.child.id() as libc::id_t;
+        // SAFETY: all-zero bytes are a valid `siginfo_t`, which `waitid` writes within.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // SAFETY: the pointer refers to a live value for the duration of the call.
+        if unsafe { libc::waitid(libc::P_PID, id, &mut info, flags) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `waitid` leaves the process id zero when no child changed state.
+        Ok(unsafe { info.si_pid() } != 0)
+    }
+
+    /// The live members of the group.
+    fn members(&self, deadline: Instant) -> io::Result<Vec<u32>> {
+        let group = self.id()?;
+        Ok(live_processes(deadline)?
+            .into_iter()
+            .filter(|&(_, found)| found == group)
+            .filter_map(|(pid, _)| u32::try_from(pid).ok())
+            .collect())
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        let group = self.id()?;
+        // SAFETY: kill takes no pointers. The unreaped leader reserves the group id, and the
+        // leader was spawned into a group of its own, never this process's.
+        if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+            let error = io::Error::last_os_error();
+            // macOS reports EPERM for a group whose only members have exited; the caller
+            // still requires the group to be empty.
+            if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Kills the group, waits until no member is alive and reaps the leader. `None` when
+    /// that was already done. Other members are not this process's children to reap.
+    fn stop(&mut self) -> io::Result<Option<ExitStatus>> {
+        if self.reaped {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + REAP_LIMIT;
+        let emptied = (|| {
+            self.kill()?;
+            while !self.members(deadline)?.is_empty() {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "process group did not stop",
+                    ));
+                }
+                thread::sleep(POLL);
+            }
+            Ok(())
+        })();
+        // The leader is reaped even when the group could not be shown to be empty.
+        if emptied.is_err() {
+            let _ = self.child.kill();
+        }
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                self.reaped = true;
+                emptied?;
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                emptied?;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "child did not reap",
+                ));
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn capture(path: &std::path::Path) -> io::Result<(Vec<u8>, bool)> {
+    let mut file = File::open(path)?;
+    let overflow = file.metadata()?.len() > OUTPUT_LIMIT as u64;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(OUTPUT_LIMIT as u64)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes, overflow))
+}
+
+fn output_file(path: &std::path::Path, reject: bool) -> io::Result<File> {
+    File::create(path)?;
+    OpenOptions::new().read(reject).write(!reject).open(path)
+}
+
+/// A started program that has not been finished. Dropping it, as on unwind, kills its
+/// process group and reaps it.
+///
+/// The invocation's timeout runs from the start and bounds every wait. A failed wait or
+/// signal stops the group, and the handle can then do nothing further.
+pub struct Running {
+    group: Group,
+    executable: PathBuf,
+    pid: u32,
+    deadline: Instant,
+    stdout: PathBuf,
+    stderr: PathBuf,
+    // Holds the captured streams.
+    _dir: tempfile::TempDir,
+}
+
+fn unstarted(kind: FailureKind, executable: PathBuf) -> InvocationFailure {
+    InvocationFailure {
+        kind,
+        executable,
+        spawned_pid: None,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        termination: None,
+        cleanup_error: None,
+    }
+}
+
+/// Starts an absolute executable with a cleared and explicitly supplied environment, as the
+/// leader of a new process group. The invocation's [`Completion`] is [`invoke`]'s alone.
+pub fn start(invocation: Invocation) -> Result<Running, InvocationFailure> {
+    let executable = invocation.executable.clone();
+    let invalid = || unstarted(FailureKind::InvalidInvocation, executable.clone());
+    if !invocation.executable.is_absolute()
+        || !invocation.cwd.is_absolute()
+        || invocation.timeout.is_zero()
+    {
+        return Err(invalid());
+    }
+    let spawn = |error| unstarted(FailureKind::Spawn(error), executable.clone());
+    let setup = || -> io::Result<_> {
+        let dir = tempdir()?;
+        let input_path = dir.path().join("stdin");
+        let stdout_path = dir.path().join("stdout");
+        let stderr_path = dir.path().join("stderr");
+        File::create(&input_path)?.write_all(&invocation.stdin)?;
+        let input = File::open(input_path)?;
+        let output = output_file(
+            &stdout_path,
+            invocation.reject_reply_writes == Some(ReplyStream::Stdout),
+        )?;
+        let error = output_file(
+            &stderr_path,
+            invocation.reject_reply_writes == Some(ReplyStream::Stderr),
+        )?;
+        Ok((dir, stdout_path, stderr_path, input, output, error))
+    };
+    let (dir, stdout, stderr, input, output, error) = setup().map_err(spawn)?;
+    let Some(deadline) = Instant::now().checked_add(invocation.timeout) else {
+        return Err(invalid());
+    };
+    let mut command = Command::new(&invocation.executable);
+    command
+        .args(&invocation.args)
+        .current_dir(&invocation.cwd)
+        .env_clear()
+        .envs(&invocation.env)
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::from(error))
+        .process_group(0);
+    // An executable just written by this process can be briefly busy while a concurrent
+    // fork still holds its write descriptor (ETXTBSY); that clears within milliseconds.
+    let mut child = command.spawn();
+    for _ in 0..50 {
+        if !matches!(&child, Err(e) if e.raw_os_error() == Some(libc::ETXTBSY)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+        child = command.spawn();
+    }
+    let child = child.map_err(spawn)?;
+    Ok(Running {
+        pid: child.id(),
+        group: Group {
+            child,
+            reaped: false,
+        },
+        executable,
+        deadline,
+        stdout,
+        stderr,
+        _dir: dir,
+    })
+}
+
+impl Running {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The live processes in the program's group, itself included while it runs.
+    pub fn members(&self) -> io::Result<Vec<u32>> {
+        if self.group.reaped {
+            return Err(io::Error::other("the program was already stopped"));
+        }
+        self.group.members(self.deadline)
+    }
+
+    /// Waits until `marker` appears on the captured `stream`.
+    pub fn wait_for(
+        &mut self,
+        stream: ReplyStream,
+        marker: &[u8],
+    ) -> Result<(), InvocationFailure> {
+        if self.group.reaped || marker.is_empty() || marker.len() > OUTPUT_LIMIT {
+            return Err(self.fail(FailureKind::InvalidInvocation));
+        }
+        loop {
+            // Observed before reading, so an exit seen here follows everything it wrote.
+            let exited = self.group.exited();
+            let (stdout, stderr) = self.poll()?;
+            let captured = match stream {
+                ReplyStream::Stdout => stdout,
+                ReplyStream::Stderr => stderr,
+            };
+            if captured
+                .windows(marker.len())
+                .any(|window| window == marker)
+            {
+                return Ok(());
+            }
+            match exited {
+                Ok(false) => self.pause()?,
+                Ok(true) => return Err(self.fail(FailureKind::ExitBeforeReadiness)),
+                Err(error) => return Err(self.fail(FailureKind::Cleanup(error))),
+            }
+        }
+    }
+
+    /// Signals the program itself, never its group.
+    pub fn signal(&mut self, signal: TestSignal) -> Result<(), InvocationFailure> {
+        if self.group.reaped {
+            return Err(self.fail(FailureKind::InvalidInvocation));
+        }
+        let number = match signal {
+            TestSignal::Interrupt => libc::SIGINT,
+            TestSignal::Terminate => libc::SIGTERM,
+        };
+        let sent = self.group.id().and_then(|pid| {
+            // SAFETY: kill takes no pointers, and the positive PID is the unreaped child's.
+            if unsafe { libc::kill(pid, number) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+        sent.map_err(|error| self.fail(FailureKind::Cleanup(error)))
+    }
+
+    /// Waits for the program to exit, records which members of its group outlived it, then
+    /// kills them.
+    pub fn finish(mut self) -> Result<Observation, InvocationFailure> {
+        if self.group.reaped {
+            return Err(self.fail(FailureKind::InvalidInvocation));
+        }
+        loop {
+            self.poll()?;
+            match self.group.exited() {
+                Ok(true) => break,
+                Ok(false) => self.pause()?,
+                Err(error) => return Err(self.fail(FailureKind::Cleanup(error))),
+            }
+        }
+        // Inspected before the group is killed, so that a survivor is not hidden.
+        let survivors = match self.group.members(Instant::now() + REAP_LIMIT) {
+            Ok(members) => members,
+            Err(error) => return Err(self.fail(FailureKind::Cleanup(error))),
+        };
+        let status = match self.group.stop() {
+            Ok(status) => status,
+            Err(error) => return Err(self.fail(FailureKind::Cleanup(error))),
+        };
+        let Some(termination) = status.and_then(termination) else {
+            let error = io::Error::other("unknown child termination");
+            return Err(self.fail(FailureKind::Cleanup(error)));
+        };
+        // Captured once more after the exit, including fast writers.
+        let (stdout, stderr) = match self.poll() {
+            Ok(captured) => captured,
+            Err(mut failure) => {
+                failure.termination = Some(termination);
+                return Err(failure);
+            }
+        };
+        Ok(Observation {
+            spawned_pid: self.pid,
+            stdout,
+            stderr,
+            termination,
+            survivors,
+        })
+    }
+
+    /// Both captured streams, failing when either cannot be read or is over the limit.
+    fn poll(&mut self) -> Result<(Vec<u8>, Vec<u8>), InvocationFailure> {
+        match (capture(&self.stdout), capture(&self.stderr)) {
+            (Ok((stdout, false)), Ok((stderr, false))) => Ok((stdout, stderr)),
+            (Ok(_), Ok(_)) => Err(self.fail(FailureKind::OutputLimit)),
+            (Err(error), _) | (_, Err(error)) => Err(self.fail(FailureKind::Cleanup(error))),
+        }
+    }
+
+    fn pause(&mut self) -> Result<(), InvocationFailure> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(self.fail(FailureKind::Timeout));
+        }
+        thread::sleep(POLL.min(left));
+        Ok(())
+    }
+
+    /// Stops the group and reports `kind` with everything retained.
+    fn fail(&mut self, kind: FailureKind) -> InvocationFailure {
+        let mut failure = unstarted(kind, self.executable.clone());
+        failure.spawned_pid = Some(self.pid);
+        match self.group.stop() {
+            Ok(status) => failure.termination = status.and_then(termination),
+            Err(error) => failure.cleanup_error = Some(error),
+        }
+        failure.stdout = capture(&self.stdout).map(|c| c.0).unwrap_or_default();
+        failure.stderr = capture(&self.stderr).map(|c| c.0).unwrap_or_default();
+        failure
+    }
+}
+
+/// Runs an invocation to completion: [`start`], any [`Completion`] signal, then
+/// [`Running::finish`].
+pub fn invoke(invocation: Invocation) -> Result<Observation, InvocationFailure> {
+    let completion = invocation.completion.clone();
+    if let Completion::SignalAfterStdout { marker, .. } = &completion
+        && (marker.is_empty()
+            || marker.len() > OUTPUT_LIMIT
+            || invocation.reject_reply_writes == Some(ReplyStream::Stdout))
+    {
+        return Err(unstarted(
+            FailureKind::InvalidInvocation,
+            invocation.executable,
+        ));
+    }
+    let mut running = start(invocation)?;
+    if let Completion::SignalAfterStdout { marker, signal } = completion {
+        running.wait_for(ReplyStream::Stdout, &marker)?;
+        running.signal(signal)?;
+    }
+    running.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RuntimeFixture, Termination};
+    use std::fs;
+
+    /// A shell that starts a `sleep`, reports its PID on both streams and then runs `tail`.
+    fn parent(tail: &str) -> (RuntimeFixture, Invocation) {
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation("/bin/sh");
+        let script = format!(
+            "/bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $! > grandchild; \
+             echo out-ready; echo err-ready >&2; {tail}"
+        );
+        call.args = vec!["-c".into(), script.into()];
+        (fixture, call)
+    }
+
+    fn grandchild(fixture: &RuntimeFixture) -> libc::pid_t {
+        fs::read_to_string(fixture.path().join("cwd/grandchild"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// Neither `group` nor `pid` has a live process.
+    fn assert_gone(group: u32, pid: libc::pid_t) {
+        let live = live_processes(Instant::now() + REAP_LIMIT).unwrap();
+        let group = libc::pid_t::try_from(group).unwrap();
+        assert!(
+            !live.iter().any(|&(found, of)| found == pid || of == group),
+            "{pid} or group {group} still runs"
+        );
+    }
+
+    #[test]
+    fn a_listing_keeps_the_live_processes_that_have_a_group() {
+        let listing = "    1     1 Ss\n   20    10 R+\n   21    10 Z\n   22    10 X\n   \
+                       23 4294967295 R\n   24    10 S<l\n";
+        assert_eq!(
+            parse_processes(listing.as_bytes()).unwrap(),
+            [(1, 1), (20, 10), (24, 10)]
+        );
+    }
+
+    #[test]
+    fn a_malformed_or_oversized_listing_is_refused() {
+        for listing in ["1 1\n", "1\n", "\n", "one 1 S\n", "1 -- S\n"] {
+            assert!(parse_processes(listing.as_bytes()).is_err(), "{listing:?}");
+        }
+        let oversized = "1 1 S\n".repeat(OUTPUT_LIMIT / 6 + 1);
+        assert!(parse_processes(oversized.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_timeout_kills_the_whole_group() {
+        let (fixture, mut call) = parent("wait");
+        call.timeout = Duration::from_secs(5);
+        let mut running = start(call).unwrap();
+        // Ready first, so that the deadline cannot fall before the grandchild exists.
+        running.wait_for(ReplyStream::Stdout, b"out-ready").unwrap();
+        let failure = running.finish().unwrap_err();
+        assert!(matches!(failure.kind, FailureKind::Timeout));
+        assert!(failure.cleanup_error.is_none());
+        assert_gone(failure.spawned_pid.unwrap(), grandchild(&fixture));
+    }
+
+    #[test]
+    fn a_panic_kills_the_whole_group() {
+        let (fixture, call) = parent("wait");
+        let mut group = 0;
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut running = start(call).unwrap();
+            group = running.pid();
+            running.wait_for(ReplyStream::Stdout, b"out-ready").unwrap();
+            assert!(running.members().unwrap().len() >= 2);
+            panic!("exercise cleanup");
+        }));
+        assert!(unwound.is_err());
+        assert_gone(group, grandchild(&fixture));
+    }
+
+    #[test]
+    fn a_survivor_is_recorded_before_it_is_killed() {
+        let (fixture, call) = parent("exit 0");
+        let observed = invoke(call).unwrap();
+        let pid = grandchild(&fixture);
+        assert_eq!(observed.termination, Termination::Code(0));
+        assert_eq!(observed.survivors, [u32::try_from(pid).unwrap()]);
+        assert_gone(observed.spawned_pid, pid);
+
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation("/bin/sh");
+        call.args = vec!["-c".into(), "/bin/sleep 0".into()];
+        assert!(invoke(call).unwrap().survivors.is_empty());
+    }
+
+    #[test]
+    fn markers_are_awaited_on_either_stream() {
+        for (stream, marker) in [
+            (ReplyStream::Stdout, &b"out-ready"[..]),
+            (ReplyStream::Stderr, b"err-ready"),
+        ] {
+            let (fixture, call) = parent("wait");
+            let mut running = start(call).unwrap();
+            running.wait_for(stream, marker).unwrap();
+            running.signal(TestSignal::Terminate).unwrap();
+            let observed = running.finish().unwrap();
+            assert_eq!(observed.termination, Termination::Signal(libc::SIGTERM));
+            // Only the program is signalled, so its child outlived it.
+            let pid = grandchild(&fixture);
+            assert_eq!(observed.survivors, [u32::try_from(pid).unwrap()]);
+            assert_gone(observed.spawned_pid, pid);
+        }
+    }
+
+    #[test]
+    fn an_exit_before_the_marker_is_reported_and_ends_the_handle() {
+        for stream in [ReplyStream::Stdout, ReplyStream::Stderr] {
+            let (fixture, call) = parent("exit 7");
+            let mut running = start(call).unwrap();
+            let failure = running.wait_for(stream, b"never").unwrap_err();
+            assert!(matches!(failure.kind, FailureKind::ExitBeforeReadiness));
+            assert_eq!(failure.termination, Some(Termination::Code(7)));
+            assert_eq!(failure.stdout, b"out-ready\n");
+            assert_eq!(failure.stderr, b"err-ready\n");
+            assert_gone(failure.spawned_pid.unwrap(), grandchild(&fixture));
+            assert!(running.members().is_err());
+            assert!(matches!(
+                running.finish().unwrap_err().kind,
+                FailureKind::InvalidInvocation
+            ));
+        }
+    }
+
+    #[test]
+    fn a_marker_wait_is_bounded_in_time_and_output() {
+        for (script, timeout, limit) in [
+            ("exec /bin/sleep 30", Duration::from_millis(200), false),
+            (
+                "/usr/bin/head -c 1100000 /dev/zero >&2; exec /bin/sleep 30",
+                Duration::from_secs(10),
+                true,
+            ),
+        ] {
+            let fixture = RuntimeFixture::new().unwrap();
+            let mut call = fixture.invocation("/bin/sh");
+            call.args = vec!["-c".into(), script.into()];
+            call.timeout = timeout;
+            let mut running = start(call).unwrap();
+            let failure = running.wait_for(ReplyStream::Stdout, b"never").unwrap_err();
+            match failure.kind {
+                FailureKind::OutputLimit if limit => {
+                    assert_eq!(failure.stderr.len(), OUTPUT_LIMIT);
+                }
+                FailureKind::Timeout if !limit => {}
+                kind => panic!("{script}: {kind:?}"),
+            }
+        }
+    }
+}

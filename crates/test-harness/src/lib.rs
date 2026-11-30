@@ -7,24 +7,38 @@
 //! The child receives only the invocation's explicit environment, not the build
 //! environment. Tests may add only the runtime inputs they need.
 //!
-//! [`invoke`] requires absolute executable and working-directory paths and a nonzero
-//! timeout. It captures raw stdin, stdout and stderr, limits each output to 1 MiB,
-//! and reports exit codes or signals in [`Observation`]. A nonzero child exit is an
-//! observation, not itself a harness failure. [`InvocationFailure`] retains available
-//! output, termination and cleanup diagnostics. On failure or unwind the guard
-//! attempts to kill and reap its direct child; it does not own arbitrary descendants
-//! or process groups. Tests creating descendants must arrange their own bounded cleanup.
-//! [`Completion::SignalAfterStdout`] signals only the owned child after its marker;
-//! [`ReplyStream`] can make a reply descriptor reject writes.
+//! [`start`] requires absolute executable and working-directory paths and a nonzero
+//! timeout, and returns a [`Running`] handle on the program: it waits for a marker on either
+//! captured stream, signals the program and finishes into an [`Observation`]. [`invoke`] is
+//! the same lifecycle run to completion, with [`Completion::SignalAfterStdout`] signalling
+//! after its marker. Raw stdin, stdout and stderr are captured, each output is limited to
+//! 1 MiB, and exit codes or signals are observations: a nonzero exit is not a harness
+//! failure. [`InvocationFailure`] retains available output, termination and cleanup
+//! diagnostics. [`ReplyStream`] can make a reply descriptor reject writes.
+//!
+//! Each program leads a process group of its own. A timeout, a failure, an unwind or a drop
+//! kills that group, waits, bounded, until no member is alive, and only then reaps the program,
+//! whose unreaped id keeps the group's id from being reused;
+//! [`Observation::survivors`] lists the members that outlived a program that exited, read
+//! before they were killed. A process that leaves the group is not owned. The group is also
+//! apart from the driver's Cargo group, so when the driver kills that group on its deadline or
+//! cancellation, no `Drop` runs and nothing reaches the program or its children. Everything
+//! that blocks therefore ends itself by a deadline of its own, stand-ins, stub scripts and the
+//! development sample's `wait` alike; keep it so.
 //!
 //! [`write_script`] writes an executable shell script that stands in for an external program.
 //!
 //! The dispatch fixtures build the trees a launcher reads: [`write_cached_component`] caches a
 //! component under the [`HOST_TARGET`]; [`write_legacy_source`], [`enable_legacy`] and
 //! [`write_stub_uv`] make a legacy workspace or source tree whose synchronizer installs a
-//! [`StandIn`] and ends as a [`UvEnd`] says. A recording stand-in is `winter-process-fixture` under the program's name; its
-//! output decodes to a [`Record`]. Call [`assert_no_ancestor_selection`] before dispatching
-//! from a fixture tree.
+//! [`StandIn`] and ends as a [`UvEnd`] says. Call [`assert_no_ancestor_selection`] before
+//! dispatching from a fixture tree.
+//!
+//! `winter-process-fixture` under a program's name stands in for it, steered by the
+//! [`Control`] variables: a recording program whose report decodes to a [`Record`] and which
+//! can stream, exit and hold; a handoff version 1 component; and, linked as `uv` by
+//! [`write_linked_uv`], a synchronizer that can hold, fail, ignore signals or leave a broken
+//! entrypoint. Its usage header lists the modes.
 //!
 //! The `winter-dev` binary is a private build/test driver, not part of this library's
 //! public API. It owns its Cargo child process groups and selects artifacts using Cargo
@@ -50,27 +64,24 @@
 
 pub mod architecture;
 mod dispatch;
+mod running;
 mod script;
 
 pub use dispatch::{
-    HOST_TARGET, Record, StandIn, UvEnd, assert_no_ancestor_selection, enable_legacy,
-    write_cached_component, write_legacy_source, write_stub_uv,
+    Control, Descriptor, HOST_TARGET, Record, StandIn, UvEnd, assert_no_ancestor_selection,
+    enable_legacy, write_cached_component, write_legacy_source, write_linked_uv, write_stub_uv,
 };
+pub use running::{Running, invoke, live_processes, start};
 pub use script::write_script;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
-
-const OUTPUT_LIMIT: usize = 1024 * 1024;
-const POLL: Duration = Duration::from_millis(10);
-const REAP_LIMIT: Duration = Duration::from_secs(2);
+use std::process::ExitStatus;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Configuration {
@@ -122,6 +133,9 @@ pub struct Observation {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub termination: Termination,
+    /// The members of the program's process group still alive after it exited, before the
+    /// harness killed them.
+    pub survivors: Vec<u32>,
 }
 #[derive(Debug)]
 pub enum FailureKind {
@@ -204,247 +218,10 @@ fn termination(status: ExitStatus) -> Option<Termination> {
         .map(Termination::Code)
         .or_else(|| status.signal().map(Termination::Signal))
 }
-struct Guard {
-    child: Child,
-    reaped: bool,
-}
-impl Guard {
-    fn stop(&mut self) -> io::Result<Option<ExitStatus>> {
-        if self.reaped {
-            return Ok(None);
-        }
-        // The child may have exited between observation and kill.
-        if let Ok(Some(status)) = self.child.try_wait() {
-            self.reaped = true;
-            return Ok(Some(status));
-        }
-        let kill_error = self.child.kill().err();
-        let until = Instant::now() + REAP_LIMIT;
-        loop {
-            if let Some(status) = self.child.try_wait()? {
-                self.reaped = true;
-                return Ok(Some(status));
-            }
-            if Instant::now() >= until {
-                return Err(kill_error.unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "child did not reap")
-                }));
-            }
-            thread::sleep(POLL);
-        }
-    }
-}
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let _ = self.stop();
-    }
-}
-
-fn capture(path: &Path) -> io::Result<(Vec<u8>, bool)> {
-    let mut file = File::open(path)?;
-    let overflow = file.metadata()?.len() > OUTPUT_LIMIT as u64;
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(OUTPUT_LIMIT as u64)
-        .read_to_end(&mut bytes)?;
-    Ok((bytes, overflow))
-}
-fn output_file(path: &Path, reject: bool) -> io::Result<File> {
-    File::create(path)?;
-    OpenOptions::new().read(reject).write(!reject).open(path)
-}
-
-/// Run an absolute executable with a cleared and explicitly supplied environment.
-pub fn invoke(invocation: Invocation) -> Result<Observation, InvocationFailure> {
-    let mut failure = InvocationFailure {
-        kind: FailureKind::InvalidInvocation,
-        executable: invocation.executable.clone(),
-        spawned_pid: None,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-        termination: None,
-        cleanup_error: None,
-    };
-    if !invocation.executable.is_absolute()
-        || !invocation.cwd.is_absolute()
-        || invocation.timeout.is_zero()
-        || Instant::now().checked_add(invocation.timeout).is_none()
-        || matches!(&invocation.completion, Completion::SignalAfterStdout { marker, .. } if marker.is_empty() || marker.len() > OUTPUT_LIMIT || invocation.reject_reply_writes == Some(ReplyStream::Stdout))
-    {
-        return Err(failure);
-    }
-    let setup = || -> io::Result<_> {
-        let dir = tempdir()?;
-        let input_path = dir.path().join("stdin");
-        let stdout_path = dir.path().join("stdout");
-        let stderr_path = dir.path().join("stderr");
-        File::create(&input_path)?.write_all(&invocation.stdin)?;
-        let input = File::open(input_path)?;
-        let output = output_file(
-            &stdout_path,
-            invocation.reject_reply_writes == Some(ReplyStream::Stdout),
-        )?;
-        let error = output_file(
-            &stderr_path,
-            invocation.reject_reply_writes == Some(ReplyStream::Stderr),
-        )?;
-        Ok((dir, stdout_path, stderr_path, input, output, error))
-    };
-    let (_dir, out_path, err_path, input, output, error) = match setup() {
-        Ok(v) => v,
-        Err(e) => {
-            failure.kind = FailureKind::Spawn(e);
-            return Err(failure);
-        }
-    };
-    let Some(deadline) = Instant::now().checked_add(invocation.timeout) else {
-        return Err(failure);
-    };
-    let mut command = Command::new(&invocation.executable);
-    command
-        .args(&invocation.args)
-        .current_dir(&invocation.cwd)
-        .env_clear()
-        .envs(&invocation.env)
-        .stdin(Stdio::from(input))
-        .stdout(Stdio::from(output))
-        .stderr(Stdio::from(error));
-    // An executable just written by this process can be briefly busy while a concurrent
-    // fork still holds its write descriptor (ETXTBSY); that clears within milliseconds.
-    let mut child = command.spawn();
-    for _ in 0..50 {
-        if !matches!(&child, Err(e) if e.raw_os_error() == Some(libc::ETXTBSY)) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-        child = command.spawn();
-    }
-    let mut guard = match child {
-        Ok(child) => Guard {
-            child,
-            reaped: false,
-        },
-        Err(e) => {
-            failure.kind = FailureKind::Spawn(e);
-            return Err(failure);
-        }
-    };
-    let pid = guard.child.id();
-    failure.spawned_pid = Some(pid);
-    let mut signaled = false;
-    loop {
-        let result = (|| -> io::Result<_> {
-            let (stdout, out_full) = capture(&out_path)?;
-            let (stderr, err_full) = capture(&err_path)?;
-            Ok((stdout, stderr, out_full || err_full))
-        })();
-        let overflow = match result {
-            Ok((out, err, full)) => {
-                failure.stdout = out;
-                failure.stderr = err;
-                full
-            }
-            Err(e) => {
-                failure.kind = FailureKind::Cleanup(e);
-                break;
-            }
-        };
-        if overflow {
-            failure.kind = FailureKind::OutputLimit;
-            break;
-        }
-        if Instant::now() >= deadline {
-            failure.kind = FailureKind::Timeout;
-            break;
-        }
-        let status = match guard.child.try_wait() {
-            Ok(v) => v,
-            Err(e) => {
-                failure.kind = FailureKind::Cleanup(e);
-                break;
-            }
-        };
-        if let Some(status) = status {
-            guard.reaped = true;
-            failure.termination = termination(status);
-            // Capture once more after exit, including fast writers.
-            match (capture(&out_path), capture(&err_path)) {
-                (Ok((out, of)), Ok((err, ef))) => {
-                    failure.stdout = out;
-                    failure.stderr = err;
-                    if of || ef {
-                        failure.kind = FailureKind::OutputLimit;
-                        break;
-                    }
-                }
-                (Err(e), _) | (_, Err(e)) => {
-                    failure.kind = FailureKind::Cleanup(e);
-                    break;
-                }
-            }
-            if matches!(invocation.completion, Completion::SignalAfterStdout { .. }) && !signaled {
-                failure.kind = FailureKind::ExitBeforeReadiness;
-                break;
-            }
-            if let Some(termination) = failure.termination {
-                return Ok(Observation {
-                    spawned_pid: pid,
-                    stdout: failure.stdout,
-                    stderr: failure.stderr,
-                    termination,
-                });
-            }
-            failure.kind = FailureKind::Cleanup(io::Error::other("unknown child termination"));
-            break;
-        }
-        if let Completion::SignalAfterStdout { marker, signal } = &invocation.completion
-            && !signaled
-            && failure
-                .stdout
-                .windows(marker.len())
-                .any(|window| window == marker)
-        {
-            let sig = match signal {
-                TestSignal::Interrupt => libc::SIGINT,
-                TestSignal::Terminate => libc::SIGTERM,
-            };
-            let Ok(owned_pid) = libc::pid_t::try_from(pid) else {
-                failure.kind = FailureKind::Cleanup(io::Error::other("invalid child PID"));
-                break;
-            };
-            if owned_pid <= 0 {
-                failure.kind = FailureKind::Cleanup(io::Error::other("invalid child PID"));
-                break;
-            }
-            // The positive PID belongs to the unreaped child, never a process group.
-            if unsafe { libc::kill(owned_pid, sig) } != 0 {
-                failure.kind = FailureKind::Cleanup(io::Error::last_os_error());
-                break;
-            }
-            signaled = true;
-        }
-        thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
-    }
-    match guard.stop() {
-        Ok(status) => {
-            if let Some(status) = status {
-                failure.termination = termination(status);
-            }
-        }
-        Err(e) => failure.cleanup_error = Some(e),
-    }
-    if let Ok((out, _)) = capture(&out_path) {
-        failure.stdout = out;
-    }
-    if let Ok((err, _)) = capture(&err_path) {
-        failure.stderr = err;
-    }
-    Err(failure)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::running::OUTPUT_LIMIT;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
 
@@ -591,8 +368,13 @@ mod tests {
     fn timeout_kills_and_reaps_child() {
         let (_fixture, mut call) =
             shell("printf before; printf diagnostic >&2; exec /bin/sleep 10");
-        call.timeout = Duration::from_millis(50);
-        let err = invoke(call).unwrap_err();
+        call.timeout = Duration::from_secs(2);
+        let mut running = start(call).unwrap();
+        // Ready first, so that the deadline cannot fall before the output exists.
+        running
+            .wait_for(ReplyStream::Stderr, b"diagnostic")
+            .unwrap();
+        let err = running.finish().unwrap_err();
         assert!(matches!(err.kind, FailureKind::Timeout));
         assert_eq!(err.stdout, b"before");
         assert_eq!(err.stderr, b"diagnostic");
@@ -602,20 +384,6 @@ mod tests {
             unsafe { libc::kill(err.spawned_pid.unwrap() as libc::pid_t, 0) },
             -1
         );
-    }
-    #[test]
-    fn guard_cleans_up_during_unwind() {
-        let child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
-        let pid = child.id();
-        let result = std::panic::catch_unwind(|| {
-            let _guard = Guard {
-                child,
-                reaped: false,
-            };
-            panic!("exercise guard");
-        });
-        assert!(result.is_err());
-        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
     }
     #[test]
     fn overflow_is_bounded_for_both_streams() {
