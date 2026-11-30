@@ -17,6 +17,19 @@ pub enum Role {
     Runner,
 }
 
+impl Role {
+    pub(crate) const ALL: [Self; 3] = [Self::Workspace, Self::Hub, Self::Runner];
+
+    /// The command group, which is also the role's key in a `versions` table.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Hub => "hub",
+            Self::Runner => "runner",
+        }
+    }
+}
+
 /// Where a version selection came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectionSource {

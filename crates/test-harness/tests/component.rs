@@ -7,8 +7,9 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use winter_platform::{
-    CliIdentity, ConfigFiles, Control, DispatchEnv, DispatchError, ExecRequest, Process, Reply,
-    Request, Role, Selection, SelectionSource, control_reply, parse, resolve, usage_reply,
+    CliIdentity, ConfigFiles, Control, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
+    LegacyRequest, Process, Reply, Request, Role, Route, Selection, SelectionSource, classify,
+    control_reply, parse, resolve, usage_reply,
 };
 
 const ID: CliIdentity = CliIdentity {
@@ -69,6 +70,34 @@ fn facade_unsupported_raw_input() {
         let text = String::from_utf8_lossy(&result.stderr);
         assert!(text.contains("--help") && !text.contains('\x1b'), "{text}");
     }
+}
+
+#[test]
+fn facade_classification_routes_native_tokens() {
+    let route = |args: &[&str]| classify(argv(args), &ID).map(|c| c.route);
+    let owned = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+    assert_eq!(
+        route(&["runner", "--help"]).unwrap(),
+        Route::Modern(DispatchRequest {
+            role: Role::Runner,
+            args: owned(&["--help"]),
+        })
+    );
+    assert_eq!(
+        route(&["--winter=src", "-v", "init"]).unwrap(),
+        Route::Legacy(LegacyRequest {
+            args: owned(&["-v", "init"]),
+            source_override: Some(PathBuf::from("src")),
+            init_index: Some(1),
+        })
+    );
+    assert_eq!(
+        route(&["--version"]).unwrap(),
+        Route::Foundation(Request::Control(Control::Version))
+    );
+    let error = usage_reply(route(&["--winter=src", "hub"]).unwrap_err());
+    assert_eq!(error.exit_code, 2);
+    assert!(error.stdout.is_empty() && !error.stderr.is_empty());
 }
 
 /// Records the request and fails like the OS does for an unrunnable file (`ENOEXEC`).
