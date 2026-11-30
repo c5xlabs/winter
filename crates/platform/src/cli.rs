@@ -1,8 +1,12 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 
-use clap::Command;
 use clap::error::ErrorKind;
+use clap::{Arg, ArgAction, ArgMatches, Command};
 
+use crate::dispatch::{DispatchRequest, Role};
+use crate::legacy::LegacyRequest;
 #[cfg(feature = "dev-sample")]
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
 
@@ -26,6 +30,43 @@ pub enum Request {
     /// Development only: hand the raw tail to the sample executable.
     #[cfg(feature = "dev-sample")]
     Sample(SampleRequest),
+}
+
+/// The command names forwarded to the legacy CLI.
+const LEGACY_COMMANDS: [&str; 14] = [
+    "agents",
+    "capabilities",
+    "clean",
+    "dashboard",
+    "doctor",
+    "env",
+    "ext",
+    "graph",
+    "lint",
+    "provision",
+    "repo",
+    "service",
+    "space",
+    "ws",
+];
+
+/// Where an invocation goes. Every route's tail is opaque to the platform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// The platform answers it itself, or hands it to the development sample.
+    Foundation(Request),
+    /// A component named by its group.
+    Modern(DispatchRequest),
+    /// The legacy CLI.
+    Legacy(LegacyRequest),
+}
+
+/// A routed command line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Classification {
+    /// An exact `--verbose` or `-v` led the command line, asking for launcher diagnostics.
+    pub verbose: bool,
+    pub route: Route,
 }
 
 /// Bytes to write to the standard streams and the exit code to return.
@@ -71,14 +112,205 @@ pub fn parse(
             args: rest.collect(),
         }));
     }
-    match command(identity).try_get_matches_from(rest) {
-        Ok(_) => Ok(Request::Control(Control::Help)),
+    control(command(identity).try_get_matches_from(rest)).map(Request::Control)
+}
+
+/// Reads the control a root parser result asks for.
+fn control(parsed: Result<ArgMatches, clap::Error>) -> Result<Control, UsageError> {
+    match parsed {
+        Ok(_) => Ok(Control::Help),
         Err(err) => match err.kind() {
-            ErrorKind::DisplayHelp => Ok(Request::Control(Control::Help)),
-            ErrorKind::DisplayVersion => Ok(Request::Control(Control::Version)),
+            ErrorKind::DisplayHelp => Ok(Control::Help),
+            ErrorKind::DisplayVersion => Ok(Control::Version),
             _ => Err(UsageError(err.render().to_string())),
         },
     }
+}
+
+/// Routes `argv` (including `argv[0]`, which is discarded undecoded) by its native tokens.
+///
+/// Only an initial `--winter=PATH`, leading `--verbose`/`-v` and the token after them are
+/// read. When that token is an unrecognized option or `--`, the rest is searched for a legacy
+/// command name and nothing else. No path is resolved and nothing is looked up.
+pub fn classify(
+    argv: impl IntoIterator<Item = OsString>,
+    identity: &CliIdentity,
+) -> Result<Classification, UsageError> {
+    classify_with(command(identity), argv.into_iter().skip(1).collect())
+}
+
+/// Classifies the arguments after `argv[0]` against the platform's registered commands.
+fn classify_with(command: Command, mut args: Vec<OsString>) -> Result<Classification, UsageError> {
+    // Hidden: lets the root parser read combinations such as `-vV` without listing the flag.
+    let mut command = command.arg(
+        Arg::new("verbose")
+            .short('v')
+            .long("verbose")
+            .action(ArgAction::Count)
+            .hide(true),
+    );
+    let source_override = take_source_override(&mut command, &mut args)?;
+    let position = args
+        .iter()
+        .take_while(|token| *token == "--verbose" || *token == "-v")
+        .count();
+    let route = select_route(&mut command, args, position, source_override)?;
+    Ok(Classification {
+        verbose: position > 0,
+        route,
+    })
+}
+
+/// Removes a first-argument `--winter=PATH` and returns its path bytes unchanged.
+fn take_source_override(
+    command: &mut Command,
+    args: &mut Vec<OsString>,
+) -> Result<Option<PathBuf>, UsageError> {
+    let Some(first) = args.first() else {
+        return Ok(None);
+    };
+    let path = match first.as_bytes().strip_prefix(b"--winter") {
+        Some([b'=', path @ ..]) if !path.is_empty() => PathBuf::from(OsStr::from_bytes(path)),
+        Some([] | [b'=']) => {
+            return Err(usage_error(
+                command,
+                ErrorKind::InvalidValue,
+                "'--winter' needs a source path, written '--winter=PATH'",
+            ));
+        }
+        _ => return Ok(None),
+    };
+    args.remove(0);
+    Ok(Some(path))
+}
+
+/// Selects the route from the token at `position`, the first one after leading verbosity.
+fn select_route(
+    command: &mut Command,
+    mut args: Vec<OsString>,
+    position: usize,
+    source_override: Option<PathBuf>,
+) -> Result<Route, UsageError> {
+    let answer = |control| Ok(Route::Foundation(Request::Control(control)));
+    let Some(token) = args.get(position).cloned() else {
+        return match source_override {
+            None => answer(Control::Help),
+            Some(_) => Err(override_without_command(command)),
+        };
+    };
+    if token == "--help" || token == "-h" {
+        return answer(Control::Help);
+    }
+    if token == "--version" || token == "-V" {
+        return answer(Control::Version);
+    }
+    if let Some(role) = role_for(&token) {
+        reject_override(command, source_override.is_some(), &token)?;
+        return Ok(Route::Modern(DispatchRequest {
+            role,
+            args: args.split_off(position + 1),
+        }));
+    }
+    if token == "init" {
+        return Ok(Route::Legacy(LegacyRequest {
+            args,
+            source_override,
+            init_index: Some(position),
+        }));
+    }
+    #[cfg(feature = "dev-sample")]
+    if token == "sample" {
+        reject_override(command, source_override.is_some(), &token)?;
+        return Ok(Route::Foundation(Request::Sample(SampleRequest {
+            args: args.split_off(position + 1),
+        })));
+    }
+    if command.find_subcommand(&token).is_some() {
+        reject_override(command, source_override.is_some(), &token)?;
+        return answer(control(
+            command.try_get_matches_from_mut(&args[position..]),
+        )?);
+    }
+    if !is_legacy_command(&token) {
+        if !is_option(&token) {
+            return answer(control(command.try_get_matches_from_mut([&token]))?);
+        }
+        // An opaque legacy option prefix: its arity is unknown, so only a legacy name counts.
+        if !args[position + 1..].iter().any(|t| is_legacy_command(t)) {
+            return inspect(command, &args, source_override.is_some());
+        }
+    }
+    Ok(Route::Legacy(LegacyRequest {
+        args,
+        source_override,
+        init_index: None,
+    }))
+}
+
+/// Lets the root parser read an option prefix that names no legacy command.
+fn inspect(
+    command: &mut Command,
+    args: &[OsString],
+    overridden: bool,
+) -> Result<Route, UsageError> {
+    let parsed = command.try_get_matches_from_mut(args);
+    if let Ok(matches) = &parsed {
+        // A platform command counts only at the leading position.
+        if let Some(name) = matches.subcommand_name() {
+            let message = format!("unexpected argument '{name}' found");
+            return Err(usage_error(command, ErrorKind::UnknownArgument, &message));
+        }
+        if overridden {
+            return Err(override_without_command(command));
+        }
+    }
+    control(parsed).map(|control| Route::Foundation(Request::Control(control)))
+}
+
+fn role_for(token: &OsStr) -> Option<Role> {
+    match token.as_bytes() {
+        b"workspace" => Some(Role::Workspace),
+        b"hub" => Some(Role::Hub),
+        b"runner" => Some(Role::Runner),
+        _ => None,
+    }
+}
+
+fn is_legacy_command(token: &OsStr) -> bool {
+    LEGACY_COMMANDS.iter().any(|name| token == *name)
+}
+
+/// A lone `-` is a value, not an option.
+fn is_option(token: &OsStr) -> bool {
+    matches!(token.as_bytes(), [b'-', _, ..])
+}
+
+fn reject_override(
+    command: &mut Command,
+    overridden: bool,
+    token: &OsStr,
+) -> Result<(), UsageError> {
+    if !overridden {
+        return Ok(());
+    }
+    let message = format!(
+        "'--winter=PATH' selects a legacy source and cannot be used with '{}'",
+        token.display()
+    );
+    Err(usage_error(command, ErrorKind::ArgumentConflict, &message))
+}
+
+fn override_without_command(command: &mut Command) -> UsageError {
+    usage_error(
+        command,
+        ErrorKind::MissingSubcommand,
+        "'--winter=PATH' needs a legacy command or 'init'",
+    )
+}
+
+/// Renders a platform diagnostic the way the root parser renders its own.
+fn usage_error(command: &mut Command, kind: ErrorKind, message: &str) -> UsageError {
+    UsageError(command.error(kind, message).render().to_string())
 }
 
 /// Renders the reply for a control request.
@@ -242,6 +474,429 @@ mod tests {
         let reply = usage_reply(parse(bad, &ID).unwrap_err());
         assert!(reply.stdout.is_empty() && reply.exit_code == 2);
         assert!(String::from_utf8_lossy(&reply.stderr).contains("--help"));
+    }
+
+    mod classification {
+        use std::path::PathBuf;
+
+        use super::*;
+
+        fn run(args: &[&str]) -> Result<Classification, UsageError> {
+            classify(argv(args), &ID)
+        }
+
+        fn route(args: &[&str]) -> Route {
+            run(args).unwrap().route
+        }
+
+        fn os_args(args: &[&str]) -> Vec<OsString> {
+            args.iter().map(OsString::from).collect()
+        }
+
+        fn native(bytes: &[u8]) -> OsString {
+            OsString::from_vec(bytes.to_vec())
+        }
+
+        fn modern(role: Role, args: &[&str]) -> Route {
+            Route::Modern(DispatchRequest {
+                role,
+                args: os_args(args),
+            })
+        }
+
+        fn legacy(args: &[&str], source: Option<&str>, init_index: Option<usize>) -> Route {
+            Route::Legacy(LegacyRequest {
+                args: os_args(args),
+                source_override: source.map(PathBuf::from),
+                init_index,
+            })
+        }
+
+        /// A flag-gated route that forwards `args` as they are.
+        fn forwarded(args: &[&str]) -> Route {
+            legacy(args, None, None)
+        }
+
+        fn answered(control: Control) -> Route {
+            Route::Foundation(Request::Control(control))
+        }
+
+        fn assert_usage(args: &[&str], want: &str) {
+            let reply = usage_reply(run(args).expect_err(&format!("{args:?}")));
+            let stderr = String::from_utf8(reply.stderr).unwrap();
+            assert!(reply.stdout.is_empty());
+            assert_eq!(reply.exit_code, 2);
+            assert!(stderr.contains(want), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("--help") && !stderr.contains('\x1b'),
+                "{args:?}: {stderr}"
+            );
+        }
+
+        #[test]
+        fn documented_invocations() {
+            const SOURCE: Option<&str> = Some("./alpha/winter");
+            const CONTROL: &str = "--winter=./alpha/winter";
+            const PROVIDER: &str = "--service-orchestrator=./alpha/provider";
+            let cases: Vec<(&[&str], Route)> = vec![
+                (
+                    &["workspace", "ws", "init"],
+                    modern(Role::Workspace, &["ws", "init"]),
+                ),
+                (
+                    &["--verbose", "hub", "--help"],
+                    modern(Role::Hub, &["--help"]),
+                ),
+                (&["ws", "init"], forwarded(&["ws", "init"])),
+                (
+                    &[CONTROL, "service", "status", "alpha"],
+                    legacy(&["service", "status", "alpha"], SOURCE, None),
+                ),
+                (
+                    &[CONTROL, PROVIDER, "service", "status", "alpha"],
+                    legacy(&[PROVIDER, "service", "status", "alpha"], SOURCE, None),
+                ),
+                (
+                    &[
+                        "--service-orchestrator",
+                        "./alpha/provider",
+                        "service",
+                        "status",
+                        "alpha",
+                    ],
+                    forwarded(&[
+                        "--service-orchestrator",
+                        "./alpha/provider",
+                        "service",
+                        "status",
+                        "alpha",
+                    ]),
+                ),
+                (
+                    &[
+                        "--service-orchestrator",
+                        "init",
+                        "service",
+                        "status",
+                        "alpha",
+                    ],
+                    forwarded(&[
+                        "--service-orchestrator",
+                        "init",
+                        "service",
+                        "status",
+                        "alpha",
+                    ]),
+                ),
+                (
+                    &[
+                        "--service-orchestrator",
+                        "hub",
+                        "service",
+                        "status",
+                        "alpha",
+                    ],
+                    forwarded(&[
+                        "--service-orchestrator",
+                        "hub",
+                        "service",
+                        "status",
+                        "alpha",
+                    ]),
+                ),
+                (
+                    &["service", "--unknown-option", "runner"],
+                    forwarded(&["service", "--unknown-option", "runner"]),
+                ),
+                (
+                    &["init", "--json"],
+                    legacy(&["init", "--json"], None, Some(0)),
+                ),
+                (
+                    &[CONTROL, "init", "--json"],
+                    legacy(&["init", "--json"], SOURCE, Some(0)),
+                ),
+                (&[], answered(Control::Help)),
+                (&["--verbose"], answered(Control::Help)),
+                (&["-V"], answered(Control::Version)),
+                (&["--verbose", "--version"], answered(Control::Version)),
+                (&["--help"], answered(Control::Help)),
+            ];
+            for (args, want) in cases {
+                assert_eq!(route(args), want, "{args:?}");
+            }
+            assert_usage(&[CONTROL, "workspace", "ws", "init"], "workspace");
+        }
+
+        #[test]
+        fn every_legacy_command_routes_at_the_leading_position_and_after_a_prefix() {
+            let names = [
+                "agents",
+                "capabilities",
+                "clean",
+                "dashboard",
+                "doctor",
+                "env",
+                "ext",
+                "graph",
+                "lint",
+                "provision",
+                "repo",
+                "service",
+                "space",
+                "ws",
+            ];
+            assert_eq!(LEGACY_COMMANDS, names);
+            for name in names {
+                for args in [
+                    &[name][..],
+                    &["--verbose", name, "--help"],
+                    &["--opt", "value", name],
+                    &["--", name],
+                ] {
+                    assert_eq!(route(args), forwarded(args), "{args:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn modern_tails_are_untouched() {
+            for (group, role) in [
+                ("workspace", Role::Workspace),
+                ("hub", Role::Hub),
+                ("runner", Role::Runner),
+            ] {
+                assert_eq!(route(&[group]), modern(role, &[]));
+                let tail = [
+                    "a b",
+                    "",
+                    "--",
+                    "--help",
+                    "-h",
+                    "--version",
+                    "-V",
+                    "-v",
+                    "--verbose",
+                    "--winter=x",
+                    "--winter",
+                    "ws",
+                    "init",
+                    "sample",
+                    "hub",
+                ];
+                let mut full = argv(&["-v", "--verbose", group]);
+                full.extend(os_args(&tail));
+                full.push(native(b"\xff\xfe"));
+                let mut want = os_args(&tail);
+                want.push(native(b"\xff\xfe"));
+                assert_eq!(
+                    classify(full, &ID).unwrap(),
+                    Classification {
+                        verbose: true,
+                        route: Route::Modern(DispatchRequest { role, args: want }),
+                    }
+                );
+            }
+        }
+
+        #[test]
+        fn legacy_args_keep_everything_but_the_initial_source_control() {
+            for args in [
+                &[
+                    "--verbose",
+                    "-v",
+                    "ws",
+                    "--unknown",
+                    "--k=v",
+                    "--k",
+                    "v",
+                    "a b",
+                    "",
+                ][..],
+                &["--verbose", "--winter=x", "ws"],
+                &["ws", "--winter=x", "--winter"],
+                &["--winterfell", "ws"],
+                &["--winter-source", "x", "ws"],
+                &["--verbose=1", "env", "show", "--", "--help"],
+                &["-vv", "--", "repo", "hub", "init"],
+                &["--opt=--help", "-h", "--version", "ws"],
+            ] {
+                assert_eq!(route(args), forwarded(args), "{args:?}");
+            }
+            assert_eq!(
+                route(&["--winter=a", "--winter=b", "-v", "ws", "--winter=c"]),
+                legacy(&["--winter=b", "-v", "ws", "--winter=c"], Some("a"), None)
+            );
+            assert_eq!(
+                route(&["--winter=a=b c", "-v", "--verbose", "init", "init"]),
+                legacy(&["-v", "--verbose", "init", "init"], Some("a=b c"), Some(2))
+            );
+        }
+
+        #[test]
+        fn native_bytes_survive_in_the_source_path_and_legacy_args() {
+            let full = vec![
+                native(b"\xff"),
+                native(b"--winter=/src/\xfe dir"),
+                native(b"--\xfd"),
+                native(b""),
+                native(b"\xfc"),
+                "ws".into(),
+            ];
+            let want = Route::Legacy(LegacyRequest {
+                args: full[2..].to_vec(),
+                source_override: Some(PathBuf::from(native(b"/src/\xfe dir"))),
+                init_index: None,
+            });
+            assert_eq!(classify(full, &ID).unwrap().route, want);
+        }
+
+        #[test]
+        fn verbosity_is_reported_only_for_exact_leading_tokens() {
+            for (args, verbose) in [
+                (&["hub"][..], false),
+                (&["-v", "hub"], true),
+                (&["--winter=x", "--verbose", "ws"], true),
+                (&["--verbose", "--opt", "ws"], true),
+                (&["--opt", "--verbose", "ws"], false),
+                (&["hub", "-v"], false),
+            ] {
+                assert_eq!(run(args).unwrap().verbose, verbose, "{args:?}");
+            }
+        }
+
+        #[test]
+        fn option_values_never_activate_other_routes() {
+            for value in [
+                "init",
+                "workspace",
+                "hub",
+                "runner",
+                "sample",
+                "--help",
+                "-h",
+                "--version",
+                "-V",
+            ] {
+                let args = ["--opt", value, "ws"];
+                assert_eq!(route(&args), forwarded(&args), "{args:?}");
+            }
+            // Without a legacy name the prefix is only ever inspected, never routed.
+            for value in ["init", "workspace", "hub", "runner", "sample"] {
+                assert_usage(&["--opt", value], "--opt");
+                assert_usage(&["-v", "--", value], value);
+                assert_usage(&["-vv", value], value);
+            }
+        }
+
+        #[test]
+        fn inspection_combinations_stay_with_the_foundation() {
+            for (args, want) in [
+                (&["-h", "--bogus"][..], Control::Help),
+                (&["--version", "ws"], Control::Version),
+                (&["-hV"], Control::Help),
+                (&["-Vh"], Control::Version),
+                (&["-vh"], Control::Help),
+                (&["-vV"], Control::Version),
+                (&["-vv"], Control::Help),
+                (&["-vv", "--version"], Control::Version),
+                (&["--"], Control::Help),
+                (&["-v", "--"], Control::Help),
+                (&["--winter=x", "--help"], Control::Help),
+                (&["--winter=x", "-v", "-V"], Control::Version),
+                (&["--winter=x", "-vh"], Control::Help),
+            ] {
+                assert_eq!(route(args), answered(want), "{args:?}");
+            }
+        }
+
+        #[test]
+        fn verbosity_stays_out_of_platform_help() {
+            let help = control_reply(Control::Help, ID);
+            assert!(!String::from_utf8(help.stdout).unwrap().contains("verbose"));
+        }
+
+        #[test]
+        fn unsupported_input_is_a_usage_error() {
+            assert_usage(&["unknown"], "unknown");
+            assert_usage(&["unknown", "--help"], "unknown");
+            assert_usage(&["unknown", "ws"], "unknown");
+            assert_usage(&["-v", "Workspace"], "Workspace");
+            assert_usage(&["-", "ws"], "'-'");
+            assert_usage(&["", "ws"], "error:");
+            assert_usage(&["--bogus"], "--bogus");
+            assert_usage(&["--help=x"], "--help");
+            assert_usage(&["--winter=a", "--winter=b"], "--winter");
+            assert_usage(&["--winter=a", "--winter=b", "init"], "--winter");
+            let mut bad = argv(&[]);
+            bad.push(native(b"\xff"));
+            assert_eq!(usage_reply(classify(bad, &ID).unwrap_err()).exit_code, 2);
+        }
+
+        #[test]
+        fn source_control_errors_consume_nothing_further() {
+            for control in ["--winter", "--winter="] {
+                for rest in [&[][..], &["./src", "ws"], &["--help"], &["init"]] {
+                    let mut args = vec![control];
+                    args.extend(rest);
+                    assert_usage(&args, "--winter=PATH");
+                }
+            }
+        }
+
+        #[test]
+        fn source_override_needs_a_legacy_route() {
+            assert_usage(&["--winter=x"], "needs a legacy command");
+            assert_usage(&["--winter=x", "--verbose"], "needs a legacy command");
+            assert_usage(&["--winter=x", "-vv"], "needs a legacy command");
+            assert_usage(&["--winter=x", "--"], "needs a legacy command");
+            for group in ["workspace", "hub", "runner"] {
+                assert_usage(&["--winter=x", "-v", group, "ws"], group);
+            }
+        }
+
+        #[test]
+        fn registered_platform_commands_belong_to_the_foundation() {
+            // `ws` is also a legacy name: registration wins at the leading position.
+            let registered = |args: &[&str]| {
+                let command = command(&ID)
+                    .subcommand(Command::new("inspect"))
+                    .subcommand(Command::new("ws"));
+                classify_with(command, os_args(args)).map(|c| c.route)
+            };
+            for args in [&["inspect"][..], &["-v", "inspect"], &["ws"]] {
+                assert_eq!(registered(args).unwrap(), answered(Control::Help));
+            }
+            assert!(registered(&["--winter=x", "inspect"]).is_err());
+            assert!(registered(&["-vv", "inspect"]).is_err());
+            assert_eq!(
+                registered(&["--opt", "inspect", "ws"]).unwrap(),
+                forwarded(&["--opt", "inspect", "ws"])
+            );
+        }
+
+        #[cfg(not(feature = "dev-sample"))]
+        #[test]
+        fn production_does_not_support_sample() {
+            assert_usage(&["sample"], "sample");
+            assert_usage(&["-v", "sample", "ws"], "sample");
+            assert_usage(&["--winter=x", "sample"], "sample");
+        }
+
+        #[cfg(feature = "dev-sample")]
+        #[test]
+        fn development_sample_keeps_its_raw_tail() {
+            let mut full = argv(&["-v", "sample", "--help", "--", "", "ws", "-v"]);
+            full.push(native(b"\xff"));
+            let want = SampleRequest {
+                args: full[3..].to_vec(),
+            };
+            assert_eq!(
+                classify(full, &ID).unwrap().route,
+                Route::Foundation(Request::Sample(want))
+            );
+            assert_usage(&["--winter=x", "sample"], "sample");
+        }
     }
 
     #[cfg(feature = "dev-sample")]
