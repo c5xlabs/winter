@@ -543,18 +543,49 @@ fn exec_cli(artifacts: Artifacts, args: Vec<OsString>) -> Result<(), String> {
         cmd.exec()
     ))
 }
+/// What the service tier runs against: the built artifacts and the adapter fixture.
+struct ServiceInputs {
+    artifacts: Artifacts,
+    process_fixture: PathBuf,
+}
 fn build(root: &Path, config: Configuration, cancel: &AtomicBool) -> Result<Artifacts, String> {
     let meta = metadata(root, config, cancel)?;
-    let version = package(&meta, "winter-cli")?["version"]
+    build_artifacts(root, config, &meta, cancel)
+}
+fn service_inputs(
+    root: &Path,
+    config: Configuration,
+    cancel: &AtomicBool,
+) -> Result<ServiceInputs, String> {
+    let meta = metadata(root, config, cancel)?;
+    Ok(ServiceInputs {
+        artifacts: build_artifacts(root, config, &meta, cancel)?,
+        process_fixture: build_one(
+            root,
+            config,
+            &meta,
+            "winter-test-harness",
+            "winter-process-fixture",
+            cancel,
+        )?,
+    })
+}
+fn build_artifacts(
+    root: &Path,
+    config: Configuration,
+    meta: &Value,
+    cancel: &AtomicBool,
+) -> Result<Artifacts, String> {
+    let version = package(meta, "winter-cli")?["version"]
         .as_str()
         .ok_or("package missing version")?
         .to_owned();
-    let cli = build_one(root, config, &meta, "winter-cli", "winter", cancel)?;
+    let cli = build_one(root, config, meta, "winter-cli", "winter", cancel)?;
     let sample = if config == Configuration::Development {
         Some(build_one(
             root,
             config,
-            &meta,
+            meta,
             "winter-dev-sample",
             "winter-dev-sample",
             cancel,
@@ -575,8 +606,8 @@ fn test(
     filter: Option<OsString>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let artifacts = if tier == Tier::Service {
-        Some(build(root, config, cancel)?)
+    let inputs = if tier == Tier::Service {
+        Some(service_inputs(root, config, cancel)?)
     } else {
         None
     };
@@ -617,18 +648,25 @@ fn test(
                 cmd.args(["--test", "service"]);
             }
         }
-        if let Some(a) = &artifacts {
+        if let Some(ServiceInputs {
+            artifacts: a,
+            process_fixture: fixture,
+        }) = &inputs
+        {
             if !a.cli.is_absolute()
                 || !a.cli.is_file()
                 || a.version.is_empty()
                 || a.sample
                     .as_ref()
                     .is_some_and(|p| !p.is_absolute() || !p.is_file())
+                || !fixture.is_absolute()
+                || !fixture.is_file()
             {
                 return Err("invalid service artifact inputs".into());
             }
             cmd.env("WINTER_TEST_CLI_PATH", &a.cli)
                 .env("WINTER_TEST_EXPECTED_VERSION", &a.version)
+                .env("WINTER_TEST_PROCESS_FIXTURE_PATH", fixture)
                 .env("WINTER_TEST_PROCESS_SCOPE", std::process::id().to_string());
             if let Some(sample) = &a.sample {
                 cmd.env("WINTER_TEST_SAMPLE_PATH", sample);
