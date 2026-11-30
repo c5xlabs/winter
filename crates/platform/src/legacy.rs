@@ -5,6 +5,12 @@
 //! override changes only which implementation runs. Selection looks through the read-only
 //! [`LegacyFiles`] port, so it cannot write configuration, synchronize or execute anything.
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "legacy setup preparation is not composed yet")
+)]
+mod venv;
+
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};

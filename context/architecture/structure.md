@@ -19,6 +19,8 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 - `lib.rs` is the facade. It re-exports each public item explicitly; it has no glob exports.
 - `cli.rs`, `process.rs`, `dispatch.rs`, `selection.rs`, `legacy.rs` and `sample.rs` are private modules. Only
   `sample.rs` is limited to the `dev-sample` feature.
+- `legacy/venv.rs` is a private child of `legacy.rs`. It holds the filesystem adapter for the legacy venv lease and sync
+  stamp.
 
 ## Wiring and configurations
 
