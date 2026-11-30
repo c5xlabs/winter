@@ -1,0 +1,286 @@
+//! Version selection: release validation, the configuration-file port and its filesystem
+//! adapter, and the reading of every file that can select a version.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::dispatch::{DispatchError, Role};
+
+/// An exact release version, such as `1.4.0` or `2.0.0-rc.1`; never a range or an alias.
+///
+/// The grammar is `MAJOR.MINOR.PATCH[-PRERELEASE]`, numeric parts without leading zeros and
+/// `PRERELEASE` one or more dot-separated non-empty identifiers over `[0-9A-Za-z-]`, so no
+/// value holds a path separator or `..`. [`Version::parse`] is the only constructor, because a
+/// version becomes a path component.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version(String);
+
+impl Version {
+    pub fn parse(value: &str) -> Result<Self, VersionError> {
+        if is_exact_release(value) {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err(VersionError {
+                value: value.to_owned(),
+            })
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A string that is not an exact release version.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{value:?} is not an exact release version (MAJOR.MINOR.PATCH[-PRERELEASE])")]
+pub struct VersionError {
+    pub value: String,
+}
+
+fn is_exact_release(value: &str) -> bool {
+    let (core, prerelease) = match value.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (value, None),
+    };
+    let numeric = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && (part == "0" || !part.starts_with('0'))
+    };
+    let identifier = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    core.split('.').count() == 3
+        && core.split('.').all(numeric)
+        && prerelease.is_none_or(|prerelease| prerelease.split('.').all(identifier))
+}
+
+/// Port: reads the files that select versions.
+pub trait ConfigFiles {
+    /// The whole content of the file at `path`. Only [`io::ErrorKind::NotFound`] means the file
+    /// is absent.
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+}
+
+/// Adapter that reads the host filesystem.
+#[derive(Debug, Default)]
+pub struct HostFiles;
+
+impl ConfigFiles for HostFiles {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        std::fs::read(path)
+    }
+}
+
+const ROLES: [Role; 3] = [Role::Workspace, Role::Hub, Role::Runner];
+
+fn key(role: Role) -> &'static str {
+    match role {
+        Role::Workspace => "workspace",
+        Role::Hub => "hub",
+        Role::Runner => "runner",
+    }
+}
+
+/// A version and the file that supplied it.
+pub(crate) type Found = (Version, PathBuf);
+
+/// One resolution's reads, recording every path consulted in order.
+pub(crate) struct Search<'a> {
+    files: &'a dyn ConfigFiles,
+    searched: Vec<PathBuf>,
+}
+
+impl<'a> Search<'a> {
+    pub(crate) fn new(files: &'a dyn ConfigFiles) -> Self {
+        Self {
+            files,
+            searched: Vec::new(),
+        }
+    }
+
+    /// The Workspace pin of the nearest `.winter/config.toml`. That file ends discovery whether
+    /// or not it pins a version.
+    pub(crate) fn pin(&mut self, cwd: &Path) -> Result<Option<Found>, DispatchError> {
+        for dir in cwd.ancestors() {
+            let file = dir.join(".winter/config.toml");
+            if let Some(table) = self.table(&file)? {
+                let pin = versions(&table, &file, &[Role::Workspace])?.pop();
+                return Ok(pin.map(|(_, version)| (version, file)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The role's value after merging every ancestor `.winterrc` from the root to `cwd`.
+    pub(crate) fn directory(
+        &mut self,
+        cwd: &Path,
+        role: Role,
+    ) -> Result<Option<Found>, DispatchError> {
+        let mut dirs: Vec<&Path> = cwd.ancestors().collect();
+        dirs.reverse();
+        let mut winner = None;
+        for dir in dirs {
+            // Every file is read and validated, including values a child overrides.
+            if let Some(found) = self.selected(dir.join(".winterrc"), role)? {
+                winner = Some(found);
+            }
+        }
+        Ok(winner)
+    }
+
+    /// The role's user-selected default.
+    pub(crate) fn user_default(
+        &mut self,
+        config_home: &Path,
+        role: Role,
+    ) -> Result<Option<Found>, DispatchError> {
+        self.selected(config_home.join("winter/config.toml"), role)
+    }
+
+    pub(crate) fn into_searched(self) -> Vec<PathBuf> {
+        self.searched
+    }
+
+    /// The role's value in a file whose every recognized `versions` key must be valid.
+    fn selected(&mut self, file: PathBuf, role: Role) -> Result<Option<Found>, DispatchError> {
+        let Some(table) = self.table(&file)? else {
+            return Ok(None);
+        };
+        let found = versions(&table, &file, &ROLES)?
+            .into_iter()
+            .find(|(candidate, _)| *candidate == role);
+        Ok(found.map(|(_, version)| (version, file)))
+    }
+
+    /// The parsed file, or `None` when it does not exist.
+    fn table(&mut self, file: &Path) -> Result<Option<toml::Table>, DispatchError> {
+        self.searched.push(file.to_owned());
+        let bytes = match self.files.read(file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(invalid(file, error.to_string())),
+        };
+        let text = String::from_utf8(bytes).map_err(|error| invalid(file, error.to_string()))?;
+        toml::from_str(&text)
+            .map(Some)
+            .map_err(|error| invalid(file, error.to_string()))
+    }
+}
+
+/// The valid `versions` values of `roles` present in `table`; other keys are ignored.
+fn versions(
+    table: &toml::Table,
+    file: &Path,
+    roles: &[Role],
+) -> Result<Vec<(Role, Version)>, DispatchError> {
+    let Some(value) = table.get("versions") else {
+        return Ok(Vec::new());
+    };
+    let Some(versions) = value.as_table() else {
+        return Err(invalid(file, "`versions` must be a table".to_owned()));
+    };
+    let mut found = Vec::new();
+    for &role in roles {
+        let key = key(role);
+        let Some(value) = versions.get(key) else {
+            continue;
+        };
+        let Some(text) = value.as_str() else {
+            return Err(invalid(file, format!("`versions.{key}` must be a string")));
+        };
+        let version = Version::parse(text)
+            .map_err(|error| invalid(file, format!("`versions.{key}`: {error}")))?;
+        found.push((role, version));
+    }
+    Ok(found)
+}
+
+fn invalid(file: &Path, reason: String) -> DispatchError {
+    DispatchError::InvalidConfig {
+        file: file.to_owned(),
+        reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_and_prerelease_forms_are_accepted() {
+        for value in [
+            "0.0.0",
+            "1.4.0",
+            "10.20.30",
+            "99999999999999999999999.0.0",
+            "2.0.0-rc.1",
+            "1.0.0-alpha",
+            "1.0.0-0",
+            "1.0.0-01",
+            "1.0.0-x-y.Z.9",
+            "1.0.0--",
+        ] {
+            assert_eq!(Version::parse(value).unwrap().as_str(), value);
+        }
+    }
+
+    #[test]
+    fn everything_else_is_rejected() {
+        for value in [
+            "",
+            "latest",
+            "1",
+            "1.4",
+            "1.4.0.0",
+            "v1.4.0",
+            "^1.4.0",
+            "~1.4.0",
+            ">=1.4.0",
+            "1.4.*",
+            "1.4.x",
+            "1.4.0 - 2.0.0",
+            " 1.4.0",
+            "1.4.0\n",
+            "01.4.0",
+            "1.04.0",
+            "1.4.00",
+            "1..0",
+            "+1.4.0",
+            "1.4.0+build",
+            "1.4.0-",
+            "1.4.0-rc.",
+            "1.4.0-.rc",
+            "1.4.0-rc..1",
+            "1.4.0-..",
+            "1.4.0-rc_1",
+            "1.4.0-rc/1",
+            "1.4.0-rc\\1",
+            "1.4.0/..",
+            "../1.4.0",
+            "..",
+            "/1.4.0",
+            "\u{661}.4.0",
+        ] {
+            let error = Version::parse(value).unwrap_err();
+            assert_eq!(error.value, value);
+        }
+    }
+
+    #[test]
+    fn host_files_reads_bytes_and_keeps_absence_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = dir.path().join("present");
+        std::fs::write(&present, b"a\xffb").unwrap();
+        assert_eq!(HostFiles.read(&present).unwrap(), b"a\xffb");
+        let missing = HostFiles.read(&dir.path().join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        let directory = HostFiles.read(dir.path()).unwrap_err();
+        assert_ne!(directory.kind(), io::ErrorKind::NotFound);
+    }
+}

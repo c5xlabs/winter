@@ -1,17 +1,19 @@
-//! Winter platform: command parsing, reply rendering, process replacement and launch contracts
-//! for the `winter` executable.
+//! Winter platform: command parsing, reply rendering, version resolution, process replacement
+//! and launch contracts for the `winter` executable.
 //!
-//! The platform performs no I/O except the [`UnixProcess`] replacement adapter.
+//! The platform performs no I/O except the [`UnixProcess`] replacement adapter and the
+//! [`HostFiles`] configuration reader.
 //! Callers pass argument vectors and an executable identity and receive [`Request`] and
 //! [`Reply`] values.
 //!
-//! The [`Process`] and [`LegacySetup`] ports and the dispatch and legacy launch contracts exist
-//! in every configuration:
+//! The [`Process`], [`ConfigFiles`] and [`LegacySetup`] ports, [`resolve`] and the dispatch and
+//! legacy launch contracts exist in every configuration:
 //!
 //! ```
 //! use winter_platform::{
-//!     DispatchEnv, DispatchError, DispatchRequest, ExecRequest, LegacyEnv, LegacyError,
-//!     LegacyRequest, LegacySetup, Process, Role, Selection, SelectionSource, UnixProcess, Version,
+//!     ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest, HostFiles, LegacyEnv,
+//!     LegacyError, LegacyRequest, LegacySetup, Process, Role, Selection, SelectionSource,
+//!     UnixProcess, Version, VersionError, resolve,
 //! };
 //! ```
 #![cfg_attr(
@@ -25,6 +27,7 @@ mod legacy;
 mod process;
 #[cfg(feature = "dev-sample")]
 mod sample;
+mod selection;
 
 #[cfg(feature = "dev-sample")]
 pub use cli::launch_failure_reply;
@@ -32,9 +35,10 @@ pub use cli::{
     CliIdentity, Control, Reply, Request, UsageError, control_reply, parse, usage_reply,
 };
 pub use dispatch::{
-    DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, Version,
+    DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, resolve,
 };
 pub use legacy::{LegacyEnv, LegacyError, LegacyRequest, LegacySetup};
 pub use process::{ExecRequest, Process, UnixProcess};
 #[cfg(feature = "dev-sample")]
 pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
+pub use selection::{ConfigFiles, HostFiles, Version, VersionError};

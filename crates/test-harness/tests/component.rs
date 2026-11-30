@@ -1,11 +1,14 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use winter_platform::{
-    CliIdentity, Control, ExecRequest, Process, Reply, Request, control_reply, parse, usage_reply,
+    CliIdentity, ConfigFiles, Control, DispatchEnv, DispatchError, ExecRequest, Process, Reply,
+    Request, Role, Selection, SelectionSource, control_reply, parse, resolve, usage_reply,
 };
 
 const ID: CliIdentity = CliIdentity {
@@ -111,6 +114,364 @@ fn facade_process_port_takes_ownership_of_the_request() {
     // The double now holds the only write end: dropping it ends the stream.
     drop(process);
     assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+}
+
+mod selection {
+    use super::*;
+
+    const ROLES: [Role; 3] = [Role::Workspace, Role::Hub, Role::Runner];
+    const CWD: &str = "/srv/deployment/app";
+    const USER: &str = "/xdg/winter/config.toml";
+
+    /// A virtual tree from `/`: unlisted paths are not found, and every read is recorded.
+    #[derive(Default)]
+    struct MemoryFiles {
+        files: HashMap<PathBuf, Result<Vec<u8>, io::ErrorKind>>,
+        reads: RefCell<Vec<PathBuf>>,
+    }
+
+    impl MemoryFiles {
+        fn with(mut self, path: &str, content: impl AsRef<[u8]>) -> Self {
+            self.files
+                .insert(path.into(), Ok(content.as_ref().to_vec()));
+            self
+        }
+
+        fn failing(mut self, path: &str, kind: io::ErrorKind) -> Self {
+            self.files.insert(path.into(), Err(kind));
+            self
+        }
+
+        fn reads(&self) -> Vec<PathBuf> {
+            self.reads.borrow().clone()
+        }
+    }
+
+    impl ConfigFiles for MemoryFiles {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            self.reads.borrow_mut().push(path.to_owned());
+            match self.files.get(path) {
+                Some(Ok(content)) => Ok(content.clone()),
+                Some(Err(kind)) => Err(io::Error::new(*kind, "injected failure")),
+                None => Err(io::ErrorKind::NotFound.into()),
+            }
+        }
+    }
+
+    fn env(cwd: &str) -> DispatchEnv {
+        DispatchEnv {
+            cwd: cwd.into(),
+            config_home: "/xdg".into(),
+            cache_home: "/cache".into(),
+            target: "test-target",
+            inherited: vec![],
+        }
+    }
+
+    fn all(version: &str) -> String {
+        format!(
+            "[versions]\nworkspace = \"{version}\"\nhub = \"{version}\"\nrunner = \"{version}\"\n"
+        )
+    }
+
+    fn one(role: &str, version: &str) -> String {
+        format!("[versions]\n{role} = \"{version}\"\n")
+    }
+
+    fn selected(role: Role, cwd: &str, files: &MemoryFiles) -> Selection {
+        let selection = resolve(role, &env(cwd), files).unwrap();
+        assert_eq!(selection.role, role);
+        selection
+    }
+
+    fn assert_selects(role: Role, files: &MemoryFiles, version: &str, source: SelectionSource) {
+        let selection = selected(role, CWD, files);
+        assert_eq!(selection.version.as_str(), version, "{role:?}");
+        assert_eq!(selection.source, source, "{role:?}");
+    }
+
+    fn directory(file: &str) -> SelectionSource {
+        SelectionSource::Directory { file: file.into() }
+    }
+
+    fn pin(file: &str) -> SelectionSource {
+        SelectionSource::Pin { file: file.into() }
+    }
+
+    fn user_default() -> SelectionSource {
+        SelectionSource::UserDefault { file: USER.into() }
+    }
+
+    fn invalid(role: Role, files: &MemoryFiles) -> (PathBuf, String) {
+        match resolve(role, &env(CWD), files) {
+            Err(DispatchError::InvalidConfig { file, reason }) => (file, reason),
+            other => panic!("expected invalid configuration for {role:?}, got {other:?}"),
+        }
+    }
+
+    fn paths(paths: &[&str]) -> Vec<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    const PINS: [&str; 4] = [
+        "/srv/deployment/app/.winter/config.toml",
+        "/srv/deployment/.winter/config.toml",
+        "/srv/.winter/config.toml",
+        "/.winter/config.toml",
+    ];
+    const RCS: [&str; 4] = [
+        "/.winterrc",
+        "/srv/.winterrc",
+        "/srv/deployment/.winterrc",
+        "/srv/deployment/app/.winterrc",
+    ];
+
+    #[test]
+    fn each_role_inherits_and_overrides_independently_with_its_winning_source() {
+        let files = MemoryFiles::default()
+            .with(RCS[0], all("1.0.0"))
+            .with(RCS[1], one("hub", "2.0.0"))
+            .with(RCS[2], "[versions]\n")
+            .with(RCS[3], one("runner", "3.0.0"));
+        assert_selects(Role::Workspace, &files, "1.0.0", directory(RCS[0]));
+        assert_selects(Role::Hub, &files, "2.0.0", directory(RCS[1]));
+        assert_selects(Role::Runner, &files, "3.0.0", directory(RCS[3]));
+        // A child below the cwd's ancestors never participates.
+        let above = selected(Role::Runner, "/srv/deployment", &files);
+        assert_eq!(above.version.as_str(), "1.0.0");
+    }
+
+    #[test]
+    fn home_participates_only_as_an_actual_ancestor() {
+        for role in ROLES {
+            let files = MemoryFiles::default()
+                .with("/home/me/.winterrc", all("9.0.0"))
+                .with(RCS[1], all("1.0.0"));
+            assert_selects(role, &files, "1.0.0", directory(RCS[1]));
+            assert!(!files.reads().iter().any(|path| path.starts_with("/home")));
+            let below = selected(role, "/home/me/project", &files);
+            assert_eq!(below.source, directory("/home/me/.winterrc"));
+        }
+    }
+
+    #[test]
+    fn nearest_workspace_pin_wins_without_reading_directory_or_user_files() {
+        let files = MemoryFiles::default()
+            .with(PINS[1], one("workspace", "4.0.0"))
+            .with(PINS[2], one("workspace", "5.0.0"))
+            .with(RCS[3], all("1.0.0"))
+            .with(USER, all("8.0.0"));
+        assert_selects(Role::Workspace, &files, "4.0.0", pin(PINS[1]));
+        assert_eq!(files.reads(), paths(&PINS[..2]));
+    }
+
+    #[test]
+    fn absent_pin_falls_through_without_consulting_an_outer_workspace() {
+        for nearest in [
+            "",
+            "[versions]\nhub = \"not a version\"\nrunner = 7\n",
+            "enable-legacy-winter = true\n",
+        ] {
+            let files = MemoryFiles::default()
+                .with(PINS[1], nearest)
+                .with(PINS[2], one("workspace", "5.0.0"))
+                .with(RCS[1], one("workspace", "1.0.0"));
+            assert_selects(Role::Workspace, &files, "1.0.0", directory(RCS[1]));
+            let mut expected = paths(&PINS[..2]);
+            expected.extend(paths(&RCS));
+            assert_eq!(files.reads(), expected);
+        }
+    }
+
+    #[test]
+    fn hub_and_runner_never_read_workspace_configuration() {
+        for role in [Role::Hub, Role::Runner] {
+            let mut files = MemoryFiles::default().with(USER, all("8.0.0"));
+            for path in PINS {
+                files = files.with(path, "not toml [");
+            }
+            assert_selects(role, &files, "8.0.0", user_default());
+            let mut expected = paths(&RCS);
+            expected.push(USER.into());
+            assert_eq!(files.reads(), expected);
+        }
+    }
+
+    #[test]
+    fn user_defaults_are_independent_and_lose_to_directory_selections() {
+        let user = "[versions]\nworkspace = \"1.3.0\"\nhub = \"1.8.0\"\nrunner = \"1.9.0\"\n";
+        let files = MemoryFiles::default().with(USER, user);
+        assert_selects(Role::Workspace, &files, "1.3.0", user_default());
+        assert_selects(Role::Hub, &files, "1.8.0", user_default());
+        assert_selects(Role::Runner, &files, "1.9.0", user_default());
+
+        let files = files.with(RCS[1], one("hub", "2.0.0"));
+        assert_selects(Role::Hub, &files, "2.0.0", directory(RCS[1]));
+        assert_selects(Role::Runner, &files, "1.9.0", user_default());
+    }
+
+    #[test]
+    fn user_file_is_not_read_when_a_directory_value_exists() {
+        for role in ROLES {
+            let files = MemoryFiles::default()
+                .with(RCS[0], all("1.0.0"))
+                .with(USER, "not toml [");
+            assert_selects(role, &files, "1.0.0", directory(RCS[0]));
+            assert!(!files.reads().contains(&PathBuf::from(USER)), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn missing_selection_lists_every_consulted_path_in_order() {
+        for user in [
+            None,
+            Some(""),
+            Some("[versions]\n"),
+            Some("[other]\nx = 1\n"),
+        ] {
+            for role in ROLES {
+                let mut files = MemoryFiles::default();
+                if let Some(user) = user {
+                    files = files.with(USER, user);
+                }
+                let mut expected = Vec::new();
+                if role == Role::Workspace {
+                    expected = paths(&PINS);
+                }
+                expected.extend(paths(&RCS));
+                expected.push(USER.into());
+                match resolve(role, &env(CWD), &files) {
+                    Err(DispatchError::NoSelection {
+                        role: missing,
+                        searched,
+                    }) => {
+                        assert_eq!(missing, role);
+                        assert_eq!(searched, expected);
+                        assert_eq!(files.reads(), expected);
+                    }
+                    other => panic!("expected no selection, got {other:?}"),
+                }
+            }
+        }
+        // Discovery stops at a pinless workspace config, so outer candidates are not listed.
+        let files = MemoryFiles::default().with(PINS[0], "");
+        let Err(DispatchError::NoSelection { searched, .. }) =
+            resolve(Role::Workspace, &env(CWD), &files)
+        else {
+            panic!("expected no selection");
+        };
+        let mut expected = paths(&PINS[..1]);
+        expected.extend(paths(&RCS));
+        expected.push(USER.into());
+        assert_eq!(searched, expected);
+    }
+
+    /// Contents no selection file may hold, with the text its reason must name.
+    const BROKEN: [(&[u8], &str); 5] = [
+        (b"[versions", "TOML"),
+        (b"\xff", "utf-8"),
+        (
+            b"[versions]\nhub = \"1.0.0\"\nhub = \"1.0.0\"\n",
+            "duplicate",
+        ),
+        (b"versions = \"1.0.0\"\n", "`versions` must be a table"),
+        (b"[[versions]]\n", "`versions` must be a table"),
+    ];
+
+    #[test]
+    fn broken_files_are_invalid_configuration_wherever_they_are_read() {
+        for (content, cause) in BROKEN {
+            for (role, file) in [
+                (Role::Hub, RCS[1]),
+                (Role::Runner, USER),
+                (Role::Workspace, PINS[1]),
+            ] {
+                let files = MemoryFiles::default().with(file, content);
+                let (found, reason) = invalid(role, &files);
+                assert_eq!(found, PathBuf::from(file));
+                assert!(reason.contains(cause), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_recognized_value_is_validated_even_when_shadowed_or_for_another_role() {
+        for (key, value, cause) in [
+            ("workspace", "\"latest\"", "latest"),
+            ("hub", "\"^1.0.0\"", "^1.0.0"),
+            ("runner", "\"../1.0.0\"", "../1.0.0"),
+            ("runner", "1", "must be a string"),
+        ] {
+            let content = format!("[versions]\n{key} = {value}\n");
+            for file in [RCS[0], USER] {
+                for role in ROLES {
+                    let mut files = MemoryFiles::default().with(file, &content);
+                    if file == RCS[0] {
+                        // A child shadows every role.
+                        files = files.with(RCS[3], all("1.0.0"));
+                    }
+                    let (found, reason) = invalid(role, &files);
+                    assert_eq!(found, PathBuf::from(file));
+                    assert!(reason.contains(&format!("`versions.{key}`")), "{reason}");
+                    assert!(reason.contains(cause), "{reason}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_pin_is_not_skipped() {
+        for value in ["\"1.0\"", "true"] {
+            let files = MemoryFiles::default()
+                .with(PINS[0], format!("[versions]\nworkspace = {value}\n"))
+                .with(RCS[0], all("1.0.0"));
+            let (file, reason) = invalid(Role::Workspace, &files);
+            assert_eq!(file, PathBuf::from(PINS[0]));
+            assert!(reason.contains("`versions.workspace`"), "{reason}");
+            assert_eq!(files.reads(), paths(&PINS[..1]));
+        }
+    }
+
+    #[test]
+    fn read_failures_other_than_not_found_are_not_skipped() {
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::IsADirectory,
+            io::ErrorKind::NotADirectory,
+        ] {
+            for (role, file) in [
+                (Role::Workspace, PINS[1]),
+                (Role::Hub, RCS[0]),
+                (Role::Runner, USER),
+            ] {
+                // Lower-precedence selections that a skip would reach.
+                let mut files = MemoryFiles::default()
+                    .with(RCS[2], one("workspace", "1.0.0"))
+                    .with(RCS[3], one("hub", "1.0.0"));
+                if file != USER {
+                    files = files.with(USER, all("8.0.0"));
+                }
+                let files = files.failing(file, kind);
+                let (found, reason) = invalid(role, &files);
+                assert_eq!(found, PathBuf::from(file));
+                assert!(reason.contains("injected failure"), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_tables_and_keys_are_ignored() {
+        let content = "top = 1\n[versions]\nhub = \"2.0.0\"\nworkspace = \"2.0.0\"\nfuture = 3\n\
+                       [other]\nversions = \"latest\"\n";
+        for (role, file, source) in [
+            (Role::Hub, RCS[1], directory(RCS[1])),
+            (Role::Hub, USER, user_default()),
+            (Role::Workspace, PINS[1], pin(PINS[1])),
+        ] {
+            let files = MemoryFiles::default().with(file, content);
+            assert_selects(role, &files, "2.0.0", source);
+        }
+    }
 }
 
 #[cfg(feature = "dev-sample")]
