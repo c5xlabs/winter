@@ -34,20 +34,6 @@ fn succeed(call: Invocation) -> Observation {
     result
 }
 
-/// Writes an executable from a child process. A write descriptor held by this process could be
-/// copied into another test's fork and make the fixture's `execve` fail with `ETXTBSY`.
-pub(super) fn executable(fixture: &RuntimeFixture, path: &Path, body: &str) {
-    let mut call = fixture.invocation("/bin/sh");
-    call.args = args(&[
-        "-c",
-        "printf '%s' \"$2\" > \"$1\" && /bin/chmod 700 \"$1\"",
-        "writer",
-        text(path),
-        body,
-    ]);
-    succeed(call);
-}
-
 /// Runs a call whose replacement must fail and returns the fixture's report.
 fn fail(call: Invocation) -> String {
     let result = invoke(call).unwrap();
@@ -174,7 +160,7 @@ fn failed_replacement_closes_descriptors_and_never_falls_back_to_a_shell() {
     let marker = fixture.path().join("tmp/marker");
     let script = fixture.path().join("tmp/noshebang");
     let body = format!("printf ran > '{}'\n", marker.display());
-    executable(&fixture, &script, &body);
+    executable(&fixture, &script, body.as_bytes());
     let absent = fixture.path().join("tmp/absent");
     let cwd = fixture.path().join("cwd");
 
@@ -206,7 +192,7 @@ fn bare_names_are_never_searched_on_path() {
     let directory = fixture.path().join("bin");
     let target = directory.join("bare-target");
     let body = format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display());
-    executable(&fixture, &target, &body);
+    executable(&fixture, &target, body.as_bytes());
     let entry = format!("PATH={}", text(&directory));
 
     // Both environments offer the directory: the fixture's own and the request's.

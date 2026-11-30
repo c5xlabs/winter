@@ -13,8 +13,7 @@ use winter_test_harness::{
 };
 
 use super::legacy_fixture::{Legacy, published, set};
-use super::process_adapter::executable;
-use super::{Inputs, inputs};
+use super::{Inputs, executable, inputs};
 
 const ROLES: [&str; 3] = ["workspace", "hub", "runner"];
 const STDIN: &[u8] = b"in\0\xff\n\r";
@@ -305,7 +304,7 @@ fn an_unrunnable_target_is_the_launchers_failure() {
     ] {
         fs::remove_file(&target).unwrap();
         if let Some(body) = body {
-            executable(&modern.fixture, &target, body);
+            executable(&modern.fixture, &target, body.as_bytes());
             fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(mode))
                 .unwrap();
         }
