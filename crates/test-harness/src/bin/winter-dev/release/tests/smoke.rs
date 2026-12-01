@@ -564,7 +564,10 @@ fn the_production_build_packaged_for_the_runner_passes() {
         "the fixture tag follows the workspace version"
     );
     fixture.pack().run().passes();
-    assert!(fixture.docker_log().lines().count() >= if cfg!(target_os = "macos") { 0 } else { 4 });
+    #[cfg(not(target_os = "macos"))]
+    assert!(fixture.docker_log().lines().count() >= 4);
+    #[cfg(target_os = "macos")]
+    assert!(fixture.docker_log().is_empty());
 }
 
 #[cfg(target_os = "linux")]
