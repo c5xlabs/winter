@@ -18,16 +18,15 @@ fn line(sha: &str, subject: &str, rule: &str) -> String {
 }
 
 struct Repository<'a> {
-    root: &'a Path,
+    /// Builds each `git` command, with the directory and environment it runs in.
+    command: &'a dyn Fn() -> Command,
     cancel: &'a AtomicBool,
 }
 
 impl Repository<'_> {
     fn git<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<String, String> {
-        let mut cmd = Command::new("git");
-        cmd.arg("--literal-pathspecs")
-            .args(args)
-            .current_dir(self.root);
+        let mut cmd = (self.command)();
+        cmd.arg("--literal-pathspecs").args(args);
         let output = checked(&mut cmd, self.cancel)?;
         let mut data = Vec::new();
         output
@@ -137,11 +136,40 @@ impl Commit<'_> {
     }
 
     fn is_breaking(&self) -> bool {
-        self.kind().is_some_and(|(_, bang)| bang)
-            || self.body.lines().any(|line| {
-                line.starts_with("BREAKING CHANGE:") || line.starts_with("BREAKING-CHANGE:")
-            })
+        self.kind().is_some_and(|(_, bang)| bang) || has_breaking_footer(self.body)
     }
+}
+
+/// Whether a `BREAKING CHANGE:` line opens a paragraph or follows only footer lines in it, which
+/// tells a footer from wrapped prose. Git's trailer parser rejects the space in the token.
+fn has_breaking_footer(body: &str) -> bool {
+    let mut only_footers = true;
+    for line in body.lines() {
+        if line.trim().is_empty() {
+            only_footers = true;
+            continue;
+        }
+        if only_footers
+            && (line.starts_with("BREAKING CHANGE:") || line.starts_with("BREAKING-CHANGE:"))
+        {
+            return true;
+        }
+        only_footers &= is_footer_line(line);
+    }
+    false
+}
+
+// `Token: value`, `Token #value`, or the indented continuation of one.
+fn is_footer_line(line: &str) -> bool {
+    line.starts_with([' ', '\t'])
+        || [": ", " #"].iter().any(|separator| {
+            line.split_once(separator).is_some_and(|(token, _)| {
+                !token.is_empty()
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        })
 }
 
 /// One line per commit and note rule it breaks; empty when nothing is owed.
@@ -151,7 +179,19 @@ pub fn owed(
     head: &OsStr,
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, String> {
-    let repo = Repository { root, cancel };
+    let command = || {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(root);
+        cmd
+    };
+    let repo = Repository {
+        command: &command,
+        cancel,
+    };
+    judge(&repo, base, head)
+}
+
+fn judge(repo: &Repository<'_>, base: &OsStr, head: &OsStr) -> Result<Vec<String>, String> {
     let (base, head) = (repo.commit(base)?, repo.commit(head)?);
     let fork = repo.git(&["merge-base", &base, &head])?.trim().to_owned();
     let range = format!("{base}..{head}");
@@ -189,7 +229,7 @@ pub fn owed(
                 commit.sha,
                 commit.subject,
                 "owes a change note: the range adds none; add changes/unreleased/<id>.md, or the \
-                 trailer `Change-Note: none`",
+                 trailer `Change-Note: none` in a last paragraph of only `Key: value` lines",
             ));
         }
         if !added_breaking && commit.is_breaking() {
@@ -212,7 +252,7 @@ pub fn owed(
             }
             _ => continue,
         };
-        let (sha, subject) = culprit(&repo, &range, &head, path)?;
+        let (sha, subject) = culprit(repo, &range, &head, path)?;
         failures.push(line(&sha, &subject, &rule));
     }
     Ok(failures)
@@ -266,6 +306,8 @@ mod tests {
     use super::*;
     use crate::tests::scratch;
     use std::fs;
+    use std::path::PathBuf;
+    use std::time::Duration;
 
     const PLAIN: &str = "---\nkind: added\n---\n\n`winter sample` is new.\n";
     const NOT_BREAKING: &str = "---\nkind: changed\nbreaking: false\n---\n\n`winter` changed.\n";
@@ -274,10 +316,15 @@ mod tests {
     const RELEASED: &str = "changes/0.1.0/first.md";
     const NEW: &str = "changes/unreleased/new.md";
     const NO_NOTE: &str = "owes a change note: the range adds none; add changes/unreleased/<id>.md, \
-                           or the trailer `Change-Note: none`";
+                           or the trailer `Change-Note: none` in a last paragraph of only \
+                           `Key: value` lines";
     const NO_BREAKING: &str = "owes a `breaking: true` change note: the range adds none";
 
-    /// A repository whose base commit holds one released note.
+    const DEADLINE: Duration = Duration::from_secs(60);
+
+    /// A repository whose base commit holds one released note. Every `git` run against it, the
+    /// subject's included, takes nothing but `PATH` from the test process, so neither a hook's
+    /// `GIT_DIR` nor the operator's configuration reaches it.
     struct Fixture {
         dir: tempfile::TempDir,
         base: String,
@@ -289,29 +336,47 @@ mod tests {
                 dir: scratch(),
                 base: String::new(),
             };
-            fixture.git(&["init", "--quiet", "--initial-branch=main"]);
+            fs::create_dir(fixture.repo()).unwrap();
+            fixture.git(&["init", "--quiet", "--template=", "--initial-branch=main"]);
             fixture.write(RELEASED, PLAIN);
             fixture.commit("chore: release 0.1.0");
             fixture.base = fixture.head();
             fixture
         }
-        fn git(&self, args: &[&str]) -> String {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(self.dir.path())
+        fn repo(&self) -> PathBuf {
+            self.dir.path().join("repo")
+        }
+        fn command(&self) -> Command {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(self.repo())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", self.dir.path())
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_AUTHOR_NAME", "Fixture")
                 .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
                 .env("GIT_COMMITTER_NAME", "Fixture")
-                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-                .output()
-                .unwrap();
+                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid");
+            cmd
+        }
+        fn git(&self, args: &[&str]) -> String {
+            let mut cmd = self.command();
+            cmd.args(args);
+            let output = crate::run(&mut cmd, &AtomicBool::new(false), DEADLINE).unwrap();
             assert!(output.status.success(), "git {args:?}: {output:?}");
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         }
+        fn judge(&self, base: &str) -> Result<Vec<String>, String> {
+            let command = || self.command();
+            let repo = Repository {
+                command: &command,
+                cancel: &AtomicBool::new(false),
+            };
+            judge(&repo, base.as_ref(), "HEAD".as_ref())
+        }
         fn write(&self, path: &str, text: &str) {
-            let path = self.dir.path().join(path);
+            let path = self.repo().join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
@@ -324,13 +389,7 @@ mod tests {
             self.git(&["rev-parse", "HEAD"])
         }
         fn owed(&self) -> Vec<String> {
-            owed(
-                self.dir.path(),
-                self.base.as_ref(),
-                "HEAD".as_ref(),
-                &AtomicBool::new(false),
-            )
-            .unwrap()
+            self.judge(&self.base).unwrap()
         }
     }
 
@@ -365,6 +424,7 @@ mod tests {
         for message in [
             "fix: a\n\nChange-Note: later",
             "fix: a\n\nChange-Note: none\n\nA closing paragraph.",
+            "fix: a\n\nChange-Note: none\nCloses #1",
         ] {
             assert_eq!(commit(message, &[]).1.len(), 1, "{message:?}");
         }
@@ -386,6 +446,27 @@ mod tests {
         }
         let (sha, failures) = commit("feat!: a\n\nChange-Note: none", &[]);
         assert_eq!(failures, [line(&sha, "feat!: a", NO_BREAKING)]);
+    }
+
+    #[test]
+    fn a_breaking_change_footer_is_told_from_prose() {
+        for body in [
+            "BREAKING CHANGE: gone",
+            "Body.\n\nBREAKING CHANGE: gone\nover two lines.",
+            "Body.\n\nCloses #1\nReviewed-by: A\n  and B\nBREAKING CHANGE: gone",
+            "BREAKING CHANGE: gone\n\nCloses #1\n\nCo-Authored-By: A <a@example.invalid>",
+        ] {
+            assert!(has_breaking_footer(body), "{body:?}");
+        }
+        for body in [
+            "A commit is breaking when it has a\nBREAKING CHANGE: footer.",
+            "Body.\n\n  BREAKING CHANGE: quoted",
+            "Breaking change: lower case",
+        ] {
+            assert!(!has_breaking_footer(body), "{body:?}");
+        }
+        let prose = "docs: a\n\nA commit is breaking when it has a\nBREAKING CHANGE: footer.";
+        assert_eq!(commit(prose, &[]).1, Vec::<String>::new());
     }
 
     #[test]
@@ -414,14 +495,14 @@ mod tests {
         fixture.commit("fix: a");
         assert_eq!(fixture.owed().len(), 1);
         // Nor does releasing it, which keeps its id.
-        fs::remove_file(fixture.dir.path().join(NEW)).unwrap();
+        fs::remove_file(fixture.repo().join(NEW)).unwrap();
         fixture.write("changes/0.2.0/new.md", NOT_BREAKING);
         fixture.commit("chore: release 0.2.0");
         assert_eq!(fixture.owed().len(), 1);
         // A note added and removed again lands nothing.
         fixture.write("changes/unreleased/brief.md", PLAIN);
         fixture.commit("docs: add");
-        fs::remove_file(fixture.dir.path().join("changes/unreleased/brief.md")).unwrap();
+        fs::remove_file(fixture.repo().join("changes/unreleased/brief.md")).unwrap();
         fixture.commit("docs: drop");
         assert_eq!(fixture.owed().len(), 1);
     }
@@ -457,7 +538,7 @@ mod tests {
             None,
         ] {
             let fixture = Fixture::new();
-            fs::remove_file(fixture.dir.path().join(RELEASED)).unwrap();
+            fs::remove_file(fixture.repo().join(RELEASED)).unwrap();
             if let Some(target) = target {
                 fixture.write(target, PLAIN);
             }
@@ -500,12 +581,7 @@ mod tests {
     fn an_unknown_revision_is_an_error_not_a_pass() {
         let fixture = Fixture::new();
         for revision in ["missing", "--all"] {
-            let result = owed(
-                fixture.dir.path(),
-                revision.as_ref(),
-                "HEAD".as_ref(),
-                &AtomicBool::new(false),
-            );
+            let result = fixture.judge(revision);
             assert!(result.is_err(), "{revision}: {result:?}");
         }
     }

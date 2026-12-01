@@ -8,9 +8,10 @@ A change a user would notice carries a change note, committed in the same pull r
 Every pull request runs `cargo dev notes owed <base> <head>` over its commits:
 
 - A `feat`, `fix`, or `perf` commit owes at least one note added in the range, unless it carries the trailer
-  `Change-Note: none`. Git reads a trailer only from the message's last paragraph, so keep it with the other trailers.
+  `Change-Note: none`. Git reads it only from the message's last paragraph, and only when that paragraph holds nothing
+  but `Key: value` lines, so put a line such as `Closes #N` in an earlier paragraph.
 - A commit marked breaking, by `type!:` or a `BREAKING CHANGE:` footer, owes an added note with `breaking: true`.
-  `Change-Note: none` does not waive it.
+  `Change-Note: none` does not waive it. The footer opens its own paragraph or follows other footer lines.
 - Changing a [released note](#released-notes) beyond its body fails.
 
 "Added" means an id that the merge base of `<base>` and `<head>` does not have and `<head>` does. One note satisfies
