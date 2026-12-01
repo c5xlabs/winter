@@ -15,14 +15,15 @@ exercise.
 
 ## Setup and commands
 
-Host prerequisites: rustup 1.28 or newer, a C linker toolchain (`cc`), Bash, curl, tar, and `sha256sum` or `shasum`.
+Host prerequisites: rustup 1.28 or newer, a C linker toolchain (`cc`), Bash, curl, tar, `xz`, and `sha256sum` or
+`shasum`.
 
 Run `./scripts/bootstrap-dev.sh` explicitly once per checkout, with network access. It installs the pinned Rust
 toolchain, fetches locked crates, installs tools pinned in `dev-tools.env` into `.tools/`, and warms dprint's plugin
-cache. `cargo-about` and `actionlint` are prebuilt, checksum-verified downloads. Re-running reuses matching tools.
-Bootstrap also uses the rustup, Cargo and dprint caches. The commands below use locked, offline Cargo operations;
-offline use requires those caches and tools to have been populated for the host and any chosen target. Bootstrap is
-never implicit.
+cache. `cargo-about`, `actionlint` and `cargo-dist` (installed as `.tools/bin/dist`) are prebuilt, checksum-verified
+downloads. Re-running reuses matching tools. Bootstrap also uses the rustup, Cargo and dprint caches. The commands below
+use locked, offline Cargo operations; offline use requires those caches and tools to have been populated for the host
+and any chosen target. Bootstrap is never implicit.
 
 The checkout's `cargo dev` alias runs the private `winter-dev` driver. From the repository root:
 
@@ -57,14 +58,14 @@ wrapper does the same from any working directory, selecting this checkout's pinn
 
 `cargo dev check` is the full local gate and is exactly what CI runs. It runs one ordered list of named operations:
 `rustfmt-check`, `dprint-check`, `clippy-production`, `clippy-development`, `rumdl`, `actionlint`,
-`bash-syntax-bootstrap`, `bash-syntax-winter-cli`, `architecture-self-test`, `architecture-allowlist`, `notes-check`,
-`notices-check`, `build-production`, `build-development`, then the unit, component and service tiers in both
-configurations. It prints `winter-dev: [i/N] <name>` before each operation and `ok` or `FAILED` after it with the failed
-operation's retained diagnostics, keeps going after a failure, and ends with `winter-dev: failed checks: <names>` and
-exit 1. `format`, `lint`, `architecture` and `notes check` run their slice of the same list. They and `check` never
-rewrite files; the writers are `cargo dev format --write` (`cargo fmt --all` and `dprint fmt`), `cargo dev notes cut`
-and `cargo dev notices`. Extra arguments are a usage error (exit 2); failed checks, missing prerequisites, timeouts and
-orchestration failures exit 1.
+`bash-syntax-bootstrap`, `bash-syntax-release-check`, `bash-syntax-winter-cli`, `architecture-self-test`,
+`architecture-allowlist`, `notes-check`, `notices-check`, `dist-generate-check`, `build-production`,
+`build-development`, then the unit, component and service tiers in both configurations. It prints `winter-dev: [i/N]
+<name>` before each operation and `ok` or `FAILED` after it with the failed operation's retained diagnostics, keeps
+going after a failure, and ends with `winter-dev: failed checks: <names>` and exit 1. `format`, `lint`, `architecture`
+and `notes check` run their slice of the same list. They and `check` never rewrite files; the writers are `cargo dev
+format --write` (`cargo fmt --all` and `dprint fmt`), `cargo dev notes cut` and `cargo dev notices`. Extra arguments are
+a usage error (exit 2); failed checks, missing prerequisites, timeouts and orchestration failures exit 1.
 
 Before using a pinned tool, the driver verifies it with a bounded version probe of `.tools/bin/<tool>` against
 `dev-tools.env`, and checks that `cargo fmt` and `cargo clippy` exist in the pinned toolchain. A missing or mismatched
@@ -94,6 +95,12 @@ dependency change; `notices-check` fails while the committed file differs from w
 refreshes `Cargo.lock` first (`cargo update --workspace --offline`). A dependency under a license `about.toml` does not
 accept fails both until it is accepted there.
 
+`dist-generate-check` runs the pinned `dist generate --check`, offline, and fails while `.github/workflows/release.yml`
+differs from what `dist-workspace.toml` generates; regenerate it with `.tools/bin/dist generate` and never edit it by
+hand. `dprint` excludes the file, so `cargo dev format --write` leaves it alone, while `actionlint` still lints it. The
+`dist-workspace.toml` `cargo-dist-version` equals the `CARGO_DIST_VERSION` pin. `scripts/release-check.sh <tag>` is the
+release workflow's plan and publish check; its fixture-repository tests are in the unit tier.
+
 Focused `cargo dev test <tier> --configuration <c> --filter TEXT` remains the quick feedback loop: it runs one tier and
 reuses the same build artifacts as the full gate.
 
@@ -110,7 +117,8 @@ CI (`.github/workflows/check.yml`) runs on push and pull request with read-only 
 `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15` and `macos-15-intel`. Each job bootstraps (reusing a cache of `.tools`
 and the dprint plugin cache that bootstrap still verifies) and runs `cargo dev check` unchanged. On pull requests only,
 the `notes-owed` job also runs `cargo dev notes owed` from the base commit to the head commit. CI has no secrets,
-release triggers, publication, signing, Homebrew or installed Winter; release readiness is a separate concern.
+release triggers, publication, signing, Homebrew or installed Winter. The release workflow is separate: `release.yml`
+(generated by `dist`) runs only on a pushed version tag, never on a branch push or pull request.
 
 `winter sample [ARG...]` exists only in the development configuration. It hands everything after `sample` to the
 development sample executable byte-for-byte, replacing the `winter` process (same PID, no supervising parent). The

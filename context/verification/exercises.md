@@ -189,6 +189,9 @@ status` is clean at the end.
      (delete it to restore)
    - an edited line in `THIRD-PARTY-NOTICES.md` → `notices-check`
    - a syntax error in `scripts/winter-cli` → `bash-syntax-winter-cli`
+   - a syntax error in `scripts/release-check.sh` → `bash-syntax-release-check`
+   - a hand edit of `.github/workflows/release.yml` → `dist-generate-check`, naming the file and `.tools/bin/dist
+     generate`
    - a failing `assert!` in a unit test → `test-unit-*`
    - each of these `crates/cli/Cargo.toml` edges → `architecture-allowlist`, with package names and kind or condition in
      the diagnostic: `[target.'cfg(windows)'.dependencies]` with `harness = { package = "winter-test-harness", path =
@@ -203,7 +206,9 @@ status` is clean at the end.
    directory without plugins. Renaming `.tools/bin/cargo-about` makes `cargo dev notices` exit 1 with bootstrap
    guidance. With `.tools/bin/cargo-about` removed and a `curl` stand-in first on `PATH` that writes one fixed
    64-hex-digit line to its `-o` target, `./scripts/bootstrap-dev.sh` exits 1 naming a checksum mismatch and
-   `.tools/bin/cargo-about` stays absent; rerun bootstrap to restore it.
+   `.tools/bin/cargo-about` stays absent; rerun bootstrap to restore it. Renaming `.tools/bin/dist` makes `cargo dev
+   check` fail `dist-generate-check` with the same guidance, and the same `curl` stand-in leaves `.tools/bin/dist`
+   absent. After a `cargo dev format --write`, `.github/workflows/release.yml` is byte-identical.
 5. With executable marker-writing `shellcheck` and `pyflakes` files first on `PATH`, `cargo dev lint` writes no marker.
 6. Run `cargo dev check` with the network disabled (`unshare -rn` where permitted; otherwise proxy variables pointed at
    a closed loopback port, and record which): it passes. Then `cargo dev test unit --configuration production --filter
@@ -221,7 +226,8 @@ status` is clean at the end.
    step limit on the first attempt of the first run that carries it; later runs restore the saved tools and prove
    nothing about a cold start.
 2. Read `.github/workflows/check.yml`: no secrets, release or tag triggers, or publish steps, and the job token is
-   `contents: read`.
+   `contents: read`. The release workflows (`release.yml`, `release-check-plan.yml`, `release-check.yml`) do not run on
+   the branch push or the pull request.
 3. Push one commit with a single injected rustfmt violation to a throwaway branch, never the feature branch. Each job
    fails, the log names `rustfmt-check` with its diff and the final `failed checks` line. Delete the throwaway branch
    with `git push origin --delete <branch>`.
