@@ -193,7 +193,7 @@ pub fn dprint(root: &Path, mode: &str, cancel: &AtomicBool) -> Result<(), String
     tools::explain_dprint(checked(&mut cmd, cancel).map(|_| ()))
 }
 
-const CLIPPY_PACKAGES: [&str; 3] = ["winter-platform", "winter-cli", "winter-test-harness"];
+const CLIPPY_PACKAGES: [&str; 3] = ["winter-platform", "winter", "winter-test-harness"];
 
 fn clippy(root: &Path, config: Configuration, cancel: &AtomicBool) -> Result<(), String> {
     tools::preflight_component(root, "clippy", cancel)?;

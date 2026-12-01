@@ -83,7 +83,7 @@ Focused `cargo dev test <tier> --configuration <c> --filter TEXT` remains the qu
 reuses the same build artifacts as the full gate.
 
 The architecture check (`cargo dev architecture`) first runs the checker's self-tests, then applies the allowlist to the
-workspace's `cargo metadata --no-deps` output: platform depends on nothing, `winter-cli` and `winter-test-harness` on
+workspace's `cargo metadata --no-deps` output: platform depends on nothing, `winter` and `winter-test-harness` on
 `winter-platform` only, `winter-dev-sample` on nothing. Every declared workspace edge counts, whatever its kind (normal,
 dev or build), `optional`, rename or target condition, and the workspace must have exactly these four members. Each
 diagnostic names both packages and the kind, optional, target and alias of the edge. To change a boundary, edit the

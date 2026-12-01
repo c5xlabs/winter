@@ -16,7 +16,7 @@ use std::fmt;
 /// Each workspace member and the only workspace members it may depend on.
 pub const ALLOWED: &[(&str, &[&str])] = &[
     ("winter-platform", &[]),
-    ("winter-cli", &["winter-platform"]),
+    ("winter", &["winter-platform"]),
     ("winter-test-harness", &["winter-platform"]),
     ("winter-dev-sample", &[]),
 ];
@@ -219,7 +219,7 @@ mod tests {
     fn baseline() -> Vec<Value> {
         vec![
             package("winter-platform", vec![registry("clap")]),
-            package("winter-cli", vec![dep("winter-platform")]),
+            package("winter", vec![dep("winter-platform")]),
             package(
                 "winter-test-harness",
                 vec![dep("winter-platform"), registry("serde_json")],
@@ -289,7 +289,7 @@ mod tests {
         let mut git = registry("winter-test-harness");
         git["source"] = json!("git+https://example.invalid/x");
         let meta = with(
-            "winter-cli",
+            "winter",
             vec![dep("winter-platform"), registry("winter-test-harness"), git],
         );
         assert_eq!(check_workspace_boundaries(&meta), Ok(()));
@@ -316,14 +316,14 @@ mod tests {
     #[test]
     fn forbidden_normal_edge() {
         let meta = with(
-            "winter-cli",
+            "winter",
             vec![dep("winter-platform"), dep("winter-test-harness")],
         );
         let v = one(&meta);
         assert_eq!(
             v,
             violation(
-                "winter-cli",
+                "winter",
                 "winter-test-harness",
                 Kind::Normal,
                 None,
@@ -333,7 +333,7 @@ mod tests {
         );
         assert_eq!(
             v.to_string(),
-            "forbidden workspace dependency: winter-cli -> winter-test-harness (normal)"
+            "forbidden workspace dependency: winter -> winter-test-harness (normal)"
         );
     }
 
@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn forbidden_renamed_edge() {
         let meta = with(
-            "winter-cli",
+            "winter",
             vec![
                 dep("winter-platform"),
                 edit(dep("winter-test-harness"), |d| {
@@ -378,7 +378,7 @@ mod tests {
         assert_eq!(
             v,
             violation(
-                "winter-cli",
+                "winter",
                 "winter-test-harness",
                 Kind::Normal,
                 None,
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn forbidden_target_specific_edge() {
         let meta = with(
-            "winter-cli",
+            "winter",
             vec![
                 dep("winter-platform"),
                 edit(dep("winter-dev-sample"), |d| {
@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(
             v,
             violation(
-                "winter-cli",
+                "winter",
                 "winter-dev-sample",
                 Kind::Normal,
                 Some("cfg(windows)"),
@@ -463,7 +463,7 @@ mod tests {
     #[test]
     fn combined_optional_renamed_target_edge_names_every_condition() {
         let meta = with(
-            "winter-cli",
+            "winter",
             vec![
                 dep("winter-platform"),
                 edit(dep("winter-test-harness"), |d| {
@@ -475,14 +475,14 @@ mod tests {
         );
         assert_eq!(
             one(&meta).to_string(),
-            "forbidden workspace dependency: winter-cli -> winter-test-harness (normal, optional, target cfg(windows), alias harness)"
+            "forbidden workspace dependency: winter -> winter-test-harness (normal, optional, target cfg(windows), alias harness)"
         );
     }
 
     #[test]
     fn path_dependency_outside_the_members_is_forbidden() {
         let meta = with(
-            "winter-cli",
+            "winter",
             vec![
                 dep("winter-platform"),
                 edit(dep("winter-platform"), |d| {
@@ -492,21 +492,21 @@ mod tests {
             ],
         );
         let v = one(&meta);
-        assert_eq!(v.from_package, "winter-cli");
+        assert_eq!(v.from_package, "winter");
         assert_eq!(v.to_package, "/ws/crates/stranger");
     }
 
     #[test]
     fn non_normalized_paths_still_resolve_to_members() {
         let meta = with(
-            "winter-cli",
+            "winter",
             vec![edit(dep("winter-platform"), |d| {
                 d["path"] = json!("/ws/crates/cli/../platform/./")
             })],
         );
         assert_eq!(check_workspace_boundaries(&meta), Ok(()));
         let meta = with(
-            "winter-cli",
+            "winter",
             vec![edit(dep("winter-test-harness"), |d| {
                 d["path"] = json!("/ws/crates/cli/../test-harness")
             })],
@@ -517,7 +517,7 @@ mod tests {
     #[test]
     fn unknown_dependency_kind_is_a_violation() {
         let meta = with(
-            "winter-cli",
+            "winter",
             vec![edit(dep("winter-platform"), |d| {
                 d["kind"] = json!("mystery")
             })],
@@ -530,7 +530,7 @@ mod tests {
     #[test]
     fn every_violation_is_reported() {
         let meta = with(
-            "winter-cli",
+            "winter",
             vec![
                 dep("winter-platform"),
                 dep("winter-test-harness"),

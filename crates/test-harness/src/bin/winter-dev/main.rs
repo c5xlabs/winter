@@ -593,11 +593,11 @@ fn build_artifacts(
     meta: &Value,
     cancel: &AtomicBool,
 ) -> Result<Artifacts, String> {
-    let version = package(meta, "winter-cli")?["version"]
+    let version = package(meta, "winter")?["version"]
         .as_str()
         .ok_or("package missing version")?
         .to_owned();
-    let cli = build_one(root, config, meta, "winter-cli", "winter", cancel)?;
+    let cli = build_one(root, config, meta, "winter", "winter", cancel)?;
     let sample = if config == Configuration::Development {
         Some(build_one(
             root,
@@ -632,12 +632,12 @@ fn test(
         if config == Configuration::Development {
             &[
                 "winter-platform",
-                "winter-cli",
+                "winter",
                 "winter-test-harness",
                 "winter-dev-sample",
             ]
         } else {
-            &["winter-platform", "winter-cli", "winter-test-harness"]
+            &["winter-platform", "winter", "winter-test-harness"]
         }
     } else {
         &["winter-test-harness"]
@@ -648,7 +648,7 @@ fn test(
         features(&mut cmd, config, pkg);
         match tier {
             Tier::Unit => {
-                if *pkg == "winter-cli" {
+                if *pkg == "winter" {
                     cmd.args(["--bin", "winter"]);
                 } else if *pkg == "winter-dev-sample" {
                     cmd.args(["--bin", "winter-dev-sample"]);
@@ -1224,7 +1224,7 @@ mod tests {
             &format!("#!/bin/sh\nprintf bad > '{}'\nexit 99\n", marker.display()),
         );
         let meta = metadata(&root(), Configuration::Development, &AtomicBool::new(false)).unwrap();
-        let version = package(&meta, "winter-cli").unwrap()["version"]
+        let version = package(&meta, "winter").unwrap()["version"]
             .as_str()
             .unwrap();
         for (arguments, status, stream, expected) in [
@@ -1363,8 +1363,8 @@ mod tests {
     }
     #[test]
     fn metadata_package_selection_is_unique() {
-        let m = serde_json::json!({"packages":[{"name":"winter-cli","id":"a","version":"42"}]});
-        assert_eq!(package(&m, "winter-cli").unwrap()["version"], "42");
+        let m = serde_json::json!({"packages":[{"name":"winter","id":"a","version":"42"}]});
+        assert_eq!(package(&m, "winter").unwrap()["version"], "42");
         assert!(package(&m, "other").is_err());
         let m = serde_json::json!({"packages":[{"name":"a"},{"name":"a"}]});
         assert!(package(&m, "a").is_err());

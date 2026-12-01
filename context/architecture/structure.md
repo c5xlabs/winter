@@ -8,7 +8,7 @@ dev architecture` runs it.
 | Package               | Target                                                 | Responsibility                                                                                                                                                               | May depend on     |
 | --------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
 | `winter-platform`     | library                                                | Commands, replies, version resolution, cached-component preparation, capture derivation, process, configuration-file, legacy-lookup and legacy-setup ports, launch contracts | nothing           |
-| `winter-cli`          | binary `winter`                                        | Composition root: routing, host-input capture per route, the build-time target, streams and exit codes                                                                       | `winter-platform` |
+| `winter`              | binary `winter`                                        | Composition root: routing, host-input capture per route, the build-time target, streams and exit codes                                                                       | `winter-platform` |
 | `winter-test-harness` | library, `winter-dev` driver, `winter-process-fixture` | Shared fixtures, the architecture checker, the driver                                                                                                                        | `winter-platform` |
 | `winter-dev-sample`   | binary                                                 | Development-only sample executable                                                                                                                                           | nothing           |
 
@@ -123,7 +123,7 @@ launcher then ends by that signal, provided the reply was written.
 ## Wiring and configurations
 
 - `winter-platform` is declared once, in `[workspace.dependencies]`.
-- The `dev-sample` feature chains from `winter-cli` and `winter-test-harness` to `winter-platform`.
+- The `dev-sample` feature chains from `winter` and `winter-test-harness` to `winter-platform`.
 - Production builds omit the feature and contain no sample. Development builds enable it. The driver builds both under
   `target/verification/<configuration>`.
 
@@ -134,8 +134,8 @@ launcher then ends by that signal, provided the reply was written.
 - `cli.rs::classify` is the one parser. It discards argv[0] and leaves each route's tail unread; the raw `sample` tail
   never reaches clap.
 - `crates/cli/build.rs` exports the compile target, which `main.rs` injects into dispatch.
-- `CliIdentity.version` comes from `winter-cli`'s `CARGO_PKG_VERSION`. It never comes from platform metadata, argv[0] or
-  the working directory.
+- `CliIdentity.version` comes from `winter`'s `CARGO_PKG_VERSION`. It never comes from platform metadata, argv[0] or the
+  working directory.
 
 ## Shared rules realized here
 
