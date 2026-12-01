@@ -10,6 +10,16 @@ line-length = 120
 tables = false
 code-blocks = false
 
+# Release sections repeat their subheadings.
+[MD024]
+siblings-only = true
+
+# The collapsed commit list of a CHANGELOG.md release section.
+[MD033]
+allowed-elements = ["details", "summary"]
+
 # A change note's body has no title.
 [per-file-ignores]
 "changes/**" = ["MD041"]
+# `cargo dev notes cut` writes each commit subject on one line; dprint wraps the rest.
+"CHANGELOG.md" = ["MD013"]

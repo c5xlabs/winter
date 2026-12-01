@@ -1,8 +1,12 @@
-//! `cargo dev notes check`: validates the change notes under `changes/`.
+//! The change notes under `changes/`: `cargo dev notes check` validates them and `cargo dev notes
+//! cut` assembles them into a release.
 //!
 //! The note format is documented for contributors in `changes/README.md`.
 
-use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
+mod cut;
+pub use cut::cut;
+
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -90,17 +94,22 @@ fn entries(root: &Path, dir: &str, report: &mut Report) -> Vec<Entry> {
 }
 
 fn failures(root: &Path) -> Vec<Failure> {
+    failures_except(root, None)
+}
+
+/// Every failure, not asking for the `CHANGELOG.md` section of the release `cutting`.
+fn failures_except(root: &Path, cutting: Option<&str>) -> Vec<Failure> {
     let mut report = Report::default();
     match fs::symlink_metadata(root.join(NOTES)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return report.0,
         Err(e) => report.add(NOTES, format!("cannot read the directory: {e}")),
         Ok(m) if !m.is_dir() => report.add(NOTES, "not a directory"),
-        Ok(_) => walk(root, &mut report),
+        Ok(_) => walk(root, cutting, &mut report),
     }
     report.0
 }
 
-fn walk(root: &Path, report: &mut Report) {
+fn walk(root: &Path, cutting: Option<&str>, report: &mut Report) {
     let mut ids = BTreeMap::new();
     let mut released = Vec::new();
     for entry in entries(root, NOTES, report) {
@@ -108,7 +117,7 @@ fn walk(root: &Path, report: &mut Report) {
             for note in entries(root, &entry.path, report) {
                 check_file(root, &note, &mut ids, report);
             }
-            if entry.name != UNRELEASED {
+            if entry.name != UNRELEASED && Some(entry.name.as_str()) != cutting {
                 released.push(entry);
             }
         } else if entry.kind.is_dir() {
@@ -269,6 +278,7 @@ fn note_rules(text: &str) -> Vec<String> {
             "HTML heading `<{tag}>` is not allowed; the only heading is one `## {UPGRADE}`"
         ));
     }
+    rules.extend(copy_rules(body));
     let body = Body::parse(body);
     if !body.description {
         rules.push("empty body".into());
@@ -359,6 +369,66 @@ fn html_headings(markdown: &str) -> Vec<String> {
             matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6").then(|| name.to_owned())
         })
         .collect()
+}
+
+/// The rules that keep a body valid once `cut` copies it into `CHANGELOG.md`, as a list item
+/// beside the other notes.
+fn copy_rules(markdown: &str) -> Vec<String> {
+    let mut rules = Vec::new();
+    let parser = Parser::new(markdown);
+    let mut definitions: Vec<_> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(label, _)| label.to_owned())
+        .collect();
+    definitions.sort();
+    for label in definitions {
+        rules.push(format!(
+            "link reference definition `[{label}]` is not allowed; write the link inline"
+        ));
+    }
+    let mut first = true;
+    for event in parser {
+        match &event {
+            Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) | Event::Html(_) => {
+                continue;
+            }
+            Event::Start(Tag::List(_)) if first => {
+                rules.push("the body must not open with a list".into());
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
+                rules.push("indented code block is not allowed; fence it".into());
+            }
+            Event::Start(
+                Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                }
+                | Tag::Image {
+                    link_type,
+                    dest_url,
+                    ..
+                },
+            ) if *link_type != LinkType::Email && !has_scheme(dest_url) => {
+                rules.push(format!(
+                    "relative link `{dest_url}` is not allowed; use a full URL"
+                ));
+            }
+            _ => (),
+        }
+        first = false;
+    }
+    rules
+}
+
+fn has_scheme(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    })
 }
 
 struct Body {
@@ -629,6 +699,37 @@ mod tests {
             &note("kind: removed", "Text.\n\n## Upgrade"),
             "empty `## Upgrade` section",
         );
+    }
+
+    #[test]
+    fn bodies_that_would_break_the_changelog_are_rejected() {
+        for (body, rule) in [
+            ("- one\n- two", "must not open with a list"),
+            ("1. one", "must not open with a list"),
+            ("<!-- c -->\n\n- one", "must not open with a list"),
+            ("Text.\n\n    indented", "indented code block"),
+            ("See [it](../README.md).", "relative link `../README.md`"),
+            ("See [it](#installing).", "relative link `#installing`"),
+            ("See ![it](a.png).", "relative link `a.png`"),
+            (
+                "Text.\n\n[g]: https://example.invalid",
+                "link reference definition `[g]`",
+            ),
+        ] {
+            rejected(&note("kind: added", body), rule);
+        }
+        for body in [
+            "Text:\n\n- one\n- two",
+            "```sh\nx\n```",
+            "See [it](https://example.invalid/a), <https://example.invalid>, <a@example.invalid>.",
+            "Text.\n\n## Upgrade\n\n1. one\n2. two",
+        ] {
+            assert_eq!(
+                note_rules(&note("kind: added", body)),
+                Vec::<String>::new(),
+                "{body:?}"
+            );
+        }
     }
 
     #[test]

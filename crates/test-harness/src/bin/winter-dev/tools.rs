@@ -178,7 +178,7 @@ pub fn dprint(root: &Path, tool: &Path, mode: &str) -> Command {
 }
 
 /// Adds setup guidance when dprint failed to resolve a plugin.
-pub fn explain_dprint(result: Result<(), String>) -> Result<(), String> {
+pub fn explain_dprint<T>(result: Result<T, String>) -> Result<T, String> {
     result.map_err(|e| {
         if e.contains("Error resolving plugin") {
             format!("{e}\ndprint plugin cache is incomplete; {SETUP}")

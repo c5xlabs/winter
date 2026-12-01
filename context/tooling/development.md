@@ -38,6 +38,7 @@ cargo dev format --write
 cargo dev lint
 cargo dev architecture
 cargo dev notes check
+cargo dev notes cut X.Y.Z
 cargo dev run -- --help
 cargo dev sample -- inspect
 ./scripts/winter-cli --version
@@ -71,6 +72,12 @@ unrelated tools on `PATH` cannot change the result. After bootstrap `cargo dev c
 `notes-check` (`cargo dev notes check`) validates every file under `changes/` against
 [the change note format](../../changes/README.md), and that each released directory has its `CHANGELOG.md` section. Each
 failure is one `notes: <path>: <rule>` line.
+
+`cargo dev notes cut X.Y.Z` writes a release's notes. It is not part of `check`. It moves every note in
+`changes/unreleased/` into `changes/X.Y.Z/` and writes the `## X.Y.Z` section of `CHANGELOG.md` from all the notes
+there, with the commits through `HEAD` since the newest `v` tag of an earlier stable version, so fetch tags first.
+Running it again regenerates only that section, discarding hand edits to it; correct a note's body instead. It exits 1,
+writing nothing, when `X.Y.Z` is not a stable version or the notes fail validation. It makes no commit and no tag.
 
 Focused `cargo dev test <tier> --configuration <c> --filter TEXT` remains the quick feedback loop: it runs one tier and
 reuses the same build artifacts as the full gate.
