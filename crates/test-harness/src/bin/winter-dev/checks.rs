@@ -4,7 +4,7 @@
 use super::tools::{self, Tool};
 use super::{
     Configuration, Tier, build, cargo, cargo_plain, checked, features, metadata_bytes, notes,
-    notices, test,
+    notices, release, test,
 };
 use std::path::Path;
 use std::process::Command;
@@ -18,6 +18,7 @@ pub enum Slice {
     Architecture,
     Notes,
     Notices,
+    Dist,
     Build,
     Test,
 }
@@ -35,13 +36,18 @@ pub enum Op {
     ArchitectureAllowlist,
     NotesCheck,
     NoticesCheck,
+    DistGenerateCheck,
     Build(Configuration),
     Test(Tier, Configuration),
 }
 
 const BOTH: [Configuration; 2] = [Configuration::Production, Configuration::Development];
 const TIERS: [Tier; 3] = [Tier::Unit, Tier::Component, Tier::Service];
-const SCRIPTS: [&str; 2] = ["scripts/bootstrap-dev.sh", "scripts/winter-cli"];
+const SCRIPTS: [&str; 3] = [
+    "scripts/bootstrap-dev.sh",
+    "scripts/release-check.sh",
+    "scripts/winter-cli",
+];
 
 fn config_name(c: Configuration) -> &'static str {
     match c {
@@ -72,6 +78,7 @@ impl Op {
             Op::ArchitectureAllowlist => "architecture-allowlist".into(),
             Op::NotesCheck => "notes-check".into(),
             Op::NoticesCheck => "notices-check".into(),
+            Op::DistGenerateCheck => "dist-generate-check".into(),
             Op::Build(c) => format!("build-{}", config_name(c)),
             Op::Test(t, c) => format!(
                 "test-{}-{}",
@@ -98,6 +105,7 @@ pub fn slice(which: Slice) -> Vec<Op> {
         Slice::Architecture => vec![Op::ArchitectureSelfTest, Op::ArchitectureAllowlist],
         Slice::Notes => vec![Op::NotesCheck],
         Slice::Notices => vec![Op::NoticesCheck],
+        Slice::Dist => vec![Op::DistGenerateCheck],
         Slice::Build => BOTH.into_iter().map(Op::Build).collect(),
         Slice::Test => TIERS
             .into_iter()
@@ -114,6 +122,7 @@ pub fn all() -> Vec<Op> {
         Slice::Architecture,
         Slice::Notes,
         Slice::Notices,
+        Slice::Dist,
         Slice::Build,
         Slice::Test,
     ]
@@ -179,6 +188,7 @@ pub fn execute(root: &Path, op: Op, cancel: &AtomicBool) -> Result<(), String> {
         Op::ArchitectureAllowlist => architecture_allowlist(root, cancel),
         Op::NotesCheck => notes::check(root),
         Op::NoticesCheck => notices::check(root, cancel),
+        Op::DistGenerateCheck => release::generate_check(root, cancel),
         Op::Build(c) => build(root, c, cancel).map(|_| ()),
         Op::Test(t, c) => test(root, t, c, None, cancel),
     }
@@ -289,6 +299,7 @@ mod tests {
             Slice::Architecture,
             Slice::Notes,
             Slice::Notices,
+            Slice::Dist,
             Slice::Build,
             Slice::Test,
         ] {
@@ -310,11 +321,13 @@ mod tests {
                 "rumdl",
                 "actionlint",
                 "bash-syntax-bootstrap",
+                "bash-syntax-release-check",
                 "bash-syntax-winter-cli",
                 "architecture-self-test",
                 "architecture-allowlist",
                 "notes-check",
                 "notices-check",
+                "dist-generate-check",
                 "build-production",
                 "build-development",
                 "test-unit-production",

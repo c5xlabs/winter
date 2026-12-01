@@ -1,0 +1,26 @@
+name: release-check-plan
+
+# Called by the generated release.yml as its plan job. Reads the repository only and holds no credential beyond the workflow token.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  release-check-plan:
+    name: release-check-plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # The checks read tags and history (promotion diffs a candidate against the tag).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: ./scripts/release-check.sh "$TAG"
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

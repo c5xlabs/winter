@@ -9,7 +9,7 @@
   "shfmt": {
     "associations": ["**/*.sh", "scripts/winter-cli"]
   },
-  "excludes": ["target/**", ".tools/**", "THIRD-PARTY-NOTICES.md"],
+  "excludes": ["target/**", ".tools/**", "THIRD-PARTY-NOTICES.md", ".github/workflows/release.yml"],
   "plugins": [
     "https://plugins.dprint.dev/markdown-0.29.0.wasm",
     "https://plugins.dprint.dev/json-0.26.0.wasm",

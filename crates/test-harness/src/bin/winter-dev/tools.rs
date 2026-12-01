@@ -23,12 +23,14 @@ pub struct Pins {
     pub rumdl: String,
     pub actionlint: String,
     pub cargo_about: String,
+    pub cargo_dist: String,
 }
 
-/// Mirrors `bootstrap-dev.sh`: only `^[A-Z_]+=\S+$` lines, exactly the four known keys,
+/// Mirrors `bootstrap-dev.sh`: only `^[A-Z_]+=\S+$` lines, exactly the five known keys,
 /// no duplicates, no expansion.
 pub fn parse_pins(text: &str) -> Result<Pins, String> {
-    let (mut dprint, mut rumdl, mut actionlint, mut cargo_about) = (None, None, None, None);
+    let (mut dprint, mut rumdl, mut actionlint, mut cargo_about, mut cargo_dist) =
+        (None, None, None, None, None);
     for line in text.lines() {
         let valid = line.split_once('=').is_some_and(|(k, v)| {
             !k.is_empty()
@@ -45,6 +47,7 @@ pub fn parse_pins(text: &str) -> Result<Pins, String> {
             "RUMDL_VERSION" => &mut rumdl,
             "ACTIONLINT_VERSION" => &mut actionlint,
             "CARGO_ABOUT_VERSION" => &mut cargo_about,
+            "CARGO_DIST_VERSION" => &mut cargo_dist,
             _ => return Err(format!("{PIN_FILE}: unknown key: {line}")),
         };
         if slot.is_some() {
@@ -58,6 +61,7 @@ pub fn parse_pins(text: &str) -> Result<Pins, String> {
         rumdl: need(rumdl, "RUMDL_VERSION")?,
         actionlint: need(actionlint, "ACTIONLINT_VERSION")?,
         cargo_about: need(cargo_about, "CARGO_ABOUT_VERSION")?,
+        cargo_dist: need(cargo_dist, "CARGO_DIST_VERSION")?,
     })
 }
 
@@ -67,6 +71,7 @@ pub enum Tool {
     Rumdl,
     Actionlint,
     CargoAbout,
+    Dist,
 }
 impl Tool {
     pub fn bin(self) -> &'static str {
@@ -75,6 +80,7 @@ impl Tool {
             Tool::Rumdl => "rumdl",
             Tool::Actionlint => "actionlint",
             Tool::CargoAbout => "cargo-about",
+            Tool::Dist => "dist",
         }
     }
     fn pin(self, pins: &Pins) -> &str {
@@ -83,6 +89,7 @@ impl Tool {
             Tool::Rumdl => &pins.rumdl,
             Tool::Actionlint => &pins.actionlint,
             Tool::CargoAbout => &pins.cargo_about,
+            Tool::Dist => &pins.cargo_dist,
         }
     }
     fn probe(self) -> &'static str {
@@ -91,11 +98,13 @@ impl Tool {
             _ => "--version",
         }
     }
-    // dprint, rumdl and cargo-about print `<name> <version>`; actionlint prints the bare version first.
+    // dprint, rumdl and cargo-about print `<name> <version>`; actionlint prints the bare version first;
+    // the `dist` executable prints `cargo-dist <version>`.
     fn matches(self, output: &str, pin: &str) -> bool {
         let first = output.lines().next().unwrap_or("").trim();
         match self {
             Tool::Actionlint => first == pin,
+            Tool::Dist => first == format!("cargo-dist {pin}"),
             _ => first == format!("{} {pin}", self.bin()),
         }
     }
@@ -196,6 +205,16 @@ pub fn cargo_about(root: &Path, tool: &Path) -> Command {
     cmd
 }
 
+/// A `dist` command that cannot reach the network or install a toolchain.
+pub fn dist(root: &Path, tool: &Path) -> Command {
+    let mut cmd = Command::new(tool);
+    cmd.current_dir(root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("RUSTUP_AUTO_INSTALL", "0");
+    close_network(&mut cmd);
+    cmd
+}
+
 /// Adds setup guidance when dprint failed to resolve a plugin.
 pub fn explain_dprint<T>(result: Result<T, String>) -> Result<T, String> {
     result.map_err(|e| {
@@ -213,7 +232,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    pub const GOOD: &str = "DPRINT_VERSION=0.64.3\nRUMDL_VERSION=0.3.2\nACTIONLINT_VERSION=1.7.12\nCARGO_ABOUT_VERSION=0.8.4\n";
+    pub const GOOD: &str = "DPRINT_VERSION=0.64.3\nRUMDL_VERSION=0.3.2\nACTIONLINT_VERSION=1.7.12\nCARGO_ABOUT_VERSION=0.8.4\nCARGO_DIST_VERSION=0.33.1\n";
 
     pub fn script(path: &Path, body: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -233,6 +252,7 @@ mod tests {
         assert_eq!(pins.rumdl, "0.3.2");
         assert_eq!(pins.actionlint, "1.7.12");
         assert_eq!(pins.cargo_about, "0.8.4");
+        assert_eq!(pins.cargo_dist, "0.33.1");
         // No trailing newline is accepted too.
         assert!(parse_pins(GOOD.trim_end()).is_ok());
     }
@@ -254,6 +274,14 @@ mod tests {
             (
                 "DPRINT_VERSION=1\nRUMDL_VERSION=1\nACTIONLINT_VERSION=1\n",
                 "missing key: CARGO_ABOUT_VERSION",
+            ),
+            (
+                "DPRINT_VERSION=1\nRUMDL_VERSION=1\nACTIONLINT_VERSION=1\nCARGO_ABOUT_VERSION=1\n",
+                "missing key: CARGO_DIST_VERSION",
+            ),
+            (
+                "CARGO_DIST_VERSION=1\nCARGO_DIST_VERSION=2\n",
+                "duplicate key: CARGO_DIST_VERSION=2",
             ),
         ] {
             let e = parse_pins(text).unwrap_err();
@@ -306,6 +334,40 @@ mod tests {
     }
 
     #[test]
+    fn dist_is_preflighted_by_its_cargo_dist_banner() {
+        let dir = fixture();
+        let cancel = AtomicBool::new(false);
+        let path = tool_path(dir.path(), Tool::Dist);
+        assert!(path.ends_with(".tools/bin/dist"));
+        let e = preflight(dir.path(), Tool::Dist, &cancel).unwrap_err();
+        assert!(e.contains("dist 0.33.1") && e.contains("not found"), "{e}");
+        script(&path, "echo 'dist 0.33.1'");
+        let e = preflight(dir.path(), Tool::Dist, &cancel).unwrap_err();
+        assert!(e.contains("found `dist 0.33.1`"), "{e}");
+        script(&path, "echo 'cargo-dist 0.34.0'");
+        assert!(preflight(dir.path(), Tool::Dist, &cancel).is_err());
+        script(&path, "echo 'cargo-dist 0.33.1'");
+        assert_eq!(preflight(dir.path(), Tool::Dist, &cancel).unwrap(), path);
+    }
+
+    #[test]
+    fn dist_command_is_offline() {
+        let cmd = dist(Path::new("/"), Path::new("/x/dist"));
+        let env: Vec<_> = cmd.get_envs().collect();
+        for (key, value) in [
+            ("CARGO_NET_OFFLINE", "true"),
+            ("RUSTUP_AUTO_INSTALL", "0"),
+            ("HTTPS_PROXY", CLOSED_PROXY),
+        ] {
+            assert!(
+                env.iter()
+                    .any(|(k, v)| *k == key && *v == Some(value.as_ref())),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
     fn probe_only_invokes_version_and_installs_nothing() {
         let dir = fixture();
         let marker = dir.path().join("marker");
@@ -314,6 +376,7 @@ mod tests {
             (Tool::Rumdl, "rumdl 0.3.2", "--version"),
             (Tool::Actionlint, "1.7.12", "-version"),
             (Tool::CargoAbout, "cargo-about 0.8.4", "--version"),
+            (Tool::Dist, "cargo-dist 0.33.1", "--version"),
         ] {
             script(
                 &tool_path(dir.path(), tool),
@@ -327,14 +390,17 @@ mod tests {
         }
         assert_eq!(
             fs::read_to_string(&marker).unwrap(),
-            "--version\n--version\n-version\n--version\n"
+            "--version\n--version\n-version\n--version\n--version\n"
         );
         let mut files: Vec<_> = fs::read_dir(dir.path().join(".tools/bin"))
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
         files.sort();
-        assert_eq!(files, ["actionlint", "cargo-about", "dprint", "rumdl"]);
+        assert_eq!(
+            files,
+            ["actionlint", "cargo-about", "dist", "dprint", "rumdl"]
+        );
     }
 
     #[test]
