@@ -208,7 +208,8 @@ status` is clean at the end.
 ## CI exercise
 
 1. Push the branch. With `gh run list --branch <branch>` and `gh run view <id>`, all four matrix jobs succeed, and each
-   log shows bootstrap followed by the same `winter-dev: [i/N] ...` operation sequence.
+   log shows bootstrap followed by the same `winter-dev: [i/N] ...` operation sequence. On a pull request the
+   `notes-owed` job also runs and succeeds when nothing is owed.
 2. Read `.github/workflows/check.yml`: no secrets, release or tag triggers, or publish steps, and the job token is
    `contents: read`.
 3. Push one commit with a single injected rustfmt violation to a throwaway branch, never the feature branch. Each job

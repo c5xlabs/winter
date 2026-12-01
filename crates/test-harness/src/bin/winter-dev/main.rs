@@ -47,6 +47,7 @@ enum Task {
     Architecture,
     NotesCheck,
     NotesCut(String),
+    NotesOwed { base: OsString, head: OsString },
 }
 
 fn parse(args: &[OsString]) -> Result<Task, &'static str> {
@@ -86,7 +87,11 @@ fn parse(args: &[OsString]) -> Result<Task, &'static str> {
             [verb, version] if verb == "cut" => {
                 Ok(Task::NotesCut(version.to_string_lossy().into_owned()))
             }
-            _ => Err("expected notes check or notes cut X.Y.Z"),
+            [verb, base, head] if verb == "owed" => Ok(Task::NotesOwed {
+                base: base.clone(),
+                head: head.clone(),
+            }),
+            _ => Err("expected notes check, notes cut X.Y.Z, or notes owed <base> <head>"),
         };
     }
     if args.first().is_some_and(|x| x == "format") {
@@ -741,6 +746,16 @@ fn main() {
         Task::Architecture => verb(&root, checks::Slice::Architecture, &cancel),
         Task::NotesCheck => verb(&root, checks::Slice::Notes, &cancel),
         Task::NotesCut(version) => notes::cut(&root, &version, &cancel),
+        // Not a gate operation: it judges a range, which only a pull request has.
+        Task::NotesOwed { base, head } => {
+            notes::owed(&root, &base, &head, &cancel).map(|failures| {
+                if !failures.is_empty() {
+                    // Each line is the command's own report, without the driver prefix.
+                    eprintln!("{}", failures.join("\n"));
+                    std::process::exit(1);
+                }
+            })
+        }
         Task::Format { write: false } => verb(&root, checks::Slice::Format, &cancel),
         Task::Format { write: true } => checks::run_ops(&checks::format_write(), &cancel, |op| {
             checks::execute(&root, op, &cancel)

@@ -3,6 +3,19 @@
 A change a user would notice carries a change note, committed in the same pull request. `cargo dev notes check`, part of
 `cargo dev check`, validates every file here.
 
+## When a note is owed
+
+Every pull request runs `cargo dev notes owed <base> <head>` over its commits:
+
+- A `feat`, `fix`, or `perf` commit owes at least one note added in the range, unless it carries the trailer
+  `Change-Note: none`. Git reads a trailer only from the message's last paragraph, so keep it with the other trailers.
+- A commit marked breaking, by `type!:` or a `BREAKING CHANGE:` footer, owes an added note with `breaking: true`.
+  `Change-Note: none` does not waive it.
+- Changing a [released note](#released-notes) beyond its body fails.
+
+"Added" means an id that the merge base of `<base>` and `<head>` does not have and `<head>` does. One note satisfies
+every commit of the range that owes one.
+
 ## Where a note goes
 
 Write a new note as `unreleased/<id>.md`, creating the directory if it is absent. It exists only while it holds a note.

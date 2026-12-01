@@ -12,6 +12,7 @@ Run every command from the checkout root after `./scripts/bootstrap-dev.sh`. The
 | `winter:lint`           | `cargo dev lint`                                      | Clippy (both configurations), rumdl, actionlint, per-script `bash -n`. |
 | `winter:architecture`   | `cargo dev architecture`                              | Dependency allowlist and its self-tests.                               |
 | `winter:notes-check`    | `cargo dev notes check`                               | Change notes and released `CHANGELOG.md` sections.                     |
+| `winter:notes-owed`     | `cargo dev notes owed origin/master HEAD`             | Change notes the branch's commits owe; not part of `winter:check`.     |
 | `winter:build`          | `cargo dev build --configuration production`          | Build the production CLI.                                              |
 | `winter:unit-test`      | `cargo dev test unit --configuration production`      | Unit and library doctests.                                             |
 | `winter:component-test` | `cargo dev test component --configuration production` | In-process facade.                                                     |
@@ -43,8 +44,8 @@ names the right operation. See [the gate exercise](./exercises.md#gate-exercise)
 
 ### `winter:manual-ci`
 
-CI after the branch is pushed. Setup: pushed branch and `gh`. Success: all four matrix jobs are green. See
-[the CI exercise](./exercises.md#ci-exercise).
+CI after the branch is pushed. Setup: pushed branch and `gh`. Success: all four matrix jobs are green, and on a pull
+request `notes-owed` too. See [the CI exercise](./exercises.md#ci-exercise).
 
 ### `winter:manual-context-eval`
 
