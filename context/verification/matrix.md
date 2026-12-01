@@ -5,19 +5,19 @@ Run every command from the checkout root after `./scripts/bootstrap-dev.sh`. The
 
 ## Commands
 
-| ID                      | Command                                               | Scope                                                                  |
-| ----------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------- |
-| `winter:check`          | `cargo dev check`                                     | Every gate below, notices freshness, build and tests.                  |
-| `winter:format-check`   | `cargo dev format`                                    | rustfmt, dprint (Markdown, JSON, TOML, workflow YAML, both scripts).   |
-| `winter:lint`           | `cargo dev lint`                                      | Clippy (both configurations), rumdl, actionlint, per-script `bash -n`. |
-| `winter:architecture`   | `cargo dev architecture`                              | Dependency allowlist and its self-tests.                               |
-| `winter:notes-check`    | `cargo dev notes check`                               | Change notes and released `CHANGELOG.md` sections.                     |
-| `winter:notes-owed`     | `cargo dev notes owed origin/master HEAD`             | Change notes the branch's commits owe; not part of `winter:check`.     |
-| `winter:build`          | `cargo dev build --configuration production`          | Build the production CLI.                                              |
-| `winter:unit-test`      | `cargo dev test unit --configuration production`      | Unit and library doctests.                                             |
-| `winter:component-test` | `cargo dev test component --configuration production` | In-process facade.                                                     |
-| `winter:service-test`   | `cargo dev test service --configuration production`   | Built executable and isolated runtime.                                 |
-| `winter:sample-test`    | `cargo dev test service --configuration development`  | Built development CLI and sample.                                      |
+| ID                      | Command                                               | Scope                                                                     |
+| ----------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------- |
+| `winter:check`          | `cargo dev check`                                     | Every gate below, notices and generated-workflow freshness, build, tests. |
+| `winter:format-check`   | `cargo dev format`                                    | rustfmt, dprint (Markdown, JSON, TOML, workflow YAML, scripts).           |
+| `winter:lint`           | `cargo dev lint`                                      | Clippy (both configurations), rumdl, actionlint, per-script `bash -n`.    |
+| `winter:architecture`   | `cargo dev architecture`                              | Dependency allowlist and its self-tests.                                  |
+| `winter:notes-check`    | `cargo dev notes check`                               | Change notes and released `CHANGELOG.md` sections.                        |
+| `winter:notes-owed`     | `cargo dev notes owed origin/master HEAD`             | Change notes the branch's commits owe; not part of `winter:check`.        |
+| `winter:build`          | `cargo dev build --configuration production`          | Build the production CLI.                                                 |
+| `winter:unit-test`      | `cargo dev test unit --configuration production`      | Unit and library doctests.                                                |
+| `winter:component-test` | `cargo dev test component --configuration production` | In-process facade.                                                        |
+| `winter:service-test`   | `cargo dev test service --configuration production`   | Built executable and isolated runtime.                                    |
+| `winter:sample-test`    | `cargo dev test service --configuration development`  | Built development CLI and sample.                                         |
 
 Code gated by `dev-sample` is also run in the matching tier with `--configuration development`. `winter:check` runs both
 configurations. To run one dispatch subject alone, see [Dispatch tests](../standards/testing.md#dispatch-tests).

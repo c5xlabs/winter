@@ -185,6 +185,37 @@ fn clean(fixture: &RuntimeFixture) {
     }
 }
 
+/// Every build of the executable carries a valid signature and promises macOS 15.0 or later.
+#[cfg(target_os = "macos")]
+#[test]
+fn executable_is_signed_and_targets_macos_15() {
+    let cli = inputs().cli;
+    let signature = std::process::Command::new("codesign")
+        .arg("-v")
+        .arg(&cli)
+        .output()
+        .expect("codesign runs");
+    assert!(
+        signature.status.success(),
+        "codesign -v failed: {}",
+        String::from_utf8_lossy(&signature.stderr)
+    );
+    let load_commands = std::process::Command::new("otool")
+        .arg("-l")
+        .arg(&cli)
+        .output()
+        .expect("otool runs");
+    let text = String::from_utf8_lossy(&load_commands.stdout);
+    let minos: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("minos "))
+        .collect();
+    assert!(
+        !minos.is_empty() && minos.iter().all(|value| *value == "15.0"),
+        "unexpected minos: {minos:?}"
+    );
+}
+
 #[test]
 fn executable_help_and_version() {
     let input = inputs();

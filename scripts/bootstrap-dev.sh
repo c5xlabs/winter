@@ -12,7 +12,7 @@ die() {
 }
 
 # 2. Prerequisites (see context/tooling/development.md).
-for tool in rustup cc curl tar; do
+for tool in rustup cc curl tar xz; do
 	command -v "$tool" >/dev/null 2>&1 || die "missing prerequisite '$tool'; see context/tooling/development.md"
 done
 if command -v sha256sum >/dev/null 2>&1; then
@@ -24,19 +24,19 @@ else
 fi
 
 # 3. Pins: parsed, never sourced.
-DPRINT_VERSION="" RUMDL_VERSION="" ACTIONLINT_VERSION="" CARGO_ABOUT_VERSION=""
+DPRINT_VERSION="" RUMDL_VERSION="" ACTIONLINT_VERSION="" CARGO_ABOUT_VERSION="" CARGO_DIST_VERSION=""
 while IFS= read -r line || [[ -n "$line" ]]; do
 	[[ "$line" =~ ^[A-Z_]+=[^[:space:]]+$ ]] || die "dev-tools.env: invalid line: $line"
 	key="${line%%=*}"
 	value="${line#*=}"
 	case "$key" in
-	DPRINT_VERSION | RUMDL_VERSION | ACTIONLINT_VERSION | CARGO_ABOUT_VERSION) ;;
+	DPRINT_VERSION | RUMDL_VERSION | ACTIONLINT_VERSION | CARGO_ABOUT_VERSION | CARGO_DIST_VERSION) ;;
 	*) die "dev-tools.env: unknown key: $line" ;;
 	esac
 	[[ -z "${!key}" ]] || die "dev-tools.env: duplicate key: $line"
 	printf -v "$key" '%s' "$value"
 done <dev-tools.env
-for key in DPRINT_VERSION RUMDL_VERSION ACTIONLINT_VERSION CARGO_ABOUT_VERSION; do
+for key in DPRINT_VERSION RUMDL_VERSION ACTIONLINT_VERSION CARGO_ABOUT_VERSION CARGO_DIST_VERSION; do
 	[[ -n "${!key}" ]] || die "dev-tools.env: missing key: $key"
 done
 
@@ -128,6 +128,37 @@ else
 	echo "installed cargo-about $CARGO_ABOUT_VERSION (checksum verified)"
 fi
 
-# 9. Warm the dprint plugin cache.
+# 9. cargo-dist, verified against the release checksum. Linux uses the static musl build.
+if [[ "$("$tools/bin/dist" --version 2>/dev/null || true)" == "cargo-dist $CARGO_DIST_VERSION" ]]; then
+	echo "reusing cargo-dist $CARGO_DIST_VERSION"
+else
+	case "$(uname -s)" in
+	Linux) os=unknown-linux-musl ;;
+	Darwin) os=apple-darwin ;;
+	*) die "unsupported OS for cargo-dist: $(uname -s)" ;;
+	esac
+	case "$(uname -m)" in
+	x86_64 | amd64) arch=x86_64 ;;
+	arm64 | aarch64) arch=aarch64 ;;
+	*) die "unsupported architecture for cargo-dist: $(uname -m)" ;;
+	esac
+	release="cargo-dist-${arch}-${os}"
+	archive="$release.tar.xz"
+	base="https://github.com/axodotdev/cargo-dist/releases/download/v${CARGO_DIST_VERSION}"
+	(
+		cd "$work"
+		curl -fsSL -o "$archive" "$base/$archive"
+		curl -fsSL -o "$archive.sha256" "$base/$archive.sha256"
+		# The published checksum names the archive with a binary-mode marker, which both checkers accept.
+		"${sha_check[@]}" "$archive.sha256" || die "checksum mismatch for $archive"
+		tar -xJf "$archive" "$release/dist"
+	)
+	install -m 0755 "$work/$release/dist" "$tools/bin/dist"
+	[[ "$("$tools/bin/dist" --version)" == "cargo-dist $CARGO_DIST_VERSION" ]] ||
+		die "installed cargo-dist does not report $CARGO_DIST_VERSION"
+	echo "installed cargo-dist $CARGO_DIST_VERSION (checksum verified)"
+fi
+
+# 10. Warm the dprint plugin cache.
 "$tools/bin/dprint" output-resolved-config >/dev/null
 echo "bootstrap complete"

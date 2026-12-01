@@ -1,2 +1,6 @@
 [alias]
 dev = "run --locked --offline -p winter-test-harness --bin winter-dev --"
+
+[env]
+# The oldest macOS the release archives support; forced so an ambient value cannot lower it.
+MACOSX_DEPLOYMENT_TARGET = { value = "15.0", force = true }

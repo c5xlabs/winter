@@ -347,18 +347,7 @@ mod tests {
             self.dir.path().join("repo")
         }
         fn command(&self) -> Command {
-            let mut cmd = Command::new("git");
-            cmd.current_dir(self.repo())
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env("HOME", self.dir.path())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "Fixture")
-                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Fixture")
-                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid");
-            cmd
+            crate::tests::isolated_git(&self.repo(), self.dir.path())
         }
         fn git(&self, args: &[&str]) -> String {
             let mut cmd = self.command();

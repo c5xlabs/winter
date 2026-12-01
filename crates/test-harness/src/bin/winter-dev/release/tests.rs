@@ -1,0 +1,685 @@
+//! Tests of the release tooling the driver gates: `scripts/release-check.sh` against fixture
+//! repositories, the pinned `dist` against this checkout, and the workflow files' structure.
+
+use super::*;
+use crate::tests::{isolated, isolated_git, scratch};
+use std::fs;
+use std::path::PathBuf;
+use winter_test_harness::write_script;
+use yaml_rust2::{Yaml, YamlLoader};
+
+const CANDIDATE: &str = "v0.1.0-rc.1";
+const STABLE: &str = "v0.1.0";
+
+const JOBS: &str = r#"[dist]
+plan-jobs = ["./release-check-plan"]
+publish-jobs = ["./release-check", "./release-smoke", "./release-formula"]
+post-announce-jobs = ["./release-verify", "./release-body"]
+"#;
+
+fn manifest(version: &str, extra: &str) -> String {
+    format!(
+        "[workspace]\nmembers = [\"crates/cli\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"{version}\"\nedition = \"2024\"\n{extra}"
+    )
+}
+
+fn lockfile(version: &str, registry: &str) -> String {
+    format!(
+        "version = 4\n\n[[package]]\nname = \"winter\"\nversion = \"{version}\"\n\n[[package]]\nname = \"serde\"\nversion = \"{registry}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+    )
+}
+
+/// A repository holding the real `release-check.sh`, in the state a release candidate is cut in.
+/// The script runs with git isolated, and `gh` is a stub that reads `stub/`.
+struct Repo {
+    dir: tempfile::TempDir,
+}
+
+impl Repo {
+    fn new() -> Self {
+        let repo = Repo { dir: scratch() };
+        fs::create_dir(repo.path()).unwrap();
+        repo.git(&["init", "--quiet", "--template=", "--initial-branch=main"]);
+        let real = crate::root();
+        for file in ["rust-toolchain.toml", "scripts/release-check.sh"] {
+            repo.write(file, &fs::read_to_string(real.join(file)).unwrap());
+        }
+        repo.versions("0.1.0-rc.1");
+        repo.write("crates/cli/src/main.rs", "fn main() {}\n");
+        repo.write("dist-workspace.toml", JOBS);
+        repo.write("CHANGELOG.md", "# Changelog\n\n## 0.1.0\n\nFirst.\n");
+        let stub = repo.dir.path().join("stub");
+        fs::create_dir_all(stub.join("published")).unwrap();
+        write_script(
+            &stub.join("bin/gh"),
+            &format!(
+                "stub='{}'\nname=\"$3\"\nif [ -f \"$stub/published/$name\" ]; then\n  case \"$*\" in *--json*) cat \"$stub/published/$name\" ;; *) echo \"title: $name\" ;; esac\n  exit 0\nfi\nif [ -f \"$stub/error\" ]; then cat \"$stub/error\" >&2; exit 1; fi\necho 'release not found' >&2\nexit 1",
+                stub.display()
+            ),
+        )
+        .unwrap();
+        repo
+    }
+    fn path(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+    fn git(&self, args: &[&str]) -> String {
+        let output = isolated_git(&self.path(), self.dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+    fn write(&self, path: &str, text: &str) {
+        let path = self.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.path().join(path)).unwrap()
+    }
+    /// Sets the workspace version in the manifest, the lock and the package.
+    fn versions(&self, version: &str) {
+        self.write("Cargo.toml", &manifest(version, ""));
+        self.write("Cargo.lock", &lockfile(version, "1.0.0"));
+        self.write(
+            "crates/cli/Cargo.toml",
+            "[package]\nname = \"winter\"\nversion.workspace = true\nedition.workspace = true\n\n[[bin]]\nname = \"winter\"\npath = \"src/main.rs\"\n",
+        );
+    }
+    fn commit(&self, message: &str) {
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "--allow-empty", "-m", message]);
+    }
+    fn tag(&self, tag: &str) {
+        self.git(&["tag", tag]);
+    }
+    /// What `gh release view --json` reports for `tag`.
+    fn publish(&self, tag: &str, state: &str) {
+        fs::write(self.dir.path().join("stub/published").join(tag), state).unwrap();
+    }
+    /// Commits the candidate state and tags it, then moves to the stable state.
+    fn promote(&self) {
+        self.commit("chore(release): v0.1.0-rc.1");
+        self.tag(CANDIDATE);
+        self.versions("0.1.0");
+    }
+    /// Runs the script for `tag`, which the pushed tag would already name: the current commit when
+    /// the repository has no such tag yet.
+    fn check(&self, tag: &str) -> Outcome {
+        let exists = isolated_git(&self.path(), self.dir.path())
+            .args([
+                "rev-parse",
+                "--quiet",
+                "--verify",
+                &format!("refs/tags/{tag}"),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        if !exists {
+            self.tag(tag);
+        }
+        self.run(tag)
+    }
+    /// Runs the script for `tag` as it stands, tagged or not.
+    fn run(&self, tag: &str) -> Outcome {
+        let stub_bin = self.dir.path().join("stub/bin");
+        let path = format!(
+            "{}:{}",
+            stub_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut cmd = isolated("bash", &self.path(), self.dir.path());
+        // Cargo and rustup find the pinned toolchain through the operator's directories.
+        for key in ["HOME", "RUSTUP_HOME", "CARGO_HOME"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        let output = cmd
+            .env("PATH", path)
+            .args(["scripts/release-check.sh", tag])
+            .output()
+            .unwrap();
+        Outcome {
+            code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        }
+    }
+}
+
+struct Outcome {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Outcome {
+    /// The check each failure line names, in order.
+    fn failed(&self) -> Vec<&str> {
+        self.stdout
+            .lines()
+            .map(|line| {
+                line.strip_prefix("release-check: ")
+                    .and_then(|rest| rest.split_once(": "))
+                    .unwrap_or_else(|| panic!("not a failure line: {line}\n{}", self.stderr))
+                    .0
+            })
+            .collect()
+    }
+    fn passes(&self) {
+        assert_eq!(self.code, 0, "{}{}", self.stdout, self.stderr);
+        assert!(self.stdout.is_empty(), "{}", self.stdout);
+    }
+    fn fails_only(&self, checks: &[&str]) {
+        assert_eq!(self.code, 1, "{}{}", self.stdout, self.stderr);
+        assert_eq!(self.failed(), checks, "{}{}", self.stdout, self.stderr);
+    }
+    fn says(&self, needle: &str) {
+        assert!(self.stdout.contains(needle), "{needle}: {}", self.stdout);
+    }
+}
+
+#[test]
+fn a_candidate_tag_passes() {
+    let repo = Repo::new();
+    repo.commit("chore(release): v0.1.0-rc.1");
+    repo.check(CANDIDATE).passes();
+}
+
+#[test]
+fn a_stable_tag_whose_diff_changes_only_versions_passes() {
+    let repo = Repo::new();
+    repo.promote();
+    repo.publish(CANDIDATE, "false true");
+    repo.commit("chore(release): v0.1.0");
+    repo.check(STABLE).passes();
+}
+
+#[test]
+fn a_malformed_tag_fails_tag_format_and_nothing_else() {
+    let repo = Repo::new();
+    repo.commit("c");
+    for tag in ["v1", "0.1.0", "v01.0.0", "v0.1.0-rc.0", "v0.1.0-beta.1"] {
+        let outcome = repo.check(tag);
+        outcome.fails_only(&["tag-format"]);
+        outcome.says(tag);
+    }
+}
+
+#[test]
+fn a_tag_that_disagrees_with_the_manifest_fails_version_agrees() {
+    let repo = Repo::new();
+    repo.commit("c");
+    let outcome = repo.check("v0.1.0-rc.2");
+    outcome.fails_only(&["version-agrees", "version-agrees"]);
+    outcome.says("0.1.0-rc.1");
+}
+
+#[test]
+fn a_missing_changelog_section_fails_notes_present() {
+    let repo = Repo::new();
+    repo.write("CHANGELOG.md", "# Changelog\n\n## 0.0.9\n\nOld.\n");
+    repo.commit("c");
+    let outcome = repo.check(CANDIDATE);
+    outcome.fails_only(&["notes-present"]);
+    outcome.says("## 0.1.0");
+}
+
+#[test]
+fn a_leftover_unreleased_note_fails_notes_present() {
+    let repo = Repo::new();
+    repo.write("changes/unreleased/late.md", "---\nkind: fixed\n---\n\nx\n");
+    repo.commit("c");
+    let outcome = repo.check(CANDIDATE);
+    outcome.fails_only(&["notes-present"]);
+    outcome.says("late.md");
+}
+
+#[test]
+fn a_stable_tag_with_no_candidate_fails_promotion() {
+    let repo = Repo::new();
+    repo.versions("0.1.0");
+    repo.commit("c");
+    repo.check(STABLE).fails_only(&["promotion"]);
+}
+
+#[test]
+fn a_stable_diff_touching_a_source_file_fails_promotion() {
+    let repo = Repo::new();
+    repo.promote();
+    repo.publish(CANDIDATE, "false true");
+    repo.write("crates/cli/src/main.rs", "fn main() { println!(); }\n");
+    repo.commit("c");
+    let outcome = repo.check(STABLE);
+    outcome.fails_only(&["promotion"]);
+    outcome.says("crates/cli/src/main.rs");
+}
+
+#[test]
+fn a_stable_diff_changing_more_than_the_version_fails_promotion() {
+    let manifest_edit =
+        |repo: &Repo| repo.write("Cargo.toml", &manifest("0.1.0", "license = \"MIT\"\n"));
+    let lock_edit = |repo: &Repo| repo.write("Cargo.lock", &lockfile("0.1.0", "1.0.1"));
+    for (edit, file) in [
+        (&manifest_edit as &dyn Fn(&Repo), "Cargo.toml"),
+        (&lock_edit, "Cargo.lock"),
+    ] {
+        let repo = Repo::new();
+        repo.promote();
+        repo.publish(CANDIDATE, "false true");
+        edit(&repo);
+        repo.commit("c");
+        let outcome = repo.check(STABLE);
+        outcome.fails_only(&["promotion"]);
+        outcome.says(file);
+    }
+}
+
+#[test]
+fn an_untagged_stable_tag_fails_promotion_and_later_checks_still_run() {
+    let repo = Repo::new();
+    repo.promote();
+    repo.publish(CANDIDATE, "false true");
+    repo.commit("c");
+    let outcome = repo.run(STABLE);
+    outcome.fails_only(&["promotion"]);
+    outcome.says("no local tag");
+}
+
+#[test]
+fn an_unpublished_or_draft_candidate_fails_promotion() {
+    for state in [None, Some("true true"), Some("false false")] {
+        let repo = Repo::new();
+        repo.promote();
+        if let Some(state) = state {
+            repo.publish(CANDIDATE, state);
+        }
+        repo.commit("c");
+        repo.check(STABLE).fails_only(&["promotion"]);
+    }
+}
+
+#[test]
+fn promotion_judges_the_numerically_highest_candidate() {
+    let repo = Repo::new();
+    repo.commit("candidate");
+    for n in ["v0.1.0-rc.2", "v0.1.0-rc.9", "v0.1.0-rc.10"] {
+        repo.tag(n);
+    }
+    repo.versions("0.1.0");
+    repo.commit("c");
+    repo.publish("v0.1.0-rc.10", "false true");
+    repo.check(STABLE).passes();
+    // Were rc.9 judged the highest, it would be the unpublished one.
+}
+
+#[test]
+fn a_tag_with_a_github_release_fails_not_published() {
+    let repo = Repo::new();
+    repo.commit("c");
+    repo.publish(CANDIDATE, "false true");
+    repo.check(CANDIDATE).fails_only(&["not-published"]);
+}
+
+#[test]
+fn a_gh_failure_other_than_not_found_is_never_not_published() {
+    let repo = Repo::new();
+    repo.commit("c");
+    fs::write(
+        repo.dir.path().join("stub/error"),
+        "HTTP 401: Bad credentials\n",
+    )
+    .unwrap();
+    let outcome = repo.check(CANDIDATE);
+    outcome.fails_only(&["not-published"]);
+    outcome.says("HTTP 401");
+}
+
+#[test]
+fn a_configuration_missing_a_required_job_fails_required_jobs() {
+    for job in [
+        "./release-check-plan",
+        "./release-check",
+        "./release-smoke",
+        "./release-formula",
+        "./release-verify",
+        "./release-body",
+    ] {
+        let repo = Repo::new();
+        repo.write(
+            "dist-workspace.toml",
+            &JOBS.replace(&format!("\"{job}\""), "\"./other\""),
+        );
+        repo.commit("c");
+        let outcome = repo.check(CANDIDATE);
+        outcome.fails_only(&["required-jobs"]);
+        outcome.says(job);
+    }
+    let repo = Repo::new();
+    repo.write("dist-workspace.toml", "[dist]\n");
+    repo.commit("c");
+    repo.check(CANDIDATE).fails_only(&["required-jobs"; 6]);
+}
+
+#[test]
+fn a_homebrew_publish_job_fails_required_jobs() {
+    let repo = Repo::new();
+    repo.write(
+        "dist-workspace.toml",
+        &JOBS.replace(
+            "\"./release-formula\"]",
+            "\"./release-formula\", \"homebrew\"]",
+        ),
+    );
+    repo.commit("c");
+    let outcome = repo.check(CANDIDATE);
+    outcome.fails_only(&["required-jobs"]);
+    outcome.says("homebrew");
+}
+
+#[test]
+fn job_arrays_may_span_lines_and_carry_comments() {
+    let repo = Repo::new();
+    repo.write(
+        "dist-workspace.toml",
+        "[dist]\nplan-jobs = [\n  \"./release-check-plan\", # stops early\n]\npublish-jobs = [\n  \"./release-check\",\n  \"./release-smoke\",\n  \"./release-formula\",\n]\npost-announce-jobs = [\"./release-verify\", \"./release-body\"]\n",
+    );
+    repo.commit("c");
+    repo.check(CANDIDATE).passes();
+}
+
+#[test]
+fn every_failing_check_reports_in_one_run() {
+    let repo = Repo::new();
+    repo.write("CHANGELOG.md", "");
+    repo.write("dist-workspace.toml", "");
+    repo.commit("c");
+    repo.publish(CANDIDATE, "false true");
+    let outcome = repo.check(CANDIDATE);
+    outcome.fails_only(&[
+        "notes-present",
+        "not-published",
+        "required-jobs",
+        "required-jobs",
+        "required-jobs",
+        "required-jobs",
+        "required-jobs",
+        "required-jobs",
+    ]);
+    let _ = repo.read("CHANGELOG.md");
+}
+
+fn root_file(path: &str) -> String {
+    fs::read_to_string(crate::root().join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn workflow(path: &str) -> Yaml {
+    let mut docs = YamlLoader::load_from_str(&root_file(path)).unwrap();
+    assert_eq!(docs.len(), 1, "{path}");
+    docs.remove(0)
+}
+
+fn names(list: &Yaml) -> Vec<String> {
+    match list {
+        Yaml::Array(items) => items
+            .iter()
+            .map(|i| i.as_str().unwrap().to_owned())
+            .collect(),
+        Yaml::String(one) => vec![one.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn permission(job: &Yaml, scope: &str) -> Option<String> {
+    job["permissions"][scope].as_str().map(str::to_owned)
+}
+
+#[test]
+fn dist_plan_lists_the_four_archives_and_the_formula() {
+    let root = crate::root();
+    let tool = tools::preflight(&root, Tool::Dist, &AtomicBool::new(false)).unwrap();
+    let version = workspace_version();
+    let output = tools::dist(&root, &tool)
+        .args(["plan", &format!("--tag=v{version}"), "--output-format=json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["publish_prereleases"], true);
+    let artifacts = plan["artifacts"].as_object().unwrap();
+    let mut listed: Vec<&str> = artifacts.keys().map(String::as_str).collect();
+    listed.sort();
+    let mut expected = vec!["sha256.sum".to_owned(), "winter.rb".to_owned()];
+    for target in [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-musl",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-musl",
+    ] {
+        expected.push(format!("winter-{target}.tar.xz"));
+        expected.push(format!("winter-{target}.tar.xz.sha256"));
+        let archive = &artifacts[&format!("winter-{target}.tar.xz")];
+        let kinds: Vec<&str> = archive["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|asset| asset["kind"].as_str())
+            .collect();
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "license").count(),
+            1,
+            "{target}: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"executable") && kinds.contains(&"readme"),
+            "{target}: {kinds:?}"
+        );
+    }
+    expected.sort();
+    assert_eq!(listed, expected, "no source tarball and nothing else");
+}
+
+fn workspace_version() -> String {
+    let manifest = root_file("Cargo.toml");
+    let line = manifest
+        .lines()
+        .skip_while(|l| *l != "[workspace.package]")
+        .find(|l| l.starts_with("version"))
+        .unwrap();
+    line.split('"').nth(1).unwrap().to_owned()
+}
+
+#[test]
+fn the_generated_workflow_is_tag_only_and_attests_before_announcing() {
+    let release = workflow(".github/workflows/release.yml");
+    let triggers = &release["on"];
+    assert!(
+        triggers["pull_request"].is_badvalue(),
+        "no pull_request trigger"
+    );
+    assert!(
+        triggers["push"]["tags"]
+            .as_vec()
+            .is_some_and(|t| !t.is_empty())
+    );
+    assert!(triggers["push"]["branches"].is_badvalue());
+    for job in ["plan", "build-global-artifacts", "host", "announce"] {
+        assert_eq!(
+            release["jobs"][job]["runs-on"].as_str(),
+            Some("ubuntu-24.04"),
+            "{job}"
+        );
+    }
+    let announce = &release["jobs"]["announce"];
+    assert_eq!(
+        permission(announce, "attestations").as_deref(),
+        Some("write")
+    );
+    assert_eq!(permission(announce, "id-token").as_deref(), Some("write"));
+    assert_eq!(permission(announce, "contents").as_deref(), Some("write"));
+    assert!(names(&announce["needs"]).contains(&"custom-release-check".to_owned()));
+    let steps = announce["steps"].as_vec().unwrap();
+    let attest = steps
+        .iter()
+        .position(|s| {
+            s["uses"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("actions/attest"))
+        })
+        .expect("an attest step");
+    let create = steps
+        .iter()
+        .position(|s| {
+            s["run"]
+                .as_str()
+                .is_some_and(|r| r.contains("gh release create"))
+        })
+        .expect("the release step");
+    assert!(attest < create, "attest runs before the release exists");
+    assert_eq!(
+        steps[attest]["with"]["subject-path"]
+            .as_str()
+            .map(str::trim),
+        Some("artifacts/*")
+    );
+    assert!(names(&release["jobs"]["custom-release-check-plan"]["needs"]).is_empty());
+    assert!(
+        names(&release["jobs"]["build-local-artifacts"]["needs"])
+            .contains(&"custom-release-check-plan".to_owned())
+    );
+}
+
+#[test]
+fn the_called_release_workflows_hold_read_access_and_no_secret() {
+    for (file, input) in [
+        (".github/workflows/release-check-plan.yml", false),
+        (".github/workflows/release-check.yml", true),
+    ] {
+        let text = root_file(file);
+        assert!(!text.contains("secrets."), "{file}");
+        let called = workflow(file);
+        assert_eq!(
+            called["permissions"]["contents"].as_str(),
+            Some("read"),
+            "{file}"
+        );
+        let plan = &called["on"]["workflow_call"]["inputs"]["plan"];
+        assert_eq!(!plan.is_badvalue(), input, "{file}");
+        if input {
+            assert_eq!(plan["required"].as_bool(), Some(true));
+            assert_eq!(plan["type"].as_str(), Some("string"));
+        }
+    }
+    let release = workflow(".github/workflows/release.yml");
+    for (job, scope) in [
+        ("custom-release-check-plan", "read"),
+        ("custom-release-check", "read"),
+    ] {
+        assert_eq!(
+            permission(&release["jobs"][job], "contents").as_deref(),
+            Some(scope),
+            "{job}"
+        );
+    }
+}
+
+#[test]
+fn the_check_workflow_holds_no_write_permission_and_no_secret() {
+    let text = root_file(".github/workflows/check.yml");
+    assert!(!text.contains("secrets."));
+    let check = workflow(".github/workflows/check.yml");
+    assert_eq!(check["permissions"]["contents"].as_str(), Some("read"));
+    let Yaml::Hash(top) = &check["permissions"] else {
+        panic!("permissions")
+    };
+    assert!(top.values().all(|v| v.as_str() == Some("read")));
+    let Yaml::Hash(jobs) = &check["jobs"] else {
+        panic!("jobs")
+    };
+    assert!(jobs.values().all(|job| job["permissions"].is_badvalue()));
+}
+
+#[test]
+fn the_configuration_pin_agrees_with_dev_tools() {
+    let pins = tools::read_pins(&crate::root()).unwrap();
+    let config = root_file("dist-workspace.toml");
+    let line = config
+        .lines()
+        .find(|l| l.starts_with("cargo-dist-version"))
+        .unwrap();
+    assert_eq!(line.split('"').nth(1), Some(pins.cargo_dist.as_str()));
+}
+
+/// A copy of the files `dist generate` reads, with the checkout's tool.
+fn dist_scratch() -> tempfile::TempDir {
+    let dir = scratch();
+    let (real, p) = (crate::root(), dir.path());
+    for file in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "dev-tools.env",
+        "dist-workspace.toml",
+        "rust-toolchain.toml",
+        "dprint.json",
+        ".github/workflows/release.yml",
+        "crates/cli/Cargo.toml",
+        "crates/cli/build.rs",
+        "crates/platform/Cargo.toml",
+        "crates/dev-sample/Cargo.toml",
+        "crates/test-harness/Cargo.toml",
+    ] {
+        fs::create_dir_all(p.join(file).parent().unwrap()).unwrap();
+        fs::copy(real.join(file), p.join(file)).unwrap();
+    }
+    for source in [
+        "crates/cli/src/main.rs",
+        "crates/platform/src/lib.rs",
+        "crates/dev-sample/src/main.rs",
+        "crates/test-harness/src/lib.rs",
+    ] {
+        fs::create_dir_all(p.join(source).parent().unwrap()).unwrap();
+        fs::write(p.join(source), "").unwrap();
+    }
+    std::os::unix::fs::symlink(real.join(".tools"), p.join(".tools")).unwrap();
+    dir
+}
+
+#[test]
+fn generate_check_passes_an_unedited_copy_and_names_a_hand_edit() {
+    let dir = dist_scratch();
+    let cancel = AtomicBool::new(false);
+    generate_check(dir.path(), &cancel).unwrap();
+    let file = dir.path().join(WORKFLOW);
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        text.replacen("name: Release", "name: Hand edited", 1),
+    )
+    .unwrap();
+    let e = generate_check(dir.path(), &cancel).unwrap_err();
+    assert!(e.contains(WORKFLOW) && e.contains(REGENERATE), "{e}");
+}
+
+#[test]
+fn dprint_leaves_the_generated_workflow_untouched() {
+    let dir = dist_scratch();
+    let file = dir.path().join(WORKFLOW);
+    let before = fs::read(&file).unwrap();
+    let tool = tools::preflight(dir.path(), Tool::Dprint, &AtomicBool::new(false)).unwrap();
+    let output = tools::dprint(dir.path(), &tool, "fmt").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&file).unwrap(), before);
+}

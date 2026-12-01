@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 mod checks;
 mod notes;
 mod notices;
+mod release;
 mod tools;
 
 const DEADLINE: Duration = Duration::from_secs(15 * 60);
@@ -814,6 +815,29 @@ mod tests {
 
     pub fn scratch() -> tempfile::TempDir {
         scratch_dir("winter-dev-test-").unwrap()
+    }
+
+    /// A `git` command for a fixture repository. It takes nothing but `PATH` from the test process, so
+    /// neither a hook's `GIT_DIR` nor the operator's configuration reaches it. `home` is the fixture's
+    /// private `HOME`.
+    pub fn isolated_git(repo: &Path, home: &Path) -> Command {
+        isolated("git", repo, home)
+    }
+
+    /// Any program under the same isolation as [`isolated_git`].
+    pub fn isolated(program: &str, repo: &Path, home: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(repo)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid");
+        cmd
     }
 
     fn executable(path: &Path, contents: &str) {
