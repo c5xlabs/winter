@@ -58,7 +58,8 @@ wrapper does the same from any working directory, selecting this checkout's pinn
 
 `cargo dev check` is the full local gate and is exactly what CI runs. It runs one ordered list of named operations:
 `rustfmt-check`, `dprint-check`, `clippy-production`, `clippy-development`, `rumdl`, `actionlint`,
-`bash-syntax-bootstrap`, `bash-syntax-release-body`, `bash-syntax-release-check`, `bash-syntax-winter-cli`,
+`bash-syntax-bootstrap`, `bash-syntax-release-body`, `bash-syntax-release-check`, `bash-syntax-release-formula`,
+`bash-syntax-winter-cli`,
 `architecture-self-test`, `architecture-allowlist`, `notes-check`, `notices-check`, `dist-generate-check`,
 `build-production`, `build-development`, then the unit, component and service tiers in both configurations. It prints
 `winter-dev: [i/N] <name>` before each operation and `ok` or `FAILED` after it with the failed operation's retained
@@ -103,6 +104,8 @@ hand. `dprint` excludes the file, so `cargo dev format --write` leaves it alone,
 release workflow's plan and publish check; its fixture-repository tests are in the unit tier. `scripts/release-body.sh
 <tag>` is the release workflow's post-announce job: it removes `cargo-dist`'s Homebrew install hint from the published
 release body until the tap is live, and its tests, with `gh` replaced by a stub, are in the unit tier.
+`scripts/release-formula.sh` is the `release-formula` publish job: it refuses to run outside CI, and its stub-`brew`
+tests are in the unit tier.
 
 Focused `cargo dev test <tier> --configuration <c> --filter TEXT` remains the quick feedback loop: it runs one tier and
 reuses the same build artifacts as the full gate.

@@ -191,6 +191,7 @@ status` is clean at the end.
    - a syntax error in `scripts/winter-cli` → `bash-syntax-winter-cli`
    - a syntax error in `scripts/release-body.sh` → `bash-syntax-release-body`
    - a syntax error in `scripts/release-check.sh` → `bash-syntax-release-check`
+   - a syntax error in `scripts/release-formula.sh` → `bash-syntax-release-formula`
    - a hand edit of `.github/workflows/release.yml` → `dist-generate-check`, naming the file and `.tools/bin/dist
      generate`
    - a failing `assert!` in a unit test → `test-unit-*`
@@ -227,8 +228,8 @@ status` is clean at the end.
    step limit on the first attempt of the first run that carries it; later runs restore the saved tools and prove
    nothing about a cold start.
 2. Read `.github/workflows/check.yml`: no secrets, release or tag triggers, or publish steps, and the job token is
-   `contents: read`. The release workflows (`release.yml`, `release-check-plan.yml`, `release-check.yml`) do not run on
-   the branch push or the pull request.
+   `contents: read`. The release workflows (`release.yml`, `release-check-plan.yml`, `release-check.yml`,
+   `release-formula.yml`) do not run on the branch push or the pull request.
 3. Push one commit with a single injected rustfmt violation to a throwaway branch, never the feature branch. Each job
    fails, the log names `rustfmt-check` with its diff and the final `failed checks` line. Delete the throwaway branch
    with `git push origin --delete <branch>`.

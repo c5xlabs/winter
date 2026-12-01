@@ -1,6 +1,8 @@
 //! Tests of the release tooling the driver gates: `scripts/release-check.sh` against fixture
 //! repositories, the pinned `dist` against this checkout, and the workflow files' structure.
 
+mod formula;
+
 use super::*;
 use crate::tests::{isolated, isolated_git, scratch};
 use std::fs;
@@ -526,7 +528,9 @@ fn the_generated_workflow_is_tag_only_and_attests_before_announcing() {
     );
     assert_eq!(permission(announce, "id-token").as_deref(), Some("write"));
     assert_eq!(permission(announce, "contents").as_deref(), Some("write"));
-    assert!(names(&announce["needs"]).contains(&"custom-release-check".to_owned()));
+    for job in ["custom-release-check", "custom-release-formula"] {
+        assert!(names(&announce["needs"]).contains(&job.to_owned()), "{job}");
+    }
     let steps = announce["steps"].as_vec().unwrap();
     let attest = steps
         .iter()
@@ -563,6 +567,7 @@ fn the_called_release_workflows_hold_read_access_and_no_secret() {
     for (file, input) in [
         (".github/workflows/release-check-plan.yml", false),
         (".github/workflows/release-check.yml", true),
+        (".github/workflows/release-formula.yml", true),
     ] {
         let text = root_file(file);
         assert!(!text.contains("secrets."), "{file}");
@@ -583,6 +588,7 @@ fn the_called_release_workflows_hold_read_access_and_no_secret() {
     for (job, scope) in [
         ("custom-release-check-plan", "read"),
         ("custom-release-check", "read"),
+        ("custom-release-formula", "read"),
     ] {
         assert_eq!(
             permission(&release["jobs"][job], "contents").as_deref(),

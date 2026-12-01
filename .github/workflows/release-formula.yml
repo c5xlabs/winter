@@ -1,0 +1,58 @@
+name: release-formula
+
+# Called by the generated release.yml as a publish job. Proves the generated winter.rb in a throwaway local tap on each of
+# the four runners, using this run's own archives. Reads the repository only; no tap is ever written.
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release-formula:
+    name: release-formula (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-build-global
+          path: ${{ runner.temp }}/archives
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-build-local-${{ matrix.target }}
+          path: ${{ runner.temp }}/archives
+          merge-multiple: true
+      # macOS runners ship Homebrew. Linux runners install it from the installer at a pinned commit.
+      - name: Install Homebrew
+        if: runner.os == 'Linux'
+        env:
+          NONINTERACTIVE: "1"
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/homebrew-install.sh" https://raw.githubusercontent.com/Homebrew/install/e09ddecb4d4f4a3e776c00c62e010276133d1eed/install.sh
+          /bin/bash "$RUNNER_TEMP/homebrew-install.sh"
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - run: ./scripts/release-formula.sh "$ARCHIVES/winter.rb" "$ARCHIVES" "$TAG"
+        env:
+          ARCHIVES: ${{ runner.temp }}/archives
+          TAG: ${{ github.ref_name }}

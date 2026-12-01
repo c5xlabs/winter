@@ -47,6 +47,7 @@ const SCRIPTS: [&str; 4] = [
     "scripts/bootstrap-dev.sh",
     "scripts/release-body.sh",
     "scripts/release-check.sh",
+    "scripts/release-formula.sh",
     "scripts/winter-cli",
 ];
 
@@ -324,6 +325,7 @@ mod tests {
                 "bash-syntax-bootstrap",
                 "bash-syntax-release-body",
                 "bash-syntax-release-check",
+                "bash-syntax-release-formula",
                 "bash-syntax-winter-cli",
                 "architecture-self-test",
                 "architecture-allowlist",
