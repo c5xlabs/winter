@@ -49,3 +49,22 @@ jobs:
             ~/Library/Caches/Dprint
           key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('dev-tools.env', 'dprint.json', 'rust-toolchain.toml') }}-${{ github.run_id }}
       - run: cargo dev check
+
+  # Judges a pull request's commits, so a push has nothing to run it on.
+  notes-owed:
+    name: notes-owed
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # The range needs both ends and their merge base, so the whole history.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo fetch --locked
+      - run: cargo dev notes owed "$BASE" "$HEAD"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}

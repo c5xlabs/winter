@@ -1,5 +1,6 @@
-//! The change notes under `changes/`: `cargo dev notes check` validates them and `cargo dev notes
-//! cut` assembles them into a release.
+//! The change notes under `changes/`: `cargo dev notes check` validates them, `cargo dev notes
+//! cut` assembles them into a release, and `cargo dev notes owed` (in its own module) finds the
+//! notes a range of commits owes.
 //!
 //! The note format is documented for contributors in `changes/README.md`.
 
@@ -12,6 +13,9 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 use winter_platform::Version;
+
+mod owed;
+pub use owed::owed;
 
 const NOTES: &str = "changes";
 const README: &str = "README.md";

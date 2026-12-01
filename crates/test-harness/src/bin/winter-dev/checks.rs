@@ -595,6 +595,13 @@ mod tests {
         assert_eq!(parse(&a(&["lint"])), Ok(Task::Lint));
         assert_eq!(parse(&a(&["architecture"])), Ok(Task::Architecture));
         assert_eq!(parse(&a(&["notes", "check"])), Ok(Task::NotesCheck));
+        assert_eq!(
+            parse(&a(&["notes", "owed", "main", "HEAD"])),
+            Ok(Task::NotesOwed {
+                base: "main".into(),
+                head: "HEAD".into()
+            })
+        );
         assert_eq!(parse(&a(&["format"])), Ok(Task::Format { write: false }));
         assert_eq!(
             parse(&a(&["format", "--write"])),
@@ -609,6 +616,9 @@ mod tests {
             &["notes"],
             &["notes", "x"],
             &["notes", "check", "x"],
+            &["notes", "owed"],
+            &["notes", "owed", "main"],
+            &["notes", "owed", "main", "HEAD", "x"],
         ] {
             assert!(parse(&a(bad)).is_err(), "{bad:?}");
         }

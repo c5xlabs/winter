@@ -39,6 +39,7 @@ cargo dev lint
 cargo dev architecture
 cargo dev notes check
 cargo dev notes cut X.Y.Z
+cargo dev notes owed origin/master HEAD
 cargo dev run -- --help
 cargo dev sample -- inspect
 ./scripts/winter-cli --version
@@ -79,6 +80,10 @@ there, with the commits through `HEAD` since the newest `v` tag of an earlier st
 Running it again regenerates only that section, discarding hand edits to it; correct a note's body instead. It exits 1,
 writing nothing, when `X.Y.Z` is not a stable version or the notes fail validation. It makes no commit and no tag.
 
+`cargo dev notes owed <base> <head>` judges the commits in `<base>..<head>` by
+[the owed rules](../../changes/README.md#when-a-note-is-owed). It needs the history back to their merge base, is not
+part of `cargo dev check`, and prints one `notes-owed: <sha> <subject>: <rule>` line per failure and exits 1.
+
 Focused `cargo dev test <tier> --configuration <c> --filter TEXT` remains the quick feedback loop: it runs one tier and
 reuses the same build artifacts as the full gate.
 
@@ -93,7 +98,8 @@ allowlist in `crates/test-harness/src/architecture.rs` together with the package
 
 CI (`.github/workflows/check.yml`) runs on push and pull request with read-only repository permissions on
 `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15` and `macos-15-intel`. Each job bootstraps (reusing a cache of `.tools`
-and the dprint plugin cache that bootstrap still verifies) and runs `cargo dev check` unchanged. It has no secrets,
+and the dprint plugin cache that bootstrap still verifies) and runs `cargo dev check` unchanged. On pull requests only,
+the `notes-owed` job also runs `cargo dev notes owed` from the base commit to the head commit. CI has no secrets,
 release triggers, publication, signing, Homebrew or installed Winter; release readiness is a separate concern.
 
 `winter sample [ARG...]` exists only in the development configuration. It hands everything after `sample` to the
