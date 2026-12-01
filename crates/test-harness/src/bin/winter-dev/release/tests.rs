@@ -122,6 +122,10 @@ impl Repo {
         if !exists {
             self.tag(tag);
         }
+        self.run(tag)
+    }
+    /// Runs the script for `tag` as it stands, tagged or not.
+    fn run(&self, tag: &str) -> Outcome {
         let stub_bin = self.dir.path().join("stub/bin");
         let path = format!(
             "{}:{}",
@@ -274,6 +278,17 @@ fn a_stable_diff_changing_more_than_the_version_fails_promotion() {
         outcome.fails_only(&["promotion"]);
         outcome.says(file);
     }
+}
+
+#[test]
+fn an_untagged_stable_tag_fails_promotion_and_later_checks_still_run() {
+    let repo = Repo::new();
+    repo.promote();
+    repo.publish(CANDIDATE, "false true");
+    repo.commit("c");
+    let outcome = repo.run(STABLE);
+    outcome.fails_only(&["promotion"]);
+    outcome.says("no local tag");
 }
 
 #[test]

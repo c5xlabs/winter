@@ -121,6 +121,10 @@ check_promotion() {
 	elif [[ "$state" != "false true" ]]; then
 		fail promotion "$candidate is not a published prerelease (draft/prerelease: $state)"
 	fi
+	if ! git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+		fail promotion "no local tag $tag to diff against $candidate"
+		return 0
+	fi
 	local changed path
 	changed="$(git diff --name-only "$candidate" "$tag")"
 	while IFS= read -r path; do
