@@ -9,3 +9,7 @@ style = "dash"
 line-length = 120
 tables = false
 code-blocks = false
+
+# A change note's body has no title.
+[per-file-ignores]
+"changes/**" = ["MD041"]

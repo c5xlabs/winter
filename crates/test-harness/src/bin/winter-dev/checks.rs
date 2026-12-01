@@ -1,9 +1,9 @@
-//! The named verification operations and the runner shared by `check`, `format`, `lint`
-//! and `architecture`. One ordered list owns every operation; each verb runs its slice.
+//! The named verification operations and the runner shared by `check`, `format`, `lint`,
+//! `architecture` and `notes check`. One ordered list owns every operation; each verb runs its slice.
 
 use super::tools::{self, Tool};
 use super::{
-    Configuration, Tier, build, cargo, cargo_plain, checked, features, metadata_bytes, test,
+    Configuration, Tier, build, cargo, cargo_plain, checked, features, metadata_bytes, notes, test,
 };
 use std::path::Path;
 use std::process::Command;
@@ -15,6 +15,7 @@ pub enum Slice {
     Format,
     Lint,
     Architecture,
+    Notes,
     Build,
     Test,
 }
@@ -30,6 +31,7 @@ pub enum Op {
     BashSyntax(&'static str),
     ArchitectureSelfTest,
     ArchitectureAllowlist,
+    NotesCheck,
     Build(Configuration),
     Test(Tier, Configuration),
 }
@@ -65,6 +67,7 @@ impl Op {
             ),
             Op::ArchitectureSelfTest => "architecture-self-test".into(),
             Op::ArchitectureAllowlist => "architecture-allowlist".into(),
+            Op::NotesCheck => "notes-check".into(),
             Op::Build(c) => format!("build-{}", config_name(c)),
             Op::Test(t, c) => format!(
                 "test-{}-{}",
@@ -89,6 +92,7 @@ pub fn slice(which: Slice) -> Vec<Op> {
             .chain(SCRIPTS.into_iter().map(Op::BashSyntax))
             .collect(),
         Slice::Architecture => vec![Op::ArchitectureSelfTest, Op::ArchitectureAllowlist],
+        Slice::Notes => vec![Op::NotesCheck],
         Slice::Build => BOTH.into_iter().map(Op::Build).collect(),
         Slice::Test => TIERS
             .into_iter()
@@ -103,6 +107,7 @@ pub fn all() -> Vec<Op> {
         Slice::Format,
         Slice::Lint,
         Slice::Architecture,
+        Slice::Notes,
         Slice::Build,
         Slice::Test,
     ]
@@ -166,6 +171,7 @@ pub fn execute(root: &Path, op: Op, cancel: &AtomicBool) -> Result<(), String> {
         Op::BashSyntax(script) => bash_syntax(root, script, cancel),
         Op::ArchitectureSelfTest => architecture_self_test(root, cancel),
         Op::ArchitectureAllowlist => architecture_allowlist(root, cancel),
+        Op::NotesCheck => notes::check(root),
         Op::Build(c) => build(root, c, cancel).map(|_| ()),
         Op::Test(t, c) => test(root, t, c, None, cancel),
     }
@@ -274,6 +280,7 @@ mod tests {
             Slice::Format,
             Slice::Lint,
             Slice::Architecture,
+            Slice::Notes,
             Slice::Build,
             Slice::Test,
         ] {
@@ -298,6 +305,7 @@ mod tests {
                 "bash-syntax-winter-cli",
                 "architecture-self-test",
                 "architecture-allowlist",
+                "notes-check",
                 "build-production",
                 "build-development",
                 "test-unit-production",
@@ -527,12 +535,66 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_note_fails_the_aggregate_and_is_named() {
+        let dir = fixture::root();
+        let unreleased = dir.path().join("changes/unreleased");
+        std::fs::create_dir_all(&unreleased).unwrap();
+        std::fs::write(unreleased.join("bad-note.md"), "---\nkind: added\n---\n").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut diagnostic = String::new();
+        let result = run_ops(&all(), &cancel, |op| {
+            if op != Op::NotesCheck {
+                return Ok(());
+            }
+            execute(dir.path(), op, &cancel).inspect_err(|e| diagnostic.clone_from(e))
+        });
+        assert_eq!(result.unwrap_err(), "failed checks: notes-check");
+        assert_eq!(
+            diagnostic,
+            "notes: changes/unreleased/bad-note.md: empty body"
+        );
+    }
+
+    #[test]
+    fn a_valid_note_of_each_kind_passes_the_format_lint_and_note_gates() {
+        let dir = fixture::root();
+        let root = dir.path();
+        std::fs::write(root.join("README.md"), "# Fixture\n").unwrap();
+        let unreleased = root.join("changes/unreleased");
+        std::fs::create_dir_all(&unreleased).unwrap();
+        let readme = std::fs::read_to_string(crate::root().join("changes/README.md")).unwrap();
+        std::fs::write(root.join("changes/README.md"), &readme).unwrap();
+        // The example contributors copy is the `changed` note.
+        let (_, rest) = readme.split_once("```markdown\n").unwrap();
+        let (example, _) = rest.split_once("```\n").unwrap();
+        assert!(example.starts_with("---\nkind: changed"), "{example}");
+        std::fs::write(unreleased.join("a-changed-note.md"), example).unwrap();
+        for kind in ["added", "deprecated", "fixed", "security"] {
+            std::fs::write(
+                unreleased.join(format!("a-{kind}-note.md")),
+                format!("---\nkind: {kind}\n---\n\n`winter --help` says more.\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            unreleased.join("a-removed-note.md"),
+            "---\nkind: removed\n---\n\n`winter --old` is gone.\n\n## Upgrade\n\nPass `--new`.\n",
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        for op in [Op::DprintCheck, Op::Rumdl, Op::NotesCheck] {
+            execute(root, op, &cancel).unwrap();
+        }
+    }
+
+    #[test]
     fn parser_accepts_the_new_verbs_and_rejects_extra_arguments() {
         use crate::{Task, parse};
         let a = |v: &[&str]| v.iter().map(Into::into).collect::<Vec<_>>();
         assert_eq!(parse(&a(&["check"])), Ok(Task::Check));
         assert_eq!(parse(&a(&["lint"])), Ok(Task::Lint));
         assert_eq!(parse(&a(&["architecture"])), Ok(Task::Architecture));
+        assert_eq!(parse(&a(&["notes", "check"])), Ok(Task::NotesCheck));
         assert_eq!(parse(&a(&["format"])), Ok(Task::Format { write: false }));
         assert_eq!(
             parse(&a(&["format", "--write"])),
@@ -544,6 +606,9 @@ mod tests {
             &["architecture", "x"],
             &["format", "--write", "--write"],
             &["format", "x"],
+            &["notes"],
+            &["notes", "x"],
+            &["notes", "check", "x"],
         ] {
             assert!(parse(&a(bad)).is_err(), "{bad:?}");
         }

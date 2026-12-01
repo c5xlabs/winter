@@ -11,6 +11,7 @@ Run every command from the checkout root after `./scripts/bootstrap-dev.sh`. The
 | `winter:format-check`   | `cargo dev format`                                    | rustfmt, dprint (Markdown, JSON, TOML, workflow YAML, both scripts).   |
 | `winter:lint`           | `cargo dev lint`                                      | Clippy (both configurations), rumdl, actionlint, per-script `bash -n`. |
 | `winter:architecture`   | `cargo dev architecture`                              | Dependency allowlist and its self-tests.                               |
+| `winter:notes-check`    | `cargo dev notes check`                               | Change notes and released `CHANGELOG.md` sections.                     |
 | `winter:build`          | `cargo dev build --configuration production`          | Build the production CLI.                                              |
 | `winter:unit-test`      | `cargo dev test unit --configuration production`      | Unit and library doctests.                                             |
 | `winter:component-test` | `cargo dev test component --configuration production` | In-process facade.                                                     |
