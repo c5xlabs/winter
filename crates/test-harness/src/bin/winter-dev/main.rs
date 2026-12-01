@@ -46,6 +46,7 @@ enum Task {
     Lint,
     Architecture,
     NotesCheck,
+    NotesCut(String),
 }
 
 fn parse(args: &[OsString]) -> Result<Task, &'static str> {
@@ -81,7 +82,11 @@ fn parse(args: &[OsString]) -> Result<Task, &'static str> {
     if args.first().is_some_and(|x| x == "notes") {
         return match &args[1..] {
             [verb] if verb == "check" => Ok(Task::NotesCheck),
-            _ => Err("expected notes check"),
+            // `cut` itself judges the version, so a malformed one exits as a failure.
+            [verb, version] if verb == "cut" => {
+                Ok(Task::NotesCut(version.to_string_lossy().into_owned()))
+            }
+            _ => Err("expected notes check or notes cut X.Y.Z"),
         };
     }
     if args.first().is_some_and(|x| x == "format") {
@@ -735,6 +740,7 @@ fn main() {
         Task::Lint => verb(&root, checks::Slice::Lint, &cancel),
         Task::Architecture => verb(&root, checks::Slice::Architecture, &cancel),
         Task::NotesCheck => verb(&root, checks::Slice::Notes, &cancel),
+        Task::NotesCut(version) => notes::cut(&root, &version, &cancel),
         Task::Format { write: false } => verb(&root, checks::Slice::Format, &cancel),
         Task::Format { write: true } => checks::run_ops(&checks::format_write(), &cancel, |op| {
             checks::execute(&root, op, &cancel)
@@ -777,6 +783,23 @@ mod tests {
     fn executable(path: &Path, contents: &str) {
         fs::write(path, contents).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn notes_commands_parse() {
+        assert_eq!(parse(&args(&["notes", "check"])), Ok(Task::NotesCheck));
+        assert_eq!(
+            parse(&args(&["notes", "cut", "0.1.0-rc.1"])),
+            Ok(Task::NotesCut("0.1.0-rc.1".into()))
+        );
+        for bad in [
+            &["notes"][..],
+            &["notes", "cut"],
+            &["notes", "cut", "0.1.0", "0.2.0"],
+            &["notes", "check", "0.1.0"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
     }
 
     // This test-only subprocess entry exercises the actual exec seam, not a public driver option.

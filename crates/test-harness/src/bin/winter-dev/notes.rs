@@ -1,6 +1,10 @@
-//! `cargo dev notes check`: validates the change notes under `changes/`.
+//! The change notes under `changes/`: `cargo dev notes check` validates them and `cargo dev notes
+//! cut` assembles them into a release.
 //!
 //! The note format is documented for contributors in `changes/README.md`.
+
+mod cut;
+pub use cut::cut;
 
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 use std::collections::BTreeMap;
@@ -90,17 +94,22 @@ fn entries(root: &Path, dir: &str, report: &mut Report) -> Vec<Entry> {
 }
 
 fn failures(root: &Path) -> Vec<Failure> {
+    failures_except(root, None)
+}
+
+/// Every failure, not asking for the `CHANGELOG.md` section of the release `cutting`.
+fn failures_except(root: &Path, cutting: Option<&str>) -> Vec<Failure> {
     let mut report = Report::default();
     match fs::symlink_metadata(root.join(NOTES)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return report.0,
         Err(e) => report.add(NOTES, format!("cannot read the directory: {e}")),
         Ok(m) if !m.is_dir() => report.add(NOTES, "not a directory"),
-        Ok(_) => walk(root, &mut report),
+        Ok(_) => walk(root, cutting, &mut report),
     }
     report.0
 }
 
-fn walk(root: &Path, report: &mut Report) {
+fn walk(root: &Path, cutting: Option<&str>, report: &mut Report) {
     let mut ids = BTreeMap::new();
     let mut released = Vec::new();
     for entry in entries(root, NOTES, report) {
@@ -108,7 +117,7 @@ fn walk(root: &Path, report: &mut Report) {
             for note in entries(root, &entry.path, report) {
                 check_file(root, &note, &mut ids, report);
             }
-            if entry.name != UNRELEASED {
+            if entry.name != UNRELEASED && Some(entry.name.as_str()) != cutting {
                 released.push(entry);
             }
         } else if entry.kind.is_dir() {
