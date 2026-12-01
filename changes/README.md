@@ -33,6 +33,8 @@ Scripts that compare the version string to `X.Y.Z` must accept a prerelease suff
   recognise.
 - `## Upgrade` says what the user must do. It is required when `breaking: true` or `kind: removed`, and is the only
   heading allowed.
+- A note is copied into `CHANGELOG.md` beside the others, so the body does not open with a list, links use full URLs
+  written inline with no reference definitions, and code blocks are fenced.
 
 ## Released notes
 

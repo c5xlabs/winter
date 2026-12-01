@@ -163,9 +163,21 @@ fn release_key(version: &str) -> Vec<(usize, &str)> {
     version.split('.').map(|p| (p.len(), p)).collect()
 }
 
+// Variables that would point git away from the checkout it runs in.
+const GIT_REDIRECTS: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_NAMESPACE",
+];
+
 fn git(root: &Path, args: &[&str], cancel: &AtomicBool) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(root);
+    for key in GIT_REDIRECTS {
+        cmd.env_remove(key);
+    }
     let output = checked(&mut cmd, cancel)?;
     read_whole(output.stdout_file(), "git output")
 }
@@ -263,18 +275,22 @@ fn section(version: &str, notes: &[Note], commits: &[Commit]) -> String {
         .collect();
     if !upgrades.is_empty() {
         blocks.push("### Upgrade notes".into());
-        blocks.extend(upgrades.into_iter().map(str::to_owned));
+        // The comment keeps one note's list from merging with, and renumbering, the next one's.
+        blocks.push(upgrades.join("\n\n<!-- -->\n\n"));
     }
     for kind in KINDS {
-        let items: Vec<_> = notes
+        let bodies: Vec<&str> = notes
             .iter()
             .filter(|n| n.kind == kind)
-            .map(|n| list_item(&n.body))
+            .map(|n| n.body.as_str())
             .collect();
-        if !items.is_empty() {
+        if !bodies.is_empty() {
             let title = format!("{}{}", kind[..1].to_ascii_uppercase(), &kind[1..]);
             blocks.push(format!("### {title}"));
-            blocks.push(items.join("\n"));
+            // One item of several blocks makes the whole list loose, so every item is spaced.
+            let loose = bodies.iter().any(|b| b.contains("\n\n"));
+            let items: Vec<_> = bodies.into_iter().map(list_item).collect();
+            blocks.push(items.join(if loose { "\n\n" } else { "\n" }));
         }
     }
     if notes.is_empty() {

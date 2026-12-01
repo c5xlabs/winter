@@ -20,6 +20,8 @@ impl Repo {
         }
         std::os::unix::fs::symlink(real.join(".tools"), repo.path(".tools")).unwrap();
         repo.git(&["init", "--quiet", "--initial-branch=master"]);
+        // `cut` runs git with the host's configuration; this decides how it abbreviates.
+        repo.git(&["config", "core.abbrev", "7"]);
         repo
     }
     fn path(&self, path: &str) -> PathBuf {
@@ -33,7 +35,11 @@ impl Repo {
         fs::read_to_string(self.path(path)).unwrap()
     }
     fn git(&self, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let mut cmd = Command::new("git");
+        for key in GIT_REDIRECTS.into_iter().chain(["GIT_INDEX_FILE"]) {
+            cmd.env_remove(key);
+        }
+        let output = cmd
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
             .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
@@ -114,6 +120,7 @@ fn a_section_orders_upgrades_and_kinds_and_lists_commits_since_the_previous_stab
         repo.read("CHANGELOG.md"),
         format!(
             "# Changelog\n\n## 0.2.0\n\n### Upgrade notes\n\nAccept a prerelease suffix.\n\n\
+             <!-- -->\n\n\
              Use `--new`.\n\n### Added\n\n- `winter sample` is new.\n\n### Changed\n\n\
              - `winter --version` prints the full version.\n\n### Removed\n\n- `--old` is gone.\n\n\
              ### Fixed\n\n- `winter --help` lists every command.\n\n### Installing\n\n\
@@ -226,6 +233,41 @@ fn multi_block_and_long_bodies_pass_the_gates() {
             .contains("- `--old` is gone:\n\n  - one\n  - two\n")
     );
     repo.assert_gates_pass();
+}
+
+#[test]
+fn lists_and_blocks_from_separate_notes_stay_apart() {
+    for (first, second) in [
+        ("1. Stop.\n2. Start.", "1. Edit.\n2. Save."),
+        ("- Stop.", "- Edit."),
+    ] {
+        let repo = Repo::new();
+        repo.commit("initial");
+        for (id, upgrade) in [("a", first), ("b", second)] {
+            repo.write(
+                &format!("changes/unreleased/{id}.md"),
+                &format!("---\nkind: removed\n---\n\n`{id}` is gone.\n\n## Upgrade\n\n{upgrade}\n"),
+            );
+        }
+        for (id, body) in [
+            ("c", "`c` reads:\n\n| a |\n| - |\n| 1 |"),
+            ("d", "`d` is new."),
+            ("e", "`e` runs:\n\n```sh\nwinter\n```"),
+            ("f", "`f` is new."),
+        ] {
+            repo.write(
+                &format!("changes/unreleased/{id}.md"),
+                &format!("---\nkind: added\n---\n\n{body}\n"),
+            );
+        }
+        repo.assert_gates_pass();
+        repo.cut("0.1.0").unwrap();
+        assert!(
+            repo.read("CHANGELOG.md")
+                .contains(&format!("{first}\n\n<!-- -->\n\n{second}\n"))
+        );
+        repo.assert_gates_pass();
+    }
 }
 
 #[test]

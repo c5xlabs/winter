@@ -6,7 +6,7 @@
 mod cut;
 pub use cut::cut;
 
-use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -278,6 +278,7 @@ fn note_rules(text: &str) -> Vec<String> {
             "HTML heading `<{tag}>` is not allowed; the only heading is one `## {UPGRADE}`"
         ));
     }
+    rules.extend(copy_rules(body));
     let body = Body::parse(body);
     if !body.description {
         rules.push("empty body".into());
@@ -368,6 +369,66 @@ fn html_headings(markdown: &str) -> Vec<String> {
             matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6").then(|| name.to_owned())
         })
         .collect()
+}
+
+/// The rules that keep a body valid once `cut` copies it into `CHANGELOG.md`, as a list item
+/// beside the other notes.
+fn copy_rules(markdown: &str) -> Vec<String> {
+    let mut rules = Vec::new();
+    let parser = Parser::new(markdown);
+    let mut definitions: Vec<_> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(label, _)| label.to_owned())
+        .collect();
+    definitions.sort();
+    for label in definitions {
+        rules.push(format!(
+            "link reference definition `[{label}]` is not allowed; write the link inline"
+        ));
+    }
+    let mut first = true;
+    for event in parser {
+        match &event {
+            Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) | Event::Html(_) => {
+                continue;
+            }
+            Event::Start(Tag::List(_)) if first => {
+                rules.push("the body must not open with a list".into());
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
+                rules.push("indented code block is not allowed; fence it".into());
+            }
+            Event::Start(
+                Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                }
+                | Tag::Image {
+                    link_type,
+                    dest_url,
+                    ..
+                },
+            ) if *link_type != LinkType::Email && !has_scheme(dest_url) => {
+                rules.push(format!(
+                    "relative link `{dest_url}` is not allowed; use a full URL"
+                ));
+            }
+            _ => (),
+        }
+        first = false;
+    }
+    rules
+}
+
+fn has_scheme(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    })
 }
 
 struct Body {
@@ -638,6 +699,37 @@ mod tests {
             &note("kind: removed", "Text.\n\n## Upgrade"),
             "empty `## Upgrade` section",
         );
+    }
+
+    #[test]
+    fn bodies_that_would_break_the_changelog_are_rejected() {
+        for (body, rule) in [
+            ("- one\n- two", "must not open with a list"),
+            ("1. one", "must not open with a list"),
+            ("<!-- c -->\n\n- one", "must not open with a list"),
+            ("Text.\n\n    indented", "indented code block"),
+            ("See [it](../README.md).", "relative link `../README.md`"),
+            ("See [it](#installing).", "relative link `#installing`"),
+            ("See ![it](a.png).", "relative link `a.png`"),
+            (
+                "Text.\n\n[g]: https://example.invalid",
+                "link reference definition `[g]`",
+            ),
+        ] {
+            rejected(&note("kind: added", body), rule);
+        }
+        for body in [
+            "Text:\n\n- one\n- two",
+            "```sh\nx\n```",
+            "See [it](https://example.invalid/a), <https://example.invalid>, <a@example.invalid>.",
+            "Text.\n\n## Upgrade\n\n1. one\n2. two",
+        ] {
+            assert_eq!(
+                note_rules(&note("kind: added", body)),
+                Vec::<String>::new(),
+                "{body:?}"
+            );
+        }
     }
 
     #[test]
