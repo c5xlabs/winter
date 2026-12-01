@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use winter_platform::Version;
 
 const NOTES: &str = "changes";
 const README: &str = "README.md";
@@ -103,7 +104,7 @@ fn walk(root: &Path, report: &mut Report) {
     let mut ids = BTreeMap::new();
     let mut released = Vec::new();
     for entry in entries(root, NOTES, report) {
-        if entry.kind.is_dir() && (entry.name == UNRELEASED || is_version(&entry.name)) {
+        if entry.kind.is_dir() && (entry.name == UNRELEASED || is_stable_version(&entry.name)) {
             for note in entries(root, &entry.path, report) {
                 check_file(root, &note, &mut ids, report);
             }
@@ -177,15 +178,9 @@ fn is_id(id: &str) -> bool {
     })
 }
 
-// A stable version: three decimal numbers without leading zeros.
-fn is_version(name: &str) -> bool {
-    let parts: Vec<_> = name.split('.').collect();
-    parts.len() == 3
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && p.bytes().all(|b| b.is_ascii_digit())
-                && (*p == "0" || !p.starts_with('0'))
-        })
+// A release version without a prerelease part, which the grammar introduces with `-`.
+fn is_stable_version(name: &str) -> bool {
+    Version::parse(name).is_ok() && !name.contains('-')
 }
 
 #[derive(Default)]
@@ -269,6 +264,11 @@ fn note_rules(text: &str) -> Vec<String> {
     if breaking && !matches!(kind, Some("changed" | "removed")) {
         rules.push("`breaking: true` is only allowed on changed or removed".into());
     }
+    for tag in html_headings(body) {
+        rules.push(format!(
+            "HTML heading `<{tag}>` is not allowed; the only heading is one `## {UPGRADE}`"
+        ));
+    }
     let body = Body::parse(body);
     if !body.description {
         rules.push("empty body".into());
@@ -324,10 +324,41 @@ fn outline(markdown: &str) -> (bool, Vec<(Heading, bool)>) {
                 Some((_, content)) => *content |= !text.trim().is_empty(),
                 None => preamble |= !text.trim().is_empty(),
             },
+            Event::SoftBreak | Event::HardBreak if open => {
+                if let Some((heading, _)) = sections.last_mut() {
+                    heading.text.push(' ');
+                }
+            }
             _ => (),
         }
     }
     (preamble, sections)
+}
+
+/// The `<h1>` to `<h6>` tags in a Markdown document's raw HTML, outside comments.
+fn html_headings(markdown: &str) -> Vec<String> {
+    let html: String = Parser::new(markdown)
+        .filter_map(|event| match event {
+            Event::Html(html) | Event::InlineHtml(html) => Some(html.into_string()),
+            _ => None,
+        })
+        .collect();
+    let mut rest = html.to_ascii_lowercase();
+    while let Some(start) = rest.find("<!--") {
+        let end = rest[start + 2..]
+            .find("-->")
+            .map_or(rest.len(), |i| start + 2 + i + 3);
+        rest.replace_range(start..end, " ");
+    }
+    rest.split('<')
+        .skip(1)
+        .filter_map(|tag| {
+            let name = tag
+                .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .next()?;
+            matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6").then(|| name.to_owned())
+        })
+        .collect()
 }
 
 struct Body {
@@ -439,6 +470,8 @@ mod tests {
         );
         assert_eq!(note_rules(&breaking), Vec::<String>::new());
         assert_eq!(note_rules(UPGRADED), Vec::<String>::new());
+        let breaking_removal = UPGRADED.replace("kind: removed", "kind: removed\nbreaking: true");
+        assert_eq!(note_rules(&breaking_removal), Vec::<String>::new());
         assert_eq!(
             note_rules(&UPGRADED.replace('\n', "\r\n")),
             Vec::<String>::new()
@@ -561,6 +594,33 @@ mod tests {
             &note("kind: added", "Text.\n\n## Details\n\nMore."),
             "heading `Details` is not allowed",
         );
+        for body in [
+            "Text.\n\n<h2>Details</h2>",
+            "Text with <H2 id=\"x\">inline</H2>.",
+            "Text.\n\n<div>\n<h2\nclass=\"x\">Details</h2>\n</div>",
+            "Text.\n\n<!-- a --> <h2>Details</h2>",
+        ] {
+            rejected(&note("kind: added", body), "HTML heading `<h2>`");
+        }
+        for body in [
+            "Text.\n\n<!-- <h2>later</h2> -->",
+            "Text names `<h2>`.",
+            "Text.\n\n```html\n<h2>x</h2>\n```",
+            "Text.\n\n<hr>",
+        ] {
+            assert_eq!(
+                note_rules(&note("kind: added", body)),
+                Vec::<String>::new(),
+                "{body:?}"
+            );
+        }
+        for split in ["Up\ngrade\n---", "Up\\\ngrade\n---"] {
+            let rules = note_rules(&note("kind: removed", &format!("Text.\n\n{split}\n\nDo.")));
+            assert!(
+                rules.iter().any(|r| r.contains("heading `Up grade`")),
+                "{split:?}: {rules:?}"
+            );
+        }
         for body in ["", "  \n", "<!-- later -->"] {
             rejected(&note("kind: added", body), "empty body");
         }
@@ -613,6 +673,8 @@ mod tests {
             "### 0.1.0\n",
             "## 0.1.0-rc.1\n",
             "```md\n## 0.1.0\n```\n",
+            "> ## 0.1.0\n",
+            "- ## 0.1.0\n",
         ] {
             assert_eq!(
                 lines(&[

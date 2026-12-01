@@ -562,11 +562,13 @@ mod tests {
         std::fs::write(root.join("README.md"), "# Fixture\n").unwrap();
         let unreleased = root.join("changes/unreleased");
         std::fs::create_dir_all(&unreleased).unwrap();
-        std::fs::copy(
-            crate::root().join("changes/README.md"),
-            root.join("changes/README.md"),
-        )
-        .unwrap();
+        let readme = std::fs::read_to_string(crate::root().join("changes/README.md")).unwrap();
+        std::fs::write(root.join("changes/README.md"), &readme).unwrap();
+        // The example contributors copy is the `changed` note.
+        let (_, rest) = readme.split_once("```markdown\n").unwrap();
+        let (example, _) = rest.split_once("```\n").unwrap();
+        assert!(example.starts_with("---\nkind: changed"), "{example}");
+        std::fs::write(unreleased.join("a-changed-note.md"), example).unwrap();
         for kind in ["added", "deprecated", "fixed", "security"] {
             std::fs::write(
                 unreleased.join(format!("a-{kind}-note.md")),
@@ -574,21 +576,11 @@ mod tests {
             )
             .unwrap();
         }
-        for (kind, front) in [
-            (
-                "changed",
-                "kind: changed # required\nbreaking: true # optional",
-            ),
-            ("removed", "kind: removed"),
-        ] {
-            std::fs::write(
-                unreleased.join(format!("a-{kind}-note.md")),
-                format!(
-                    "---\n{front}\n---\n\n`winter --old` is {kind}.\n\n## Upgrade\n\nPass `--new`.\n"
-                ),
-            )
-            .unwrap();
-        }
+        std::fs::write(
+            unreleased.join("a-removed-note.md"),
+            "---\nkind: removed\n---\n\n`winter --old` is gone.\n\n## Upgrade\n\nPass `--new`.\n",
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
         for op in [Op::DprintCheck, Op::Rumdl, Op::NotesCheck] {
             execute(root, op, &cancel).unwrap();

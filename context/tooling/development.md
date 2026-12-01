@@ -67,6 +67,7 @@ tool fails with the expected pin, what was found, and `run ./scripts/bootstrap-d
 never installs or downloads anything (`RUSTUP_AUTO_INSTALL=0`, and dprint runs with a closed proxy so a missing plugin
 cache entry fails with the same guidance). actionlint runs with its shellcheck and pyflakes integrations disabled, so
 unrelated tools on `PATH` cannot change the result. After bootstrap `cargo dev check` runs offline and without services.
+
 `notes-check` (`cargo dev notes check`) validates every file under `changes/` against
 [the change note format](../../changes/README.md), and that each released directory has its `CHANGELOG.md` section. Each
 failure is one `notes: <path>: <rule>` line.
