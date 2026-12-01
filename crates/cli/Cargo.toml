@@ -6,6 +6,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+repository.workspace = true
+description = "Winter: the command-line interface for multi-repository development workspaces"
 rust-version.workspace = true
 
 [[bin]]
@@ -14,6 +16,9 @@ path = "src/main.rs"
 
 [dependencies]
 winter-platform.workspace = true
+
+[package.metadata.dist]
+dist = true
 
 [features]
 default = []

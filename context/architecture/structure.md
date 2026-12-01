@@ -133,7 +133,8 @@ launcher then ends by that signal, provided the reply was written.
   text only: a registered subcommand would take precedence over a legacy command name.
 - `cli.rs::classify` is the one parser. It discards argv[0] and leaves each route's tail unread; the raw `sample` tail
   never reaches clap.
-- `crates/cli/build.rs` exports the compile target, which `main.rs` injects into dispatch.
+- `crates/cli/build.rs` exports the compile target, which `main.rs` injects into dispatch. It also adds the ad-hoc
+  codesign link argument when the target is `x86_64-apple-darwin`.
 - `CliIdentity.version` comes from `winter`'s `CARGO_PKG_VERSION`. It never comes from platform metadata, argv[0] or the
   working directory.
 

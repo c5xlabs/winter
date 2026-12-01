@@ -10,7 +10,13 @@ version = "0.1.0"
 edition = "2024"
 license = "FSL-1.1-ALv2"
 publish = false
+repository = "https://github.com/c5xlabs/winter"
 rust-version = "1.99"
 
 [workspace.dependencies]
 winter-platform = { path = "crates/platform", default-features = false }
+
+# Release archives are built by cargo-dist; `cargo dev check` verifies the generated workflow (see context/tooling/development.md).
+[profile.dist]
+inherits = "release"
+lto = "thin"
