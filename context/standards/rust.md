@@ -2,7 +2,8 @@
 
 A finished change meets each rule.
 
-- **Naming:** crates are named `winter-*`, modules are snake_case, and there is no `mod.rs`.
+- **Naming:** the packaged CLI crate is named after its executable, `winter`; every other crate is named `winter-*`.
+  Modules are snake_case, and there is no `mod.rs`.
 - **Visibility:** modules are private by default. The public surface is only the `lib.rs` re-exports. Harness internals
   stay behind the private driver.
 - **Dependencies:** versions are declared in the consuming manifest and resolved in the committed `Cargo.lock`. A new
