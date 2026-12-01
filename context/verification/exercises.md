@@ -216,8 +216,10 @@ status` is clean at the end.
 
 1. Push the branch. With `gh run list --branch <branch>` and `gh run view <id>`, all four matrix jobs succeed, and each
    log shows bootstrap followed by the same `winter-dev: [i/N] ...` operation sequence. On a pull request the
-   `notes-owed` job also runs and succeeds when nothing is owed. When a pin in `dev-tools.env` changed, each job's
-   bootstrap step is cold and still finishes inside its step limit.
+   `notes-owed` job also runs and succeeds when nothing is owed. A change to `dev-tools.env`, `dprint.json` or
+   `rust-toolchain.toml` starts the tools cache over. For such a change, each job's bootstrap step finishes inside its
+   step limit on the first attempt of the first run that carries it; later runs restore the saved tools and prove
+   nothing about a cold start.
 2. Read `.github/workflows/check.yml`: no secrets, release or tag triggers, or publish steps, and the job token is
    `contents: read`.
 3. Push one commit with a single injected rustfmt violation to a throwaway branch, never the feature branch. Each job

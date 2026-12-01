@@ -355,14 +355,17 @@ impl Output {
         File::open(self._dir.path().join("out"))
     }
 }
-fn run(cmd: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Result<Output, String> {
-    let dir = match std::env::var_os("BLIZZARD_TMPDIR") {
-        Some(p) => tempfile::Builder::new()
-            .prefix("winter-driver-")
-            .tempdir_in(p),
-        None => tempfile::Builder::new().prefix("winter-driver-").tempdir(),
+/// A scratch directory under the lease's private temporary root when there is one.
+fn scratch_dir(prefix: &str) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    match std::env::var_os("BLIZZARD_TMPDIR") {
+        Some(p) => builder.tempdir_in(p),
+        None => builder.tempdir(),
     }
-    .map_err(|e| e.to_string())?;
+}
+fn run(cmd: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Result<Output, String> {
+    let dir = scratch_dir("winter-driver-").map_err(|e| e.to_string())?;
     let out = dir.path().join("out");
     let err = dir.path().join("err");
     cmd.stdout(Stdio::from(File::create(&out).map_err(|e| e.to_string())?))
@@ -809,15 +812,8 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use winter_test_harness::{Completion, RuntimeFixture, Termination, TestSignal, invoke};
 
-    // A scratch directory under the lease's private temporary root when there is one.
     pub fn scratch() -> tempfile::TempDir {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("winter-dev-test-");
-        match std::env::var_os("BLIZZARD_TMPDIR") {
-            Some(p) => builder.tempdir_in(p),
-            None => builder.tempdir(),
-        }
-        .unwrap()
+        scratch_dir("winter-dev-test-").unwrap()
     }
 
     fn executable(path: &Path, contents: &str) {

@@ -13,7 +13,8 @@ use std::time::Duration;
 pub const PIN_FILE: &str = "dev-tools.env";
 const PROBE: Duration = Duration::from_secs(30);
 const SETUP: &str = "run ./scripts/bootstrap-dev.sh (network required)";
-// A closed loopback port: dprint can read its plugin cache but can never download.
+// A closed loopback port: dprint can read its plugin cache but can never download, and
+// cargo-about cannot reach the network.
 const CLOSED_PROXY: &str = "http://127.0.0.1:1";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -346,5 +347,25 @@ mod tests {
         for key in ["NO_PROXY", "no_proxy"] {
             assert!(env.iter().any(|(k, v)| *k == key && v.is_none()), "{key}");
         }
+    }
+
+    #[test]
+    fn cargo_about_command_cannot_download_or_install() {
+        let cmd = cargo_about(Path::new("/"), Path::new("/x/cargo-about"));
+        let env: Vec<_> = cmd.get_envs().collect();
+        for key in ["HTTP_PROXY", "https_proxy", "ALL_PROXY"] {
+            assert!(
+                env.iter()
+                    .any(|(k, v)| *k == key && *v == Some(CLOSED_PROXY.as_ref())),
+                "{key}"
+            );
+        }
+        for key in ["NO_PROXY", "no_proxy"] {
+            assert!(env.iter().any(|(k, v)| *k == key && v.is_none()), "{key}");
+        }
+        assert!(
+            env.iter()
+                .any(|(k, v)| *k == "RUSTUP_AUTO_INSTALL" && *v == Some("0".as_ref()))
+        );
     }
 }

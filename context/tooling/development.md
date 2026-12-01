@@ -62,15 +62,17 @@ wrapper does the same from any working directory, selecting this checkout's pinn
 configurations. It prints `winter-dev: [i/N] <name>` before each operation and `ok` or `FAILED` after it with the failed
 operation's retained diagnostics, keeps going after a failure, and ends with `winter-dev: failed checks: <names>` and
 exit 1. `format`, `lint`, `architecture` and `notes check` run their slice of the same list. They and `check` never
-rewrite files; only `cargo dev format --write` does (`cargo fmt --all` and `dprint fmt`). Extra arguments are a usage
-error (exit 2); failed checks, missing prerequisites, timeouts and orchestration failures exit 1.
+rewrite files; the writers are `cargo dev format --write` (`cargo fmt --all` and `dprint fmt`), `cargo dev notes cut`
+and `cargo dev notices`. Extra arguments are a usage error (exit 2); failed checks, missing prerequisites, timeouts and
+orchestration failures exit 1.
 
 Before using a pinned tool, the driver verifies it with a bounded version probe of `.tools/bin/<tool>` against
 `dev-tools.env`, and checks that `cargo fmt` and `cargo clippy` exist in the pinned toolchain. A missing or mismatched
 tool fails with the expected pin, what was found, and `run ./scripts/bootstrap-dev.sh (network required)`; the driver
-never installs or downloads anything (`RUSTUP_AUTO_INSTALL=0`, and dprint runs with a closed proxy so a missing plugin
-cache entry fails with the same guidance). actionlint runs with its shellcheck and pyflakes integrations disabled, so
-unrelated tools on `PATH` cannot change the result. After bootstrap `cargo dev check` runs offline and without services.
+never installs or downloads anything (`RUSTUP_AUTO_INSTALL=0`, and dprint and cargo-about run with a closed proxy; a
+missing dprint plugin cache entry fails with the same guidance). actionlint runs with its shellcheck and pyflakes
+integrations disabled, so unrelated tools on `PATH` cannot change the result. After bootstrap `cargo dev check` runs
+offline and without services.
 
 `notes-check` (`cargo dev notes check`) validates every file under `changes/` against
 [the change note format](../../changes/README.md), and that each released directory has its `CHANGELOG.md` section. Each
