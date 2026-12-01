@@ -199,24 +199,38 @@ struct Group {
     reaped: bool,
     cleaned: bool,
 }
+// A group whose members have all gone, or are all zombies, is not an error: macOS reports EPERM
+// for the latter, and the caller's liveness check still requires the group to be gone.
+fn kill_group(pgid: libc::pid_t) -> io::Result<()> {
+    if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
+        let e = io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 impl Group {
     fn cleanup(&mut self) -> io::Result<()> {
+        self.cleanup_with(kill_group)
+    }
+    // Signals the group again for as long as a member lives: macOS can leave a child that was
+    // being forked out of a group signal, and waiting alone would let it run to completion.
+    fn cleanup_with(
+        &mut self,
+        mut signal: impl FnMut(libc::pid_t) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.cleaned {
             return Ok(());
         }
         if self.pgid <= 0 || self.pgid == unsafe { libc::getpgrp() } {
             return Err(io::Error::other("refusing unsafe process group"));
         }
-        if unsafe { libc::kill(-self.pgid, libc::SIGKILL) } != 0 {
-            let e = io::Error::last_os_error();
-            // macOS reports EPERM for a group whose only members are zombies; the
-            // liveness check below still requires the group to be gone.
-            if !matches!(e.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
-                return Err(e);
-            }
-        }
         let until = Instant::now() + REAP;
         loop {
+            // The unreaped child or a live member still reserves the group id here.
+            signal(self.pgid)?;
             if !self.reaped && self.child.try_wait()?.is_some() {
                 self.reaped = true;
             }
@@ -1562,29 +1576,66 @@ mod tests {
     }
 
     #[test]
-    fn emergency_guard_cleans_group_on_unwind() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("marker");
-        let child = Command::new("/bin/sh")
-            .arg("-c")
-            .arg("(/bin/sleep 0.3; printf bad > \"$1\") & wait")
-            .arg("sh")
-            .arg(&marker)
+    fn group_cleanup_signals_again_while_members_remain() {
+        let child = Command::new("/bin/sleep")
+            .arg("5")
             .process_group(0)
             .spawn()
             .unwrap();
         let pgid = child.id() as i32;
-        let result = std::panic::catch_unwind(|| {
-            let _guard = Group {
-                child,
-                pgid,
-                reaped: false,
-                cleaned: false,
-            };
+        let mut group = Group {
+            child,
+            pgid,
+            reaped: false,
+            cleaned: false,
+        };
+        // The first signal reaches nothing, as for a child forked while it was delivered.
+        let mut signals = 0;
+        group
+            .cleanup_with(|pgid| {
+                signals += 1;
+                if signals == 1 {
+                    Ok(())
+                } else {
+                    kill_group(pgid)
+                }
+            })
+            .unwrap();
+        assert!(signals > 1);
+        assert!(!group_has_live_members(pgid, Instant::now() + REAP).unwrap());
+    }
+
+    #[test]
+    fn emergency_guard_cleans_group_on_unwind() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        // The shell reports ready once it has started a descendant that outlives the cleanup.
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("/bin/sleep 5 & : > \"$1\"; wait")
+            .arg("sh")
+            .arg(&ready)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id() as i32;
+        let mut guard = Group {
+            child,
+            pgid,
+            reaped: false,
+            cleaned: false,
+        };
+        let deadline = Instant::now() + REAP;
+        while !ready.exists() {
+            assert!(guard.child.try_wait().unwrap().is_none(), "shell exited");
+            assert!(Instant::now() < deadline, "shell never became ready");
+            thread::sleep(POLL);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = guard;
             panic!("exercise emergency cleanup");
-        });
+        }));
         assert!(result.is_err());
-        thread::sleep(Duration::from_millis(500));
-        assert!(!marker.exists());
+        assert!(!group_has_live_members(pgid, Instant::now() + REAP).unwrap());
     }
 }
