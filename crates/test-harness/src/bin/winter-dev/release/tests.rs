@@ -932,6 +932,7 @@ fn the_release_body_job_alone_holds_write_access_and_no_secret() {
 
 const VERIFY_TAG: &str = "v0.1.0-rc.1";
 const VERIFY_COMMIT: &str = "1111111111111111111111111111111111111111";
+const TAG_OBJECT: &str = "3333333333333333333333333333333333333333";
 const ARCHIVES: [&str; 2] = [
     "winter-x86_64-unknown-linux-musl.tar.xz",
     "winter-aarch64-apple-darwin.tar.xz",
@@ -958,14 +959,17 @@ impl Published {
         write_script(
             &stub.join("bin/gh"),
             &format!(
-                "stub='{}'\nname=\"$(basename \"$3\")\"\nif [ -f \"$stub/unverified/$name\" ]; then echo 'verification failed' >&2; exit 1; fi\ncommit={VERIFY_COMMIT}\n[ -f \"$stub/commit/$name\" ] && commit=\"$(cat \"$stub/commit/$name\")\"\necho \"[{{\\\"verificationResult\\\":{{\\\"signature\\\":{{\\\"certificate\\\":{{\\\"sourceRepositoryDigest\\\":\\\"$commit\\\",\\\"buildSignerURI\\\":\\\"https://github.com/c5xlabs/winter/.github/workflows/release.yml@refs/tags/{VERIFY_TAG}\\\"}}}}}}}}]\"",
+                "stub='{}'\nname=\"$(basename \"$3\")\"\nif [ -f \"$stub/unverified/$name\" ]; then echo 'verification failed' >&2; exit 1; fi\ncommit={VERIFY_COMMIT}\n[ -f \"$stub/commit/$name\" ] && commit=\"$(cat \"$stub/commit/$name\")\"\nworkflow=release.yml\n[ -f \"$stub/workflow/$name\" ] && workflow=\"$(cat \"$stub/workflow/$name\")\"\necho \"[{{\\\"verificationResult\\\":{{\\\"signature\\\":{{\\\"certificate\\\":{{\\\"sourceRepositoryDigest\\\":\\\"$commit\\\",\\\"buildSignerURI\\\":\\\"https://github.com/c5xlabs/winter/.github/workflows/$workflow@refs/tags/{VERIFY_TAG}\\\"}}}}}}}}]\"",
                 stub.display()
             ),
         )
         .unwrap();
         write_script(
             &stub.join("bin/git"),
-            &format!("printf '{VERIFY_COMMIT}\\trefs/tags/{VERIFY_TAG}\\n'"),
+            &format!(
+                "stub='{}'\nif [ -f \"$stub/annotated\" ]; then printf '{TAG_OBJECT}\\trefs/tags/{VERIFY_TAG}\\n{VERIFY_COMMIT}\\trefs/tags/{VERIFY_TAG}^{{}}\\n'; else printf '{VERIFY_COMMIT}\\trefs/tags/{VERIFY_TAG}\\n'; fi",
+                stub.display()
+            ),
         )
         .unwrap();
         published
@@ -1194,5 +1198,25 @@ fn the_verify_workflow_holds_read_access_and_no_secret() {
     assert_eq!(
         permission(&release["jobs"]["custom-release-verify"], "contents").as_deref(),
         Some("read")
+    );
+}
+
+#[test]
+fn an_annotated_tag_is_peeled_to_the_commit_it_names() {
+    let release = Published::new();
+    release.mark("annotated", "tag", "");
+    release.run().passes();
+}
+
+#[test]
+fn an_attestation_built_by_another_workflow_fails_attestation() {
+    let release = Published::new();
+    release.mark("workflow", ARCHIVES[0], "other.yml");
+    release.run().verify_fails(
+        "attestation",
+        &format!(
+            "{} was not built by release.yml at {VERIFY_TAG}",
+            ARCHIVES[0]
+        ),
     );
 }
