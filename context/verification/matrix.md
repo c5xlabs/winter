@@ -7,7 +7,7 @@ Run every command from the checkout root after `./scripts/bootstrap-dev.sh`. The
 
 | ID                      | Command                                               | Scope                                                                  |
 | ----------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------- |
-| `winter:check`          | `cargo dev check`                                     | Every gate below plus build and tests.                                 |
+| `winter:check`          | `cargo dev check`                                     | Every gate below, notices freshness, build and tests.                  |
 | `winter:format-check`   | `cargo dev format`                                    | rustfmt, dprint (Markdown, JSON, TOML, workflow YAML, both scripts).   |
 | `winter:lint`           | `cargo dev lint`                                      | Clippy (both configurations), rumdl, actionlint, per-script `bash -n`. |
 | `winter:architecture`   | `cargo dev architecture`                              | Dependency allowlist and its self-tests.                               |
@@ -60,7 +60,8 @@ Every route and citation in this context. Setup: the operator's workspace. Succe
 
 ## Tools
 
-| ID            | Command                       | Purpose                                               |
-| ------------- | ----------------------------- | ----------------------------------------------------- |
-| `tool:cli`    | `./scripts/winter-cli --help` | Run this checkout's CLI from any directory.           |
-| `tool:sample` | `cargo dev sample -- inspect` | Development-only demonstration of the sample handoff. |
+| ID             | Command                       | Purpose                                               |
+| -------------- | ----------------------------- | ----------------------------------------------------- |
+| `tool:cli`     | `./scripts/winter-cli --help` | Run this checkout's CLI from any directory.           |
+| `tool:sample`  | `cargo dev sample -- inspect` | Development-only demonstration of the sample handoff. |
+| `tool:notices` | `cargo dev notices`           | Rewrite `THIRD-PARTY-NOTICES.md`.                     |

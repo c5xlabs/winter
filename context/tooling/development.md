@@ -19,9 +19,10 @@ Host prerequisites: rustup 1.28 or newer, a C linker toolchain (`cc`), Bash, cur
 
 Run `./scripts/bootstrap-dev.sh` explicitly once per checkout, with network access. It installs the pinned Rust
 toolchain, fetches locked crates, installs tools pinned in `dev-tools.env` into `.tools/`, and warms dprint's plugin
-cache. Re-running reuses matching tools. Bootstrap also uses the rustup, Cargo and dprint caches. The commands below use
-locked, offline Cargo operations; offline use requires those caches and tools to have been populated for the host and
-any chosen target. Bootstrap is never implicit.
+cache. `cargo-about` and `actionlint` are prebuilt, checksum-verified downloads. Re-running reuses matching tools.
+Bootstrap also uses the rustup, Cargo and dprint caches. The commands below use locked, offline Cargo operations;
+offline use requires those caches and tools to have been populated for the host and any chosen target. Bootstrap is
+never implicit.
 
 The checkout's `cargo dev` alias runs the private `winter-dev` driver. From the repository root:
 
@@ -40,6 +41,7 @@ cargo dev architecture
 cargo dev notes check
 cargo dev notes cut X.Y.Z
 cargo dev notes owed origin/master HEAD
+cargo dev notices
 cargo dev run -- --help
 cargo dev sample -- inspect
 ./scripts/winter-cli --version
@@ -56,12 +58,12 @@ wrapper does the same from any working directory, selecting this checkout's pinn
 `cargo dev check` is the full local gate and is exactly what CI runs. It runs one ordered list of named operations:
 `rustfmt-check`, `dprint-check`, `clippy-production`, `clippy-development`, `rumdl`, `actionlint`,
 `bash-syntax-bootstrap`, `bash-syntax-winter-cli`, `architecture-self-test`, `architecture-allowlist`, `notes-check`,
-`build-production`, `build-development`, then the unit, component and service tiers in both configurations. It prints
-`winter-dev: [i/N] <name>` before each operation and `ok` or `FAILED` after it with the failed operation's retained
-diagnostics, keeps going after a failure, and ends with `winter-dev: failed checks: <names>` and exit 1. `format`,
-`lint`, `architecture` and `notes check` run their slice of the same list. They and `check` never rewrite files; only
-`cargo dev format --write` does (`cargo fmt --all` and `dprint fmt`). Extra arguments are a usage error (exit 2); failed
-checks, missing prerequisites, timeouts and orchestration failures exit 1.
+`notices-check`, `build-production`, `build-development`, then the unit, component and service tiers in both
+configurations. It prints `winter-dev: [i/N] <name>` before each operation and `ok` or `FAILED` after it with the failed
+operation's retained diagnostics, keeps going after a failure, and ends with `winter-dev: failed checks: <names>` and
+exit 1. `format`, `lint`, `architecture` and `notes check` run their slice of the same list. They and `check` never
+rewrite files; only `cargo dev format --write` does (`cargo fmt --all` and `dprint fmt`). Extra arguments are a usage
+error (exit 2); failed checks, missing prerequisites, timeouts and orchestration failures exit 1.
 
 Before using a pinned tool, the driver verifies it with a bounded version probe of `.tools/bin/<tool>` against
 `dev-tools.env`, and checks that `cargo fmt` and `cargo clippy` exist in the pinned toolchain. A missing or mismatched
@@ -83,6 +85,12 @@ writing nothing, when `X.Y.Z` is not a stable version or the notes fail validati
 `cargo dev notes owed <base> <head>` judges the commits in `<base>..<head>` by
 [the owed rules](../../changes/README.md#when-a-note-is-owed). It needs the history back to their merge base, is not
 part of `cargo dev check`, and prints one `notes-owed: <sha> <subject>: <rule>` line per failure and exits 1.
+
+`cargo dev notices` writes `THIRD-PARTY-NOTICES.md`, offline, from the production dependency graph of package `winter`
+(default features, the release targets), as `about.toml` and `about.hbs` select and render it. Rerun it after any
+dependency change; `notices-check` fails while the committed file differs from what it would write. A version bump
+refreshes `Cargo.lock` first (`cargo update --workspace --offline`). A dependency under a license `about.toml` does not
+accept fails both until it is accepted there.
 
 Focused `cargo dev test <tier> --configuration <c> --filter TEXT` remains the quick feedback loop: it runs one tier and
 reuses the same build artifacts as the full gate.

@@ -24,19 +24,19 @@ else
 fi
 
 # 3. Pins: parsed, never sourced.
-DPRINT_VERSION="" RUMDL_VERSION="" ACTIONLINT_VERSION=""
+DPRINT_VERSION="" RUMDL_VERSION="" ACTIONLINT_VERSION="" CARGO_ABOUT_VERSION=""
 while IFS= read -r line || [[ -n "$line" ]]; do
 	[[ "$line" =~ ^[A-Z_]+=[^[:space:]]+$ ]] || die "dev-tools.env: invalid line: $line"
 	key="${line%%=*}"
 	value="${line#*=}"
 	case "$key" in
-	DPRINT_VERSION | RUMDL_VERSION | ACTIONLINT_VERSION) ;;
+	DPRINT_VERSION | RUMDL_VERSION | ACTIONLINT_VERSION | CARGO_ABOUT_VERSION) ;;
 	*) die "dev-tools.env: unknown key: $line" ;;
 	esac
 	[[ -z "${!key}" ]] || die "dev-tools.env: duplicate key: $line"
 	printf -v "$key" '%s' "$value"
 done <dev-tools.env
-for key in DPRINT_VERSION RUMDL_VERSION ACTIONLINT_VERSION; do
+for key in DPRINT_VERSION RUMDL_VERSION ACTIONLINT_VERSION CARGO_ABOUT_VERSION; do
 	[[ -n "${!key}" ]] || die "dev-tools.env: missing key: $key"
 done
 
@@ -61,6 +61,10 @@ install_cargo_tool() {
 install_cargo_tool dprint dprint "$DPRINT_VERSION"
 install_cargo_tool rumdl rumdl "$RUMDL_VERSION"
 
+# One scratch directory for the prebuilt downloads.
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
 # 7. actionlint, verified against the release checksums.
 if [[ "$("$tools/bin/actionlint" -version 2>/dev/null | head -n1 || true)" == "$ACTIONLINT_VERSION" ]]; then
 	echo "reusing actionlint $ACTIONLINT_VERSION"
@@ -78,8 +82,6 @@ else
 	archive="actionlint_${ACTIONLINT_VERSION}_${os}_${arch}.tar.gz"
 	checksums="actionlint_${ACTIONLINT_VERSION}_checksums.txt"
 	base="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
-	work="$(mktemp -d)"
-	trap 'rm -rf "$work"' EXIT
 	(
 		cd "$work"
 		curl -fsSL -o "$archive" "$base/$archive"
@@ -94,6 +96,38 @@ else
 	echo "installed actionlint $ACTIONLINT_VERSION (checksum verified)"
 fi
 
-# 8. Warm the dprint plugin cache.
+# 8. cargo-about, verified against the release checksum.
+if [[ "$("$tools/bin/cargo-about" --version 2>/dev/null || true)" == "cargo-about $CARGO_ABOUT_VERSION" ]]; then
+	echo "reusing cargo-about $CARGO_ABOUT_VERSION"
+else
+	case "$(uname -s)" in
+	Linux) os=unknown-linux-musl ;;
+	Darwin) os=apple-darwin ;;
+	*) die "unsupported OS for cargo-about: $(uname -s)" ;;
+	esac
+	case "$(uname -m)" in
+	x86_64 | amd64) arch=x86_64 ;;
+	arm64 | aarch64) arch=aarch64 ;;
+	*) die "unsupported architecture for cargo-about: $(uname -m)" ;;
+	esac
+	release="cargo-about-${CARGO_ABOUT_VERSION}-${arch}-${os}"
+	archive="$release.tar.gz"
+	base="https://github.com/EmbarkStudios/cargo-about/releases/download/${CARGO_ABOUT_VERSION}"
+	(
+		cd "$work"
+		curl -fsSL -o "$archive" "$base/$archive"
+		curl -fsSL -o "$archive.sha256" "$base/$archive.sha256"
+		# The release publishes the bare digest, without the file name the checker needs.
+		printf '%s  %s\n' "$(<"$archive.sha256")" "$archive" >expected
+		"${sha_check[@]}" expected || die "checksum mismatch for $archive"
+		tar -xzf "$archive" "$release/cargo-about"
+	)
+	install -m 0755 "$work/$release/cargo-about" "$tools/bin/cargo-about"
+	[[ "$("$tools/bin/cargo-about" --version)" == "cargo-about $CARGO_ABOUT_VERSION" ]] ||
+		die "installed cargo-about does not report $CARGO_ABOUT_VERSION"
+	echo "installed cargo-about $CARGO_ABOUT_VERSION (checksum verified)"
+fi
+
+# 9. Warm the dprint plugin cache.
 "$tools/bin/dprint" output-resolved-config >/dev/null
 echo "bootstrap complete"

@@ -3,7 +3,8 @@
 
 use super::tools::{self, Tool};
 use super::{
-    Configuration, Tier, build, cargo, cargo_plain, checked, features, metadata_bytes, notes, test,
+    Configuration, Tier, build, cargo, cargo_plain, checked, features, metadata_bytes, notes,
+    notices, test,
 };
 use std::path::Path;
 use std::process::Command;
@@ -16,6 +17,7 @@ pub enum Slice {
     Lint,
     Architecture,
     Notes,
+    Notices,
     Build,
     Test,
 }
@@ -32,6 +34,7 @@ pub enum Op {
     ArchitectureSelfTest,
     ArchitectureAllowlist,
     NotesCheck,
+    NoticesCheck,
     Build(Configuration),
     Test(Tier, Configuration),
 }
@@ -68,6 +71,7 @@ impl Op {
             Op::ArchitectureSelfTest => "architecture-self-test".into(),
             Op::ArchitectureAllowlist => "architecture-allowlist".into(),
             Op::NotesCheck => "notes-check".into(),
+            Op::NoticesCheck => "notices-check".into(),
             Op::Build(c) => format!("build-{}", config_name(c)),
             Op::Test(t, c) => format!(
                 "test-{}-{}",
@@ -93,6 +97,7 @@ pub fn slice(which: Slice) -> Vec<Op> {
             .collect(),
         Slice::Architecture => vec![Op::ArchitectureSelfTest, Op::ArchitectureAllowlist],
         Slice::Notes => vec![Op::NotesCheck],
+        Slice::Notices => vec![Op::NoticesCheck],
         Slice::Build => BOTH.into_iter().map(Op::Build).collect(),
         Slice::Test => TIERS
             .into_iter()
@@ -108,6 +113,7 @@ pub fn all() -> Vec<Op> {
         Slice::Lint,
         Slice::Architecture,
         Slice::Notes,
+        Slice::Notices,
         Slice::Build,
         Slice::Test,
     ]
@@ -172,6 +178,7 @@ pub fn execute(root: &Path, op: Op, cancel: &AtomicBool) -> Result<(), String> {
         Op::ArchitectureSelfTest => architecture_self_test(root, cancel),
         Op::ArchitectureAllowlist => architecture_allowlist(root, cancel),
         Op::NotesCheck => notes::check(root),
+        Op::NoticesCheck => notices::check(root, cancel),
         Op::Build(c) => build(root, c, cancel).map(|_| ()),
         Op::Test(t, c) => test(root, t, c, None, cancel),
     }
@@ -281,6 +288,7 @@ mod tests {
             Slice::Lint,
             Slice::Architecture,
             Slice::Notes,
+            Slice::Notices,
             Slice::Build,
             Slice::Test,
         ] {
@@ -306,6 +314,7 @@ mod tests {
                 "architecture-self-test",
                 "architecture-allowlist",
                 "notes-check",
+                "notices-check",
                 "build-production",
                 "build-development",
                 "test-unit-production",
@@ -602,6 +611,7 @@ mod tests {
                 head: "HEAD".into()
             })
         );
+        assert_eq!(parse(&a(&["notices"])), Ok(Task::Notices));
         assert_eq!(parse(&a(&["format"])), Ok(Task::Format { write: false }));
         assert_eq!(
             parse(&a(&["format", "--write"])),
@@ -619,6 +629,8 @@ mod tests {
             &["notes", "owed"],
             &["notes", "owed", "main"],
             &["notes", "owed", "main", "HEAD", "x"],
+            &["notices", "x"],
+            &["notices", "check"],
         ] {
             assert!(parse(&a(bad)).is_err(), "{bad:?}");
         }

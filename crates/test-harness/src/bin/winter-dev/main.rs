@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod checks;
 mod notes;
+mod notices;
 mod tools;
 
 const DEADLINE: Duration = Duration::from_secs(15 * 60);
@@ -48,6 +49,7 @@ enum Task {
     NotesCheck,
     NotesCut(String),
     NotesOwed { base: OsString, head: OsString },
+    Notices,
 }
 
 fn parse(args: &[OsString]) -> Result<Task, &'static str> {
@@ -94,6 +96,13 @@ fn parse(args: &[OsString]) -> Result<Task, &'static str> {
             _ => Err("expected notes check, notes cut X.Y.Z, or notes owed <base> <head>"),
         };
     }
+    if args.first().is_some_and(|x| x == "notices") {
+        return if args.len() == 1 {
+            Ok(Task::Notices)
+        } else {
+            Err("expected notices")
+        };
+    }
     if args.first().is_some_and(|x| x == "format") {
         return match &args[1..] {
             [] => Ok(Task::Format { write: false }),
@@ -114,7 +123,7 @@ fn parse(args: &[OsString]) -> Result<Task, &'static str> {
         ),
         _ => {
             return Err(
-                "expected build, test, run, sample, check, format, lint, architecture, or notes",
+                "expected build, test, run, sample, check, format, lint, architecture, notes, or notices",
             );
         }
     };
@@ -770,6 +779,7 @@ fn main() {
                 }
             })
         }
+        Task::Notices => notices::write(&root, &cancel),
         Task::Format { write: false } => verb(&root, checks::Slice::Format, &cancel),
         Task::Format { write: true } => checks::run_ops(&checks::format_write(), &cancel, |op| {
             checks::execute(&root, op, &cancel)

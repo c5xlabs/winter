@@ -21,12 +21,13 @@ pub struct Pins {
     pub dprint: String,
     pub rumdl: String,
     pub actionlint: String,
+    pub cargo_about: String,
 }
 
-/// Mirrors `bootstrap-dev.sh`: only `^[A-Z_]+=\S+$` lines, exactly the three known keys,
+/// Mirrors `bootstrap-dev.sh`: only `^[A-Z_]+=\S+$` lines, exactly the four known keys,
 /// no duplicates, no expansion.
 pub fn parse_pins(text: &str) -> Result<Pins, String> {
-    let (mut dprint, mut rumdl, mut actionlint) = (None, None, None);
+    let (mut dprint, mut rumdl, mut actionlint, mut cargo_about) = (None, None, None, None);
     for line in text.lines() {
         let valid = line.split_once('=').is_some_and(|(k, v)| {
             !k.is_empty()
@@ -42,6 +43,7 @@ pub fn parse_pins(text: &str) -> Result<Pins, String> {
             "DPRINT_VERSION" => &mut dprint,
             "RUMDL_VERSION" => &mut rumdl,
             "ACTIONLINT_VERSION" => &mut actionlint,
+            "CARGO_ABOUT_VERSION" => &mut cargo_about,
             _ => return Err(format!("{PIN_FILE}: unknown key: {line}")),
         };
         if slot.is_some() {
@@ -54,6 +56,7 @@ pub fn parse_pins(text: &str) -> Result<Pins, String> {
         dprint: need(dprint, "DPRINT_VERSION")?,
         rumdl: need(rumdl, "RUMDL_VERSION")?,
         actionlint: need(actionlint, "ACTIONLINT_VERSION")?,
+        cargo_about: need(cargo_about, "CARGO_ABOUT_VERSION")?,
     })
 }
 
@@ -62,6 +65,7 @@ pub enum Tool {
     Dprint,
     Rumdl,
     Actionlint,
+    CargoAbout,
 }
 impl Tool {
     pub fn bin(self) -> &'static str {
@@ -69,6 +73,7 @@ impl Tool {
             Tool::Dprint => "dprint",
             Tool::Rumdl => "rumdl",
             Tool::Actionlint => "actionlint",
+            Tool::CargoAbout => "cargo-about",
         }
     }
     fn pin(self, pins: &Pins) -> &str {
@@ -76,6 +81,7 @@ impl Tool {
             Tool::Dprint => &pins.dprint,
             Tool::Rumdl => &pins.rumdl,
             Tool::Actionlint => &pins.actionlint,
+            Tool::CargoAbout => &pins.cargo_about,
         }
     }
     fn probe(self) -> &'static str {
@@ -84,7 +90,7 @@ impl Tool {
             _ => "--version",
         }
     }
-    // dprint and rumdl print `<name> <version>`; actionlint prints the bare version first.
+    // dprint, rumdl and cargo-about print `<name> <version>`; actionlint prints the bare version first.
     fn matches(self, output: &str, pin: &str) -> bool {
         let first = output.lines().next().unwrap_or("").trim();
         match self {
@@ -169,11 +175,23 @@ pub fn preflight_component(
 pub fn dprint(root: &Path, tool: &Path, mode: &str) -> Command {
     let mut cmd = Command::new(tool);
     cmd.arg(mode).current_dir(root);
+    close_network(&mut cmd);
+    cmd
+}
+
+fn close_network(cmd: &mut Command) {
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         cmd.env(key, CLOSED_PROXY)
             .env(key.to_lowercase(), CLOSED_PROXY);
     }
     cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+}
+
+/// A cargo-about command that cannot reach the network, directly or through the Cargo it spawns.
+pub fn cargo_about(root: &Path, tool: &Path) -> Command {
+    let mut cmd = Command::new(tool);
+    cmd.current_dir(root).env("RUSTUP_AUTO_INSTALL", "0");
+    close_network(&mut cmd);
     cmd
 }
 
@@ -194,8 +212,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    pub const GOOD: &str =
-        "DPRINT_VERSION=0.64.3\nRUMDL_VERSION=0.3.2\nACTIONLINT_VERSION=1.7.12\n";
+    pub const GOOD: &str = "DPRINT_VERSION=0.64.3\nRUMDL_VERSION=0.3.2\nACTIONLINT_VERSION=1.7.12\nCARGO_ABOUT_VERSION=0.8.4\n";
 
     pub fn script(path: &Path, body: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -214,6 +231,7 @@ mod tests {
         assert_eq!(pins.dprint, "0.64.3");
         assert_eq!(pins.rumdl, "0.3.2");
         assert_eq!(pins.actionlint, "1.7.12");
+        assert_eq!(pins.cargo_about, "0.8.4");
         // No trailing newline is accepted too.
         assert!(parse_pins(GOOD.trim_end()).is_ok());
     }
@@ -231,6 +249,10 @@ mod tests {
             (
                 "DPRINT_VERSION=1\nRUMDL_VERSION=1\n",
                 "missing key: ACTIONLINT_VERSION",
+            ),
+            (
+                "DPRINT_VERSION=1\nRUMDL_VERSION=1\nACTIONLINT_VERSION=1\n",
+                "missing key: CARGO_ABOUT_VERSION",
             ),
         ] {
             let e = parse_pins(text).unwrap_err();
@@ -259,6 +281,30 @@ mod tests {
     }
 
     #[test]
+    fn cargo_about_is_preflighted_like_the_other_tools() {
+        let dir = fixture();
+        let cancel = AtomicBool::new(false);
+        let path = tool_path(dir.path(), Tool::CargoAbout);
+        let e = preflight(dir.path(), Tool::CargoAbout, &cancel).unwrap_err();
+        assert!(
+            e.contains("cargo-about 0.8.4") && e.contains("not found"),
+            "{e}"
+        );
+        assert!(e.contains("./scripts/bootstrap-dev.sh"), "{e}");
+        script(&path, "echo 'cargo-about 0.9.0'");
+        let e = preflight(dir.path(), Tool::CargoAbout, &cancel).unwrap_err();
+        assert!(
+            e.contains("0.8.4") && e.contains("found `cargo-about 0.9.0`"),
+            "{e}"
+        );
+        script(&path, "echo 'cargo-about 0.8.4'");
+        assert_eq!(
+            preflight(dir.path(), Tool::CargoAbout, &cancel).unwrap(),
+            path
+        );
+    }
+
+    #[test]
     fn probe_only_invokes_version_and_installs_nothing() {
         let dir = fixture();
         let marker = dir.path().join("marker");
@@ -266,6 +312,7 @@ mod tests {
             (Tool::Dprint, "dprint 0.64.3", "--version"),
             (Tool::Rumdl, "rumdl 0.3.2", "--version"),
             (Tool::Actionlint, "1.7.12", "-version"),
+            (Tool::CargoAbout, "cargo-about 0.8.4", "--version"),
         ] {
             script(
                 &tool_path(dir.path(), tool),
@@ -279,14 +326,14 @@ mod tests {
         }
         assert_eq!(
             fs::read_to_string(&marker).unwrap(),
-            "--version\n--version\n-version\n"
+            "--version\n--version\n-version\n--version\n"
         );
         let mut files: Vec<_> = fs::read_dir(dir.path().join(".tools/bin"))
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
         files.sort();
-        assert_eq!(files, ["actionlint", "dprint", "rumdl"]);
+        assert_eq!(files, ["actionlint", "cargo-about", "dprint", "rumdl"]);
     }
 
     #[test]
