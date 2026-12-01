@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod checks;
 mod notes;
+mod notices;
 mod tools;
 
 const DEADLINE: Duration = Duration::from_secs(15 * 60);
@@ -48,6 +49,7 @@ enum Task {
     NotesCheck,
     NotesCut(String),
     NotesOwed { base: OsString, head: OsString },
+    Notices,
 }
 
 fn parse(args: &[OsString]) -> Result<Task, &'static str> {
@@ -94,6 +96,13 @@ fn parse(args: &[OsString]) -> Result<Task, &'static str> {
             _ => Err("expected notes check, notes cut X.Y.Z, or notes owed <base> <head>"),
         };
     }
+    if args.first().is_some_and(|x| x == "notices") {
+        return if args.len() == 1 {
+            Ok(Task::Notices)
+        } else {
+            Err("expected notices")
+        };
+    }
     if args.first().is_some_and(|x| x == "format") {
         return match &args[1..] {
             [] => Ok(Task::Format { write: false }),
@@ -114,7 +123,7 @@ fn parse(args: &[OsString]) -> Result<Task, &'static str> {
         ),
         _ => {
             return Err(
-                "expected build, test, run, sample, check, format, lint, architecture, or notes",
+                "expected build, test, run, sample, check, format, lint, architecture, notes, or notices",
             );
         }
     };
@@ -346,14 +355,17 @@ impl Output {
         File::open(self._dir.path().join("out"))
     }
 }
-fn run(cmd: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Result<Output, String> {
-    let dir = match std::env::var_os("BLIZZARD_TMPDIR") {
-        Some(p) => tempfile::Builder::new()
-            .prefix("winter-driver-")
-            .tempdir_in(p),
-        None => tempfile::Builder::new().prefix("winter-driver-").tempdir(),
+/// A scratch directory under the lease's private temporary root when there is one.
+fn scratch_dir(prefix: &str) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    match std::env::var_os("BLIZZARD_TMPDIR") {
+        Some(p) => builder.tempdir_in(p),
+        None => builder.tempdir(),
     }
-    .map_err(|e| e.to_string())?;
+}
+fn run(cmd: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Result<Output, String> {
+    let dir = scratch_dir("winter-driver-").map_err(|e| e.to_string())?;
     let out = dir.path().join("out");
     let err = dir.path().join("err");
     cmd.stdout(Stdio::from(File::create(&out).map_err(|e| e.to_string())?))
@@ -770,6 +782,7 @@ fn main() {
                 }
             })
         }
+        Task::Notices => notices::write(&root, &cancel),
         Task::Format { write: false } => verb(&root, checks::Slice::Format, &cancel),
         Task::Format { write: true } => checks::run_ops(&checks::format_write(), &cancel, |op| {
             checks::execute(&root, op, &cancel)
@@ -799,15 +812,8 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use winter_test_harness::{Completion, RuntimeFixture, Termination, TestSignal, invoke};
 
-    // A scratch directory under the lease's private temporary root when there is one.
     pub fn scratch() -> tempfile::TempDir {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("winter-dev-test-");
-        match std::env::var_os("BLIZZARD_TMPDIR") {
-            Some(p) => builder.tempdir_in(p),
-            None => builder.tempdir(),
-        }
-        .unwrap()
+        scratch_dir("winter-dev-test-").unwrap()
     }
 
     fn executable(path: &Path, contents: &str) {

@@ -2,7 +2,8 @@
 name = "winter-test-harness"
 version.workspace = true
 edition.workspace = true
-publish = false
+license.workspace = true
+publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]

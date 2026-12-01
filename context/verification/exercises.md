@@ -187,6 +187,7 @@ status` is clean at the end.
    - a workflow typo → `actionlint`
    - an untracked `changes/unreleased/bad.md` holding only `kind: added` frontmatter → `notes-check`, naming the file
      (delete it to restore)
+   - an edited line in `THIRD-PARTY-NOTICES.md` → `notices-check`
    - a syntax error in `scripts/winter-cli` → `bash-syntax-winter-cli`
    - a failing `assert!` in a unit test → `test-unit-*`
    - each of these `crates/cli/Cargo.toml` edges → `architecture-allowlist`, with package names and kind or condition in
@@ -199,17 +200,26 @@ status` is clean at the end.
 4. Pinned-tool failures: renaming `.tools/bin/rumdl` makes `cargo dev lint` exit 1 with bootstrap guidance and download
    nothing; `RUMDL_VERSION=0.0.0` in a scratch edit of `dev-tools.env` gives a mismatch diagnostic; pointing
    `DPRINT_CACHE_DIR` at an empty directory makes `cargo dev format` fail with plugin-cache guidance and leaves that
-   directory without plugins.
+   directory without plugins. Renaming `.tools/bin/cargo-about` makes `cargo dev notices` exit 1 with bootstrap
+   guidance. With `.tools/bin/cargo-about` removed and a `curl` stand-in first on `PATH` that writes one fixed
+   64-hex-digit line to its `-o` target, `./scripts/bootstrap-dev.sh` exits 1 naming a checksum mismatch and
+   `.tools/bin/cargo-about` stays absent; rerun bootstrap to restore it.
 5. With executable marker-writing `shellcheck` and `pyflakes` files first on `PATH`, `cargo dev lint` writes no marker.
 6. Run `cargo dev check` with the network disabled (`unshare -rn` where permitted; otherwise proxy variables pointed at
    a closed loopback port, and record which): it passes. Then `cargo dev test unit --configuration production --filter
-   architecture` runs only that tier with no `Compiling` lines for unchanged crates and no format or lint sweep.
+   architecture` runs only that tier with no `Compiling` lines for unchanged crates and no format or lint sweep. With
+   the network disabled the same way, `cargo dev notices` exits 0 and leaves `git status` unchanged.
+7. In a scratch copy of the checkout, bump `[workspace.package] version`, run `cargo update --workspace --offline` and
+   `cargo dev notices`: `THIRD-PARTY-NOTICES.md` is byte-identical to the checkout's.
 
 ## CI exercise
 
 1. Push the branch. With `gh run list --branch <branch>` and `gh run view <id>`, all four matrix jobs succeed, and each
    log shows bootstrap followed by the same `winter-dev: [i/N] ...` operation sequence. On a pull request the
-   `notes-owed` job also runs and succeeds when nothing is owed.
+   `notes-owed` job also runs and succeeds when nothing is owed. A change to `dev-tools.env`, `dprint.json` or
+   `rust-toolchain.toml` starts the tools cache over. For such a change, each job's bootstrap step finishes inside its
+   step limit on the first attempt of the first run that carries it; later runs restore the saved tools and prove
+   nothing about a cold start.
 2. Read `.github/workflows/check.yml`: no secrets, release or tag triggers, or publish steps, and the job token is
    `contents: read`.
 3. Push one commit with a single injected rustfmt violation to a throwaway branch, never the feature branch. Each job
