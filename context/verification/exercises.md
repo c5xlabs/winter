@@ -19,12 +19,12 @@ chmod +x "$work/bin/winter"
 printf '[toolchain]\nchannel = "nonexistent-conflicting-toolchain"\n' >"$work/cwd/rust-toolchain.toml"
 cargo metadata --locked --offline --no-deps --format-version 1 >"$work/metadata.json"
 CARGO_TARGET_DIR="$repo/target/verification/production" cargo build --locked --offline --no-default-features \
-	-p winter-cli --bin winter --message-format=json >"$work/artifacts.jsonl"
+	-p winter --bin winter --message-format=json >"$work/artifacts.jsonl"
 cli="$(
 	python3 - "$work/metadata.json" "$work/artifacts.jsonl" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
-    packages = [p for p in json.load(f)['packages'] if p['name'] == 'winter-cli']
+    packages = [p for p in json.load(f)['packages'] if p['name'] == 'winter']
 assert len(packages) == 1
 with open(sys.argv[2]) as f:
     messages = [json.loads(line) for line in f]
