@@ -767,6 +767,7 @@ mod tests {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use winter_test_harness::{Completion, RuntimeFixture, Termination, TestSignal, invoke};
 
     // A scratch directory under the lease's private temporary root when there is one.
@@ -952,6 +953,14 @@ mod tests {
         assert_eq!(result.termination, Termination::Code(23));
     }
 
+    // A Cargo build may remove and recreate each executable it publishes, even when nothing
+    // changed (it does on macOS). A test that builds through real Cargo holds this until it
+    // has executed what it needs from the target directory.
+    fn cargo_builds() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     // The nested driver creates its own Cargo process groups. Keep the wrapper as a
     // direct child, let its SIGTERM handler clean those groups, and retain an
     // independent emergency path even on assertion failure or panic.
@@ -1106,6 +1115,7 @@ mod tests {
         );
         let cancel = AtomicBool::new(false);
         let meta = metadata(&root(), Configuration::Development, &cancel).unwrap();
+        let builds = cargo_builds();
         let driver = build_one(
             &root(),
             Configuration::Development,
@@ -1121,6 +1131,7 @@ mod tests {
             .env("ESCAPED", &escaped)
             .args(["run", "--", "--version"]);
         let mut guard = NestedGuard::start(&mut cmd);
+        drop(builds);
         let until = Instant::now() + Duration::from_secs(60);
         while !ready.exists() && Instant::now() < until {
             assert!(
@@ -1163,6 +1174,7 @@ mod tests {
     // process (same PID), with no supervising parent and an exact raw tail.
     #[test]
     fn real_sample_demonstration_replaces_driver() {
+        let _builds = cargo_builds();
         let fixture = RuntimeFixture::new().unwrap();
         let cancel = AtomicBool::new(false);
         let meta = metadata(&root(), Configuration::Development, &cancel).unwrap();
@@ -1212,6 +1224,7 @@ mod tests {
 
     #[test]
     fn real_wrapper_uses_checkout_from_unrelated_directory() {
+        let _builds = cargo_builds();
         let fixture = RuntimeFixture::new().unwrap();
         fs::write(
             fixture.path().join("cwd/rust-toolchain.toml"),
