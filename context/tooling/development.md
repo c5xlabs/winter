@@ -37,6 +37,7 @@ cargo dev format
 cargo dev format --write
 cargo dev lint
 cargo dev architecture
+cargo dev notes check
 cargo dev run -- --help
 cargo dev sample -- inspect
 ./scripts/winter-cli --version
@@ -52,13 +53,13 @@ wrapper does the same from any working directory, selecting this checkout's pinn
 
 `cargo dev check` is the full local gate and is exactly what CI runs. It runs one ordered list of named operations:
 `rustfmt-check`, `dprint-check`, `clippy-production`, `clippy-development`, `rumdl`, `actionlint`,
-`bash-syntax-bootstrap`, `bash-syntax-winter-cli`, `architecture-self-test`, `architecture-allowlist`,
+`bash-syntax-bootstrap`, `bash-syntax-winter-cli`, `architecture-self-test`, `architecture-allowlist`, `notes-check`,
 `build-production`, `build-development`, then the unit, component and service tiers in both configurations. It prints
 `winter-dev: [i/N] <name>` before each operation and `ok` or `FAILED` after it with the failed operation's retained
 diagnostics, keeps going after a failure, and ends with `winter-dev: failed checks: <names>` and exit 1. `format`,
-`lint` and `architecture` run their slice of the same list. They and `check` never rewrite files; only `cargo dev format
---write` does (`cargo fmt --all` and `dprint fmt`). Extra arguments are a usage error (exit 2); failed checks, missing
-prerequisites, timeouts and orchestration failures exit 1.
+`lint`, `architecture` and `notes check` run their slice of the same list. They and `check` never rewrite files; only
+`cargo dev format --write` does (`cargo fmt --all` and `dprint fmt`). Extra arguments are a usage error (exit 2); failed
+checks, missing prerequisites, timeouts and orchestration failures exit 1.
 
 Before using a pinned tool, the driver verifies it with a bounded version probe of `.tools/bin/<tool>` against
 `dev-tools.env`, and checks that `cargo fmt` and `cargo clippy` exist in the pinned toolchain. A missing or mismatched
@@ -66,6 +67,10 @@ tool fails with the expected pin, what was found, and `run ./scripts/bootstrap-d
 never installs or downloads anything (`RUSTUP_AUTO_INSTALL=0`, and dprint runs with a closed proxy so a missing plugin
 cache entry fails with the same guidance). actionlint runs with its shellcheck and pyflakes integrations disabled, so
 unrelated tools on `PATH` cannot change the result. After bootstrap `cargo dev check` runs offline and without services.
+`notes-check` (`cargo dev notes check`) validates every file under `changes/` against
+[the change note format](../../changes/README.md), and that each released directory has its `CHANGELOG.md` section. Each
+failure is one `notes: <path>: <rule>` line.
+
 Focused `cargo dev test <tier> --configuration <c> --filter TEXT` remains the quick feedback loop: it runs one tier and
 reuses the same build artifacts as the full gate.
 

@@ -185,6 +185,8 @@ status` is clean at the end.
    - a `clippy::needless_return` → `clippy-*`
    - a rumdl violation → `rumdl`
    - a workflow typo → `actionlint`
+   - an untracked `changes/unreleased/bad.md` holding only `kind: added` frontmatter → `notes-check`, naming the file
+     (delete it to restore)
    - a syntax error in `scripts/winter-cli` → `bash-syntax-winter-cli`
    - a failing `assert!` in a unit test → `test-unit-*`
    - each of these `crates/cli/Cargo.toml` edges → `architecture-allowlist`, with package names and kind or condition in

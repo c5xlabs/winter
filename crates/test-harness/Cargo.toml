@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 cargo_metadata = "0.23.1"
 libc = "0.2.191"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 serde_json = "1.0.154"
 signal-hook = "0.4.6"
 tempfile = "3.27.0"

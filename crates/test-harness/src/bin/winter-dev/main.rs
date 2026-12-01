@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod checks;
+mod notes;
 mod tools;
 
 const DEADLINE: Duration = Duration::from_secs(15 * 60);
@@ -44,6 +45,7 @@ enum Task {
     Format { write: bool },
     Lint,
     Architecture,
+    NotesCheck,
 }
 
 fn parse(args: &[OsString]) -> Result<Task, &'static str> {
@@ -76,6 +78,12 @@ fn parse(args: &[OsString]) -> Result<Task, &'static str> {
             Err("this command takes no arguments")
         };
     }
+    if args.first().is_some_and(|x| x == "notes") {
+        return match &args[1..] {
+            [verb] if verb == "check" => Ok(Task::NotesCheck),
+            _ => Err("expected notes check"),
+        };
+    }
     if args.first().is_some_and(|x| x == "format") {
         return match &args[1..] {
             [] => Ok(Task::Format { write: false }),
@@ -94,7 +102,11 @@ fn parse(args: &[OsString]) -> Result<Task, &'static str> {
             }),
             2,
         ),
-        _ => return Err("expected build, test, run, sample, check, format, lint, or architecture"),
+        _ => {
+            return Err(
+                "expected build, test, run, sample, check, format, lint, architecture, or notes",
+            );
+        }
     };
     let mut config = None;
     let mut filter = None;
@@ -722,6 +734,7 @@ fn main() {
         }),
         Task::Lint => verb(&root, checks::Slice::Lint, &cancel),
         Task::Architecture => verb(&root, checks::Slice::Architecture, &cancel),
+        Task::NotesCheck => verb(&root, checks::Slice::Notes, &cancel),
         Task::Format { write: false } => verb(&root, checks::Slice::Format, &cancel),
         Task::Format { write: true } => checks::run_ops(&checks::format_write(), &cancel, |op| {
             checks::execute(&root, op, &cancel)
