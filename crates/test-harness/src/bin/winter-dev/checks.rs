@@ -43,7 +43,7 @@ pub enum Op {
 
 const BOTH: [Configuration; 2] = [Configuration::Production, Configuration::Development];
 const TIERS: [Tier; 3] = [Tier::Unit, Tier::Component, Tier::Service];
-const SCRIPTS: [&str; 4] = [
+const SCRIPTS: [&str; 5] = [
     "scripts/bootstrap-dev.sh",
     "scripts/release-body.sh",
     "scripts/release-check.sh",
