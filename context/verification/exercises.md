@@ -189,6 +189,7 @@ status` is clean at the end.
      (delete it to restore)
    - an edited line in `THIRD-PARTY-NOTICES.md` → `notices-check`
    - a syntax error in `scripts/winter-cli` → `bash-syntax-winter-cli`
+   - a syntax error in `scripts/release-body.sh` → `bash-syntax-release-body`
    - a syntax error in `scripts/release-check.sh` → `bash-syntax-release-check`
    - a syntax error in `scripts/release-smoke.sh` → `bash-syntax-release-smoke`
    - a hand edit of `.github/workflows/release.yml` → `dist-generate-check`, naming the file and `.tools/bin/dist

@@ -720,3 +720,212 @@ fn dprint_leaves_the_generated_workflow_untouched() {
     );
     assert_eq!(fs::read(&file).unwrap(), before);
 }
+
+/// A body recorded from the pinned `dist` for this workspace's tag, so it carries the Homebrew hint.
+const RECORDED_BODY: &str = r#"## Install winter 0.1.0
+
+### Install prebuilt binaries via Homebrew
+
+```sh
+brew install c5xlabs/tap/winter
+```
+
+## Download winter 0.1.0
+
+|  File  | Platform | Checksum |
+|--------|----------|----------|
+| [winter-aarch64-apple-darwin.tar.xz](https://github.com/c5xlabs/winter/releases/download/v0.1.0/winter-aarch64-apple-darwin.tar.xz) | Apple Silicon macOS | [checksum](https://github.com/c5xlabs/winter/releases/download/v0.1.0/winter-aarch64-apple-darwin.tar.xz.sha256) |
+| [winter-x86_64-apple-darwin.tar.xz](https://github.com/c5xlabs/winter/releases/download/v0.1.0/winter-x86_64-apple-darwin.tar.xz) | Intel macOS | [checksum](https://github.com/c5xlabs/winter/releases/download/v0.1.0/winter-x86_64-apple-darwin.tar.xz.sha256) |
+| [winter-aarch64-unknown-linux-musl.tar.xz](https://github.com/c5xlabs/winter/releases/download/v0.1.0/winter-aarch64-unknown-linux-musl.tar.xz) | ARM64 MUSL Linux | [checksum](https://github.com/c5xlabs/winter/releases/download/v0.1.0/winter-aarch64-unknown-linux-musl.tar.xz.sha256) |
+| [winter-x86_64-unknown-linux-musl.tar.xz](https://github.com/c5xlabs/winter/releases/download/v0.1.0/winter-x86_64-unknown-linux-musl.tar.xz) | x64 MUSL Linux | [checksum](https://github.com/c5xlabs/winter/releases/download/v0.1.0/winter-x86_64-unknown-linux-musl.tar.xz.sha256) |
+
+## Verifying GitHub Artifact Attestations
+
+The artifacts in this release have attestations generated with GitHub Artifact Attestations. These can be verified by using the [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify):
+```sh
+gh attestation verify <file-path of downloaded artifact> --repo c5xlabs/winter
+```
+
+You can also download the attestation from [GitHub](https://github.com/c5xlabs/winter/attestations) and verify against that directly:
+```sh
+gh attestation verify <file-path of downloaded artifact> --bundle <file-path of downloaded attestation> --repo c5xlabs/winter
+```
+
+"#;
+
+const HOMEBREW_HINT: &str = "## Install winter 0.1.0\n\n### Install prebuilt binaries via Homebrew\n\n```sh\nbrew install c5xlabs/tap/winter\n```\n\n";
+
+/// `release-body.sh` run with `gh` replaced by a stub that serves `body` and records every edit.
+struct Body {
+    dir: tempfile::TempDir,
+}
+
+struct BodyRun {
+    status: Option<i32>,
+    stdout: String,
+    /// The body `gh release edit` was given, or `None` when it was never called.
+    edited: Option<String>,
+}
+
+impl Body {
+    fn new(body: &str) -> Self {
+        let this = Body { dir: scratch() };
+        let stub = this.dir.path().join("stub");
+        fs::create_dir_all(&stub).unwrap();
+        fs::write(stub.join("body"), body).unwrap();
+        write_script(
+            &stub.join("bin/gh"),
+            &format!(
+                "stub='{}'\ncase \"$1 $2\" in\n  'release view')\n    [ -f \"$stub/view-fails\" ] && {{ echo 'HTTP 502' >&2; exit 1; }}\n    cat \"$stub/body\" ;;\n  'release edit')\n    [ -f \"$stub/edit-fails\" ] && {{ echo 'HTTP 403' >&2; exit 1; }}\n    [ \"$4\" = --notes-file ] || exit 9\n    cp \"$5\" \"$stub/edited\" ;;\n  *) exit 9 ;;\nesac",
+                stub.display()
+            ),
+        )
+        .unwrap();
+        this
+    }
+    fn fails(&self, step: &str) {
+        fs::write(self.dir.path().join("stub").join(step), "").unwrap();
+    }
+    fn run(&self) -> BodyRun {
+        let stub = self.dir.path().join("stub");
+        let path = format!(
+            "{}:{}",
+            stub.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = isolated("bash", &crate::root(), self.dir.path())
+            .env("PATH", path)
+            .arg(crate::root().join("scripts/release-body.sh"))
+            .arg("v0.1.0")
+            .output()
+            .unwrap();
+        BodyRun {
+            status: output.status.code(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            edited: fs::read_to_string(stub.join("edited")).ok(),
+        }
+    }
+}
+
+#[test]
+fn release_body_removes_the_homebrew_hint_and_the_heading_it_leaves_empty() {
+    assert!(RECORDED_BODY.starts_with(HOMEBREW_HINT));
+    let run = Body::new(RECORDED_BODY).run();
+    assert_eq!(run.status, Some(0), "{}", run.stdout);
+    assert_eq!(
+        run.edited.as_deref(),
+        Some(&RECORDED_BODY[HOMEBREW_HINT.len()..])
+    );
+}
+
+#[test]
+fn release_body_keeps_the_install_heading_while_another_installer_remains() {
+    let other = "### Install prebuilt binaries via shell script\n\n```sh\ncurl -LsSf https://example.invalid/winter-installer.sh | sh\n```\n\n";
+    let before = RECORDED_BODY.replacen(
+        "### Install prebuilt binaries via Homebrew",
+        &format!("{other}### Install prebuilt binaries via Homebrew"),
+        1,
+    );
+    let after = RECORDED_BODY.replacen(
+        HOMEBREW_HINT,
+        &format!("## Install winter 0.1.0\n\n{other}"),
+        1,
+    );
+    let run = Body::new(&before).run();
+    assert_eq!(run.status, Some(0), "{}", run.stdout);
+    assert_eq!(run.edited.as_deref(), Some(after.as_str()));
+}
+
+#[test]
+fn release_body_keeps_a_later_installer_after_the_hint() {
+    let other =
+        "### Install prebuilt binaries via shell script\n\n```sh\nsh winter-installer.sh\n```\n\n";
+    let before = RECORDED_BODY.replacen("## Download", &format!("{other}## Download"), 1);
+    let run = Body::new(&before).run();
+    assert_eq!(run.status, Some(0), "{}", run.stdout);
+    let edited = run.edited.unwrap();
+    assert!(!edited.contains("Homebrew"), "{edited}");
+    assert!(edited.starts_with(&format!("## Install winter 0.1.0\n\n{other}## Download")));
+}
+
+#[test]
+fn release_body_leaves_a_hint_free_body_alone() {
+    for body in [
+        &RECORDED_BODY[HOMEBREW_HINT.len()..],
+        "",
+        "no trailing newline",
+    ] {
+        let run = Body::new(body).run();
+        assert_eq!(run.status, Some(0), "{}", run.stdout);
+        assert_eq!(run.edited, None, "{body:?}");
+    }
+}
+
+#[test]
+fn release_body_keeps_every_other_byte_including_line_endings_and_a_missing_final_newline() {
+    let body = "intro\r\n\r\n## Install winter 0.1.0\r\n\r\n### Install prebuilt binaries via Homebrew\r\n\r\n```sh\r\n# not a heading\r\n```\r\n\r\n## Download\r\nlast";
+    let run = Body::new(body).run();
+    assert_eq!(run.status, Some(0), "{}", run.stdout);
+    assert_eq!(
+        run.edited.as_deref(),
+        Some("intro\r\n\r\n## Download\r\nlast")
+    );
+}
+
+#[test]
+fn release_body_names_the_step_when_gh_fails() {
+    let read = Body::new(RECORDED_BODY);
+    read.fails("view-fails");
+    let run = read.run();
+    assert_eq!(run.status, Some(1));
+    assert!(
+        run.stdout.starts_with("release-body: read release body: "),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("HTTP 502"), "{}", run.stdout);
+    let write = Body::new(RECORDED_BODY);
+    write.fails("edit-fails");
+    let run = write.run();
+    assert_eq!(run.status, Some(1));
+    assert!(
+        run.stdout.starts_with("release-body: write release body: "),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("HTTP 403"), "{}", run.stdout);
+}
+
+#[test]
+fn the_release_body_job_alone_holds_write_access_and_no_secret() {
+    let file = ".github/workflows/release-body.yml";
+    assert!(!root_file(file).contains("secrets."));
+    let called = workflow(file);
+    assert_eq!(called["permissions"]["contents"].as_str(), Some("write"));
+    assert_eq!(called["permissions"].as_hash().unwrap().len(), 1);
+    assert_eq!(
+        called["on"]["workflow_call"]["inputs"]["plan"]["required"].as_bool(),
+        Some(true)
+    );
+    let release = workflow(".github/workflows/release.yml");
+    let jobs = release["jobs"].as_hash().unwrap();
+    for (name, job) in jobs {
+        let name = name.as_str().unwrap();
+        if !name.starts_with("custom-") {
+            continue;
+        }
+        let expected = if name == "custom-release-body" {
+            "write"
+        } else {
+            "read"
+        };
+        assert_eq!(
+            permission(job, "contents").as_deref(),
+            Some(expected),
+            "{name}"
+        );
+        assert_eq!(job["permissions"].as_hash().unwrap().len(), 1, "{name}");
+    }
+    let body = &release["jobs"]["custom-release-body"];
+    assert!(names(&body["needs"]).contains(&"announce".to_owned()));
+}

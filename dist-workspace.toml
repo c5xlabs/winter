@@ -12,6 +12,7 @@ formula = "winter"
 source-tarball = false
 plan-jobs = ["./release-check-plan"]
 publish-jobs = ["./release-check", "./release-smoke"]
+post-announce-jobs = ["./release-body"]
 publish-prereleases = true
 github-release = "announce"
 github-attestations = true
@@ -29,3 +30,4 @@ x86_64-apple-darwin = "macos-15-intel"
 release-check-plan = { contents = "read" }
 release-check = { contents = "read" }
 release-smoke = { contents = "read" }
+release-body = { contents = "write" }
