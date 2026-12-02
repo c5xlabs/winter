@@ -1,0 +1,44 @@
+name: release-smoke
+
+# Called by the generated release.yml as a publish job. Runs scripts/release-smoke.sh on each target's own runner against
+# the archive the build job uploaded. Reads the repository only and holds no credential beyond the workflow token.
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release-smoke:
+    name: release-smoke ${{ matrix.target }}
+    # These pairs are the [dist.github-custom-runners] entries of dist-workspace.toml; a test keeps them equal.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: artifacts-build-local-${{ matrix.target }}
+          path: archives
+      - run: ./scripts/release-smoke.sh archives "$TARGET" "$TAG"
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ github.ref_name }}
