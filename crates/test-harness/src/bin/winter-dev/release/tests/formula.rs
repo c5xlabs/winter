@@ -273,7 +273,7 @@ fn the_upgrade_formula_has_every_url_under_the_archive_directory_and_every_other
     world.passing_archive();
     let formula = world.generated_formula();
     world.ci(&formula);
-    let dir = world.archives().canonicalize().unwrap();
+    let dir = world.archives();
     let original = fs::read_to_string(&formula).unwrap();
     let expected: Vec<String> = original
         .lines()

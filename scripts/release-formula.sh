@@ -29,7 +29,7 @@ version="${tag#v}"
 
 command -v brew >/dev/null 2>&1 || fail homebrew "brew is not on PATH"
 
-work="$(mktemp -d)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/release-formula.XXXXXX")"
 export HOMEBREW_NO_AUTO_UPDATE=1
 export HOMEBREW_NO_INSTALL_FROM_API=1
 export HOMEBREW_CACHE="$work/homebrew-cache"
