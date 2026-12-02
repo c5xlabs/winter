@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use winter_test_harness::write_script;
 use yaml_rust2::{Yaml, YamlLoader};
 
+mod smoke;
+
 const CANDIDATE: &str = "v0.1.0-rc.1";
 const STABLE: &str = "v0.1.0";
 
@@ -526,7 +528,9 @@ fn the_generated_workflow_is_tag_only_and_attests_before_announcing() {
     );
     assert_eq!(permission(announce, "id-token").as_deref(), Some("write"));
     assert_eq!(permission(announce, "contents").as_deref(), Some("write"));
-    assert!(names(&announce["needs"]).contains(&"custom-release-check".to_owned()));
+    for job in ["custom-release-check", "custom-release-smoke"] {
+        assert!(names(&announce["needs"]).contains(&job.to_owned()), "{job}");
+    }
     let steps = announce["steps"].as_vec().unwrap();
     let attest = steps
         .iter()
@@ -563,6 +567,7 @@ fn the_called_release_workflows_hold_read_access_and_no_secret() {
     for (file, input) in [
         (".github/workflows/release-check-plan.yml", false),
         (".github/workflows/release-check.yml", true),
+        (".github/workflows/release-smoke.yml", true),
     ] {
         let text = root_file(file);
         assert!(!text.contains("secrets."), "{file}");
@@ -583,6 +588,7 @@ fn the_called_release_workflows_hold_read_access_and_no_secret() {
     for (job, scope) in [
         ("custom-release-check-plan", "read"),
         ("custom-release-check", "read"),
+        ("custom-release-smoke", "read"),
     ] {
         assert_eq!(
             permission(&release["jobs"][job], "contents").as_deref(),
@@ -590,6 +596,37 @@ fn the_called_release_workflows_hold_read_access_and_no_secret() {
             "{job}"
         );
     }
+}
+
+#[test]
+fn the_smoke_matrix_runs_each_target_on_its_configured_runner() {
+    let config = root_file("dist-workspace.toml");
+    let mut configured: Vec<(String, String)> = config
+        .lines()
+        .skip_while(|l| *l != "[dist.github-custom-runners]")
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .filter_map(|l| l.split_once(" = "))
+        .filter(|(target, _)| *target != "global")
+        .map(|(target, runner)| (target.to_owned(), runner.trim_matches('"').to_owned()))
+        .collect();
+    let called = workflow(".github/workflows/release-smoke.yml");
+    let mut matrix: Vec<(String, String)> =
+        called["jobs"]["release-smoke"]["strategy"]["matrix"]["include"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["target"].as_str().unwrap().to_owned(),
+                    e["runner"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+    configured.sort();
+    matrix.sort();
+    assert_eq!(configured.len(), 4);
+    assert_eq!(matrix, configured);
 }
 
 #[test]

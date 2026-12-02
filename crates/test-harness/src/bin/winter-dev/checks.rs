@@ -43,10 +43,11 @@ pub enum Op {
 
 const BOTH: [Configuration; 2] = [Configuration::Production, Configuration::Development];
 const TIERS: [Tier; 3] = [Tier::Unit, Tier::Component, Tier::Service];
-const SCRIPTS: [&str; 4] = [
+const SCRIPTS: [&str; 5] = [
     "scripts/bootstrap-dev.sh",
     "scripts/release-body.sh",
     "scripts/release-check.sh",
+    "scripts/release-smoke.sh",
     "scripts/winter-cli",
 ];
 
@@ -324,6 +325,7 @@ mod tests {
                 "bash-syntax-bootstrap",
                 "bash-syntax-release-body",
                 "bash-syntax-release-check",
+                "bash-syntax-release-smoke",
                 "bash-syntax-winter-cli",
                 "architecture-self-test",
                 "architecture-allowlist",
