@@ -66,6 +66,7 @@ The dispatch cases by subject, each focused by running its tier with its filter,
 | `scripts/release-check.sh` against fixture repositories with a `gh` stub             | Unit                     | `winter-dev/release/tests.rs`                                      | `release::tests::`                       | Both          |
 | `scripts/release-smoke.sh` against fixture archives with a `docker` stub             | Unit                     | `winter-dev/release/tests/smoke.rs`                                | `release::tests::smoke::`                | Both          |
 | `scripts/release-body.sh` against a recorded release body with a `gh` stub           | Unit                     | `winter-dev/release/tests.rs`                                      | `release::tests::`                       | Both          |
+| `release-formula.sh` and its fixture against a stub `brew`                           | Unit                     | `winter-dev/release/tests/formula.rs`                              | `release::tests::`                       | Both          |
 | `dist plan`, the generated and called release workflows, and the dprint exclusion    | Unit                     | `winter-dev/release/tests.rs`                                      | `release::tests::`                       | Both          |
 | The executable's macOS signature and minimum OS version                              | Service                  | `service.rs`, `executable_is_signed_and_targets_macos_15`          | `executable_is_signed`                   | Both (macOS)  |
 

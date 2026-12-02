@@ -59,14 +59,14 @@ wrapper does the same from any working directory, selecting this checkout's pinn
 `cargo dev check` is the full local gate and is exactly what CI runs. It runs one ordered list of named operations:
 `rustfmt-check`, `dprint-check`, `clippy-production`, `clippy-development`, `rumdl`, `actionlint`,
 `bash-syntax-bootstrap`, `bash-syntax-release-body`, `bash-syntax-release-check`, `bash-syntax-release-smoke`,
-`bash-syntax-release-verify`, `bash-syntax-winter-cli`, `architecture-self-test`, `architecture-allowlist`,
-`notes-check`, `notices-check`, `dist-generate-check`, `build-production`, `build-development`, then the unit, component
-and service tiers in both configurations. It prints `winter-dev: [i/N] <name>` before each operation and `ok` or
-`FAILED` after it with the failed operation's retained diagnostics, keeps going after a failure, and ends with
-`winter-dev: failed checks: <names>` and exit 1. `format`, `lint`, `architecture` and `notes check` run their slice of
-the same list. They and `check` never rewrite files; the writers are `cargo dev format --write` (`cargo fmt --all` and
-`dprint fmt`), `cargo dev notes cut` and `cargo dev notices`. Extra arguments are a usage error (exit 2); failed checks,
-missing prerequisites, timeouts and orchestration failures exit 1.
+`bash-syntax-release-verify`, `bash-syntax-release-formula`, `bash-syntax-winter-cli`, `architecture-self-test`,
+`architecture-allowlist`, `notes-check`, `notices-check`, `dist-generate-check`, `build-production`,
+`build-development`, then the unit, component and service tiers in both configurations. It prints `winter-dev: [i/N]
+<name>` before each operation and `ok` or `FAILED` after it with the failed operation's retained diagnostics, keeps
+going after a failure, and ends with `winter-dev: failed checks: <names>` and exit 1. `format`, `lint`, `architecture`
+and `notes check` run their slice of the same list. They and `check` never rewrite files; the writers are `cargo dev
+format --write` (`cargo fmt --all` and `dprint fmt`), `cargo dev notes cut` and `cargo dev notices`. Extra arguments are
+a usage error (exit 2); failed checks, missing prerequisites, timeouts and orchestration failures exit 1.
 
 Before using a pinned tool, the driver verifies it with a bounded version probe of `.tools/bin/<tool>` against
 `dev-tools.env`, and checks that `cargo fmt` and `cargo clippy` exist in the pinned toolchain. A missing or mismatched
@@ -103,10 +103,12 @@ hand. `dprint` excludes the file, so `cargo dev format --write` leaves it alone,
 release workflow's plan and publish check; its fixture-repository tests are in the unit tier. `scripts/release-body.sh
 <tag>` is the release workflow's post-announce job: it removes `cargo-dist`'s Homebrew install hint from the published
 release body until the tap is live, and its tests, with `gh` replaced by a stub, are in the unit tier.
-`scripts/release-smoke.sh <archive-dir> <target> <tag>` smoke-tests one packaged archive on its own runner; its tests
-(`release::tests::smoke::`, unit tier) package fixture archives and the runner's production build, and stub `docker`
-everywhere and `readelf`, `codesign` and `otool` wherever they are not native. `scripts/release-verify.sh <tag>` is its
-post-announce check of the published release, and its stubbed-release tests are in the unit tier too.
+`scripts/release-formula.sh` is the `release-formula` publish job: it refuses to run outside CI, and its stub-`brew`
+tests are in the unit tier. `scripts/release-smoke.sh <archive-dir> <target> <tag>` smoke-tests one packaged archive on
+its own runner; its tests (`release::tests::smoke::`, unit tier) package fixture archives and the runner's production
+build, and stub `docker` everywhere and `readelf`, `codesign` and `otool` wherever they are not native.
+`scripts/release-verify.sh <tag>` is its post-announce check of the published release, and its stubbed-release tests are
+in the unit tier too.
 
 Focused `cargo dev test <tier> --configuration <c> --filter TEXT` remains the quick feedback loop: it runs one tier and
 reuses the same build artifacts as the full gate.
