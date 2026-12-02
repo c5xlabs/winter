@@ -12,8 +12,8 @@ formula = "winter"
 source-tarball = false
 plan-jobs = ["./release-check-plan"]
 publish-jobs = ["./release-check", "./release-smoke"]
-post-announce-jobs = ["./release-body"]
 publish-prereleases = true
+post-announce-jobs = ["./release-body", "./release-verify"]
 github-release = "announce"
 github-attestations = true
 github-attestations-phase = "announce"
@@ -31,3 +31,4 @@ release-check-plan = { contents = "read" }
 release-check = { contents = "read" }
 release-smoke = { contents = "read" }
 release-body = { contents = "write" }
+release-verify = { contents = "read" }

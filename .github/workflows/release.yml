@@ -350,3 +350,14 @@ jobs:
     secrets: inherit
     permissions:
       "contents": "write"
+
+  custom-release-verify:
+    needs:
+      - plan
+      - announce
+    uses: ./.github/workflows/release-verify.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit
+    permissions:
+      "contents": "read"

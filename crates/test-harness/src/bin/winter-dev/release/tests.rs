@@ -929,3 +929,294 @@ fn the_release_body_job_alone_holds_write_access_and_no_secret() {
     let body = &release["jobs"]["custom-release-body"];
     assert!(names(&body["needs"]).contains(&"announce".to_owned()));
 }
+
+const VERIFY_TAG: &str = "v0.1.0-rc.1";
+const VERIFY_COMMIT: &str = "1111111111111111111111111111111111111111";
+const TAG_OBJECT: &str = "3333333333333333333333333333333333333333";
+const ARCHIVES: [&str; 2] = [
+    "winter-x86_64-unknown-linux-musl.tar.xz",
+    "winter-aarch64-apple-darwin.tar.xz",
+];
+
+/// A stubbed published release for `release-verify.sh`: assets under `release/` that the script
+/// downloads through `file://`, and `gh` and `git` stubs answering the attestation and tag lookups.
+struct Published {
+    dir: tempfile::TempDir,
+}
+
+impl Published {
+    fn new() -> Self {
+        let published = Published { dir: scratch() };
+        let release = published.release();
+        fs::create_dir_all(&release).unwrap();
+        let stub = published.dir.path().join("stub");
+        fs::create_dir_all(stub.join("unverified")).unwrap();
+        for archive in ARCHIVES {
+            published.asset(archive, &format!("archive {archive}\n"));
+        }
+        published.refresh();
+        // `gh attestation verify <file> --repo R --format json`, answering from `stub/`.
+        write_script(
+            &stub.join("bin/gh"),
+            &format!(
+                "stub='{}'\nname=\"$(basename \"$3\")\"\nif [ -f \"$stub/unverified/$name\" ]; then echo 'verification failed' >&2; exit 1; fi\ncommit={VERIFY_COMMIT}\n[ -f \"$stub/commit/$name\" ] && commit=\"$(cat \"$stub/commit/$name\")\"\nworkflow=release.yml\n[ -f \"$stub/workflow/$name\" ] && workflow=\"$(cat \"$stub/workflow/$name\")\"\necho \"[{{\\\"verificationResult\\\":{{\\\"signature\\\":{{\\\"certificate\\\":{{\\\"sourceRepositoryDigest\\\":\\\"$commit\\\",\\\"buildSignerURI\\\":\\\"https://github.com/c5xlabs/winter/.github/workflows/$workflow@refs/tags/{VERIFY_TAG}\\\"}}}}}}}}]\"",
+                stub.display()
+            ),
+        )
+        .unwrap();
+        write_script(
+            &stub.join("bin/git"),
+            &format!(
+                "stub='{}'\nif [ -f \"$stub/annotated\" ]; then printf '{TAG_OBJECT}\\trefs/tags/{VERIFY_TAG}\\n{VERIFY_COMMIT}\\trefs/tags/{VERIFY_TAG}^{{}}\\n'; else printf '{VERIFY_COMMIT}\\trefs/tags/{VERIFY_TAG}\\n'; fi",
+                stub.display()
+            ),
+        )
+        .unwrap();
+        published
+    }
+    fn release(&self) -> PathBuf {
+        self.dir.path().join("release")
+    }
+    fn base(&self) -> String {
+        format!("file://{}", self.release().display())
+    }
+    fn asset(&self, name: &str, text: &str) {
+        fs::write(self.release().join(name), text).unwrap();
+    }
+    fn remove(&self, name: &str) {
+        fs::remove_file(self.release().join(name)).unwrap();
+    }
+    fn sha(&self, name: &str) -> String {
+        let output = std::process::Command::new("sha256sum")
+            .arg(self.release().join(name))
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+    /// Rewrites the checksums, the manifest and the formula to agree with the archives.
+    fn refresh(&self) {
+        let mut sums = String::new();
+        let mut formula = String::from("class Winter < Formula\n");
+        for archive in ARCHIVES {
+            let sum = self.sha(archive);
+            self.asset(&format!("{archive}.sha256"), &format!("{sum} *{archive}\n"));
+            sums.push_str(&format!("{sum}  {archive}\n"));
+            formula.push_str(&format!(
+                "  url \"{}/{archive}\"\n  sha256 \"{sum}\"\n",
+                self.base()
+            ));
+        }
+        formula.push_str("end\n");
+        self.asset("sha256.sum", &sums);
+        self.asset("winter.rb", &formula);
+        let mut artifacts = vec!["sha256.sum".to_owned(), "winter.rb".to_owned()];
+        for archive in ARCHIVES {
+            artifacts.push(archive.to_owned());
+            artifacts.push(format!("{archive}.sha256"));
+        }
+        let listed: Vec<_> = artifacts.iter().map(|a| format!("\"{a}\":{{}}")).collect();
+        self.asset(
+            "dist-manifest.json",
+            &format!("{{\"artifacts\":{{{}}}}}", listed.join(",")),
+        );
+    }
+    fn mark(&self, dir: &str, name: &str, text: &str) {
+        let path = self.dir.path().join("stub").join(dir);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(name), text).unwrap();
+    }
+    fn run(&self) -> Outcome {
+        let stub_bin = self.dir.path().join("stub/bin");
+        let path = format!(
+            "{}:{}",
+            stub_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = isolated("bash", self.dir.path(), self.dir.path())
+            .env("PATH", path)
+            .env("GITHUB_REPOSITORY", "c5xlabs/winter")
+            .env("RELEASE_VERIFY_DOWNLOAD_URL", self.base())
+            .env("RELEASE_VERIFY_GIT_URL", "unused")
+            .arg(crate::root().join("scripts/release-verify.sh"))
+            .arg(VERIFY_TAG)
+            .output()
+            .unwrap();
+        Outcome {
+            code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        }
+    }
+}
+
+impl Outcome {
+    /// The `release-verify:` failure lines, each as `check: detail`.
+    fn verify_failures(&self) -> Vec<&str> {
+        self.stdout
+            .lines()
+            .map(|line| {
+                line.strip_prefix("release-verify: ")
+                    .unwrap_or_else(|| panic!("not a failure line: {line}\n{}", self.stderr))
+            })
+            .collect()
+    }
+    fn verify_fails(&self, check: &str, detail: &str) {
+        assert_eq!(self.code, 1, "{}{}", self.stdout, self.stderr);
+        let lines = self.verify_failures();
+        assert_eq!(lines.len(), 1, "{}{}", self.stdout, self.stderr);
+        assert!(
+            lines[0].starts_with(&format!("{check}: ")) && lines[0].contains(detail),
+            "{check}/{detail}: {}",
+            self.stdout
+        );
+    }
+}
+
+#[test]
+fn a_release_whose_assets_checksums_attestations_and_formula_agree_passes() {
+    Published::new().run().passes();
+}
+
+#[test]
+fn a_missing_asset_fails_assets() {
+    let release = Published::new();
+    release.remove(ARCHIVES[0]);
+    release.run().verify_fails("assets", ARCHIVES[0]);
+}
+
+#[test]
+fn a_checksum_that_disagrees_with_its_sha256_asset_fails_assets() {
+    let release = Published::new();
+    release.asset(
+        &format!("{}.sha256", ARCHIVES[0]),
+        &format!("{} *{}\n", "0".repeat(64), ARCHIVES[0]),
+    );
+    release.run().verify_fails("assets", ".sha256 says");
+}
+
+#[test]
+fn a_checksum_that_disagrees_with_its_sha256_sum_line_fails_assets() {
+    let release = Published::new();
+    release.asset(
+        "sha256.sum",
+        &format!(
+            "{}  {}\n{}  {}\n",
+            "0".repeat(64),
+            ARCHIVES[0],
+            release.sha(ARCHIVES[1]),
+            ARCHIVES[1]
+        ),
+    );
+    // The formula still carries the real checksum, so only the sha256.sum line is wrong.
+    let outcome = release.run();
+    assert_eq!(outcome.code, 1, "{}", outcome.stdout);
+    assert!(
+        outcome
+            .verify_failures()
+            .iter()
+            .any(|l| l.starts_with("assets: ") && l.contains("sha256.sum says")),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn an_attestation_that_does_not_verify_fails_attestation() {
+    let release = Published::new();
+    release.mark("unverified", ARCHIVES[1], "");
+    release
+        .run()
+        .verify_fails("attestation", &format!("{} does not verify", ARCHIVES[1]));
+}
+
+#[test]
+fn an_attestation_naming_another_commit_fails_attestation() {
+    let release = Published::new();
+    release.mark("commit", "winter.rb", &"2".repeat(40));
+    release.run().verify_fails(
+        "attestation",
+        "winter.rb is attested for a commit other than",
+    );
+}
+
+#[test]
+fn a_formula_url_outside_the_release_fails_formula() {
+    let release = Published::new();
+    let formula = fs::read_to_string(release.release().join("winter.rb")).unwrap();
+    release.asset(
+        "winter.rb",
+        &formula.replacen(&release.base(), "https://example.invalid/elsewhere", 1),
+    );
+    release
+        .run()
+        .verify_fails("formula", "outside the release's assets");
+}
+
+#[test]
+fn a_formula_url_naming_an_unpublished_asset_fails_formula() {
+    let release = Published::new();
+    let formula = fs::read_to_string(release.release().join("winter.rb")).unwrap();
+    release.asset(
+        "winter.rb",
+        &format!(
+            "{formula}  url \"{}/winter-riscv.tar.xz\"\n  sha256 \"{}\"\n",
+            release.base(),
+            "0".repeat(64)
+        ),
+    );
+    release
+        .run()
+        .verify_fails("formula", "is not a published asset");
+}
+
+#[test]
+fn a_formula_checksum_that_is_not_the_published_one_fails_formula() {
+    let release = Published::new();
+    let formula = fs::read_to_string(release.release().join("winter.rb")).unwrap();
+    release.asset(
+        "winter.rb",
+        &formula.replacen(&release.sha(ARCHIVES[0]), &"0".repeat(64), 1),
+    );
+    release.run().verify_fails("formula", "published checksum");
+}
+
+#[test]
+fn the_verify_workflow_holds_read_access_and_no_secret() {
+    let file = ".github/workflows/release-verify.yml";
+    assert!(!root_file(file).contains("secrets."));
+    let called = workflow(file);
+    assert_eq!(called["permissions"]["contents"].as_str(), Some("read"));
+    let plan = &called["on"]["workflow_call"]["inputs"]["plan"];
+    assert_eq!(plan["required"].as_bool(), Some(true));
+    assert_eq!(plan["type"].as_str(), Some("string"));
+    let release = workflow(".github/workflows/release.yml");
+    assert_eq!(
+        permission(&release["jobs"]["custom-release-verify"], "contents").as_deref(),
+        Some("read")
+    );
+}
+
+#[test]
+fn an_annotated_tag_is_peeled_to_the_commit_it_names() {
+    let release = Published::new();
+    release.mark("annotated", "tag", "");
+    release.run().passes();
+}
+
+#[test]
+fn an_attestation_built_by_another_workflow_fails_attestation() {
+    let release = Published::new();
+    release.mark("workflow", ARCHIVES[0], "other.yml");
+    release.run().verify_fails(
+        "attestation",
+        &format!(
+            "{} was not built by release.yml at {VERIFY_TAG}",
+            ARCHIVES[0]
+        ),
+    );
+}
