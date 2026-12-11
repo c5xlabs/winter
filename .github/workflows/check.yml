@@ -1,6 +1,7 @@
 name: check
 
-# Branches only: a release tag names a commit its branch push already checked.
+# Branches only, so a release tag does not repeat its branch's run. Nothing makes a release wait for that run: let it
+# pass before tagging.
 on:
   push:
     branches: ["**"]

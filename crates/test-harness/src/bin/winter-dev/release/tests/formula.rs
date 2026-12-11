@@ -137,6 +137,7 @@ impl World {
         let mut cmd = isolated("bash", &crate::root(), self.dir.path());
         cmd.env("PATH", path)
             .env("STUB", &stub)
+            .env("HOMEBREW_NO_INSTALL_FROM_API", "1")
             .env("TMPDIR", self.dir.path().join("tmp"));
         if let Some(ci) = ci {
             cmd.env("CI", ci);
@@ -265,7 +266,7 @@ fn a_passing_run_installs_upgrades_uninstalls_and_untaps_in_order_under_the_docu
     let tmp = world.dir.path().join("tmp");
     for call in world.calls() {
         assert!(call.contains("HOMEBREW_NO_AUTO_UPDATE=1"), "{call}");
-        // Set, it makes brew clone all of homebrew/core.
+        // The script clears the value it inherits here.
         assert!(call.contains("HOMEBREW_NO_INSTALL_FROM_API= "), "{call}");
         let inside = |name: &str| {
             let value = call.split(&format!("{name}=")).nth(1).unwrap();

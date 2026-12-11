@@ -31,6 +31,8 @@ command -v brew >/dev/null 2>&1 || fail homebrew "brew is not on PATH"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/release-formula.XXXXXX")"
 export HOMEBREW_NO_AUTO_UPDATE=1
+# Set, it makes brew clone all of homebrew/core, which the Linux runners refuse.
+unset HOMEBREW_NO_INSTALL_FROM_API
 export HOMEBREW_CACHE="$work/homebrew-cache"
 export XDG_CACHE_HOME="$work/xdg-cache"
 mkdir -p "$HOMEBREW_CACHE" "$XDG_CACHE_HOME"

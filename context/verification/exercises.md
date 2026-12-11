@@ -246,18 +246,20 @@ to `c5xlabs/winter` would start a real release.
 
 1. Fork `c5xlabs/winter` and open the fork's Actions tab to enable its workflows. Until then a pushed tag starts
    nothing, and no later run makes up for it: delete the tag from the fork and push it again.
-2. Clone the fork, run `./scripts/bootstrap-dev.sh`, and on a branch set `[workspace.package] repository` to the fork's
-   URL and run `.tools/bin/dist generate`. Commit. This commit never merges.
+2. Clone with `git clone <fork-url>`, not `gh repo clone`, which adds `c5xlabs/winter` as a second remote. Confirm that
+   `git remote -v` names only the fork. Run `./scripts/bootstrap-dev.sh`, and on a branch set `[workspace.package]
+   repository` to the fork's URL and run `.tools/bin/dist generate`. Commit. This commit never merges.
 3. Cut the candidate: `cargo dev notes cut X.Y.Z`, set `[workspace.package] version` to `X.Y.Z-rc.1`, `cargo update
    --workspace`, commit, and pass `cargo dev check`. Tag with `git tag -m vX.Y.Z-rc.1 vX.Y.Z-rc.1` (a message, so it
    works where git signs tags) and push the branch and the tag.
 4. If a job fails, fix the defect in `c5xlabs/winter` with the test that would have caught it, bring the fix to the
-   branch, and cut `-rc.2`. Never move a tag that ran.
+   branch, and repeat all of step 3 for `-rc.2`. Cutting the notes again takes in any note the fix brought; a leftover
+   one fails `notes-present`. Never move a tag that ran.
 5. Promote the candidate that announced: branch `release/X.Y.Z` from its tag, set the version to `X.Y.Z`, `cargo update
-   --workspace`, commit, tag `vX.Y.Z`, and push both.
-6. Push a tag whose version disagrees with `Cargo.toml`.
+   --workspace`, commit, tag with `git tag -m vX.Y.Z vX.Y.Z`, and push both.
+6. Tag the candidate's commit, in the same form, with a version that disagrees with `Cargo.toml`, and push the tag.
 7. On another branch from the candidate, add `features = ["dev-sample"]` under `[package.metadata.dist]` in
-   `crates/cli/Cargo.toml`, cut a candidate of another version, and push its tag.
+   `crates/cli/Cargo.toml`, cut a candidate of another version as in step 3, and push its tag.
 
 Success means all of the following:
 
