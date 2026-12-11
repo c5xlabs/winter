@@ -31,7 +31,6 @@ command -v brew >/dev/null 2>&1 || fail homebrew "brew is not on PATH"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/release-formula.XXXXXX")"
 export HOMEBREW_NO_AUTO_UPDATE=1
-export HOMEBREW_NO_INSTALL_FROM_API=1
 export HOMEBREW_CACHE="$work/homebrew-cache"
 export XDG_CACHE_HOME="$work/xdg-cache"
 mkdir -p "$HOMEBREW_CACHE" "$XDG_CACHE_HOME"
@@ -100,7 +99,8 @@ PATH="$decoy:$PATH" WINTER_DEV_SAMPLE_PATH="$decoy/winter-dev-sample" installed 
 marker="$XDG_CACHE_HOME/winter/versions/marker"
 mkdir -p "$(dirname "$marker")"
 : >"$marker"
-brew uninstall "$name" >/dev/null || fail uninstall "brew uninstall $name failed"
+# --force removes every version: runners set HOMEBREW_NO_INSTALL_CLEANUP, so the upgrade can leave the fixture behind.
+brew uninstall --force "$name" >/dev/null || fail uninstall "brew uninstall $name failed"
 if [[ -e "$prefix/bin/winter" || -L "$prefix/bin/winter" ]]; then
 	fail uninstall "$prefix/bin/winter remains after uninstall"
 fi
