@@ -123,7 +123,7 @@ impl Fixture {
         write_script(
             &stub.join("bin-docker"),
             &format!(
-                "stub='{dir}'\necho \"$*\" >>\"$stub/docker.log\"\nif [ -f \"$stub/docker-fails\" ]; then echo 'docker: boom' >&2; exit 125; fi\ncase \"$*\" in *--version) cat \"$stub/docker-version\" ;; *--help) cat \"$stub/docker-help\" ;; esac\n"
+                "stub='{dir}'\necho \"$*\" >>\"$stub/docker.log\"\nif [ -f \"$stub/docker-fails\" ]; then echo 'docker: boom' >&2; exit 125; fi\ncase \"$*\" in *--quiet*) ;; *) echo 'Unable to find image locally' >&2 ;; esac\ncase \"$*\" in *--version) cat \"$stub/docker-version\" ;; *--help) cat \"$stub/docker-help\" ;; esac\n"
             ),
         )
         .unwrap();

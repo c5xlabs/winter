@@ -168,14 +168,15 @@ check_linux() {
 		fail linux "the executable names a dynamic loader (INTERP)"
 	fi
 	local image out
+	# --quiet: a runner without the image would otherwise mix docker's pull progress into the captured output.
 	for image in "${images[@]}"; do
-		if ! out="$(docker run --rm --network none -v "$work/extract/$name:/winter:ro" "$image" /winter/winter --version 2>&1)"; then
+		if ! out="$(docker run --quiet --rm --network none -v "$work/extract/$name:/winter:ro" "$image" /winter/winter --version 2>&1)"; then
 			fail linux "$image: winter --version did not run: $out"
 			continue
 		fi
 		[[ "$out" == "winter $version" ]] ||
 			fail linux "$image: winter --version printed '$out', want 'winter $version'"
-		if ! out="$(docker run --rm --network none -v "$work/extract/$name:/winter:ro" "$image" /winter/winter --help 2>&1)"; then
+		if ! out="$(docker run --quiet --rm --network none -v "$work/extract/$name:/winter:ro" "$image" /winter/winter --help 2>&1)"; then
 			fail linux "$image: winter --help did not exit 0"
 		elif grep -qiw sample <<<"$out"; then
 			fail linux "$image: winter --help names a sample command"
