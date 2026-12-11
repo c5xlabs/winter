@@ -638,6 +638,26 @@ fn the_smoke_matrix_runs_each_target_on_its_configured_runner() {
 }
 
 #[test]
+fn every_script_a_workflow_runs_is_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut seen = 0;
+    for entry in fs::read_dir(crate::root().join(".github/workflows")).unwrap() {
+        let file = entry.unwrap().path();
+        for line in fs::read_to_string(&file).unwrap().lines() {
+            let Some((_, rest)) = line.split_once("run: ./scripts/") else {
+                continue;
+            };
+            let script = rest.split_whitespace().next().unwrap();
+            let path = crate::root().join("scripts").join(script);
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "{}: {script}", file.display());
+            seen += 1;
+        }
+    }
+    assert!(seen >= 6, "{seen}");
+}
+
+#[test]
 fn the_check_workflow_ignores_tags() {
     let check = workflow(".github/workflows/check.yml");
     let push = &check["on"]["push"];
