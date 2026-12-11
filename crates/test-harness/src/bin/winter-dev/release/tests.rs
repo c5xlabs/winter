@@ -638,6 +638,14 @@ fn the_smoke_matrix_runs_each_target_on_its_configured_runner() {
 }
 
 #[test]
+fn the_check_workflow_ignores_tags() {
+    let check = workflow(".github/workflows/check.yml");
+    let push = &check["on"]["push"];
+    assert_eq!(push["branches"][0].as_str(), Some("**"));
+    assert!(push["tags"].is_badvalue());
+}
+
+#[test]
 fn the_check_workflow_holds_no_write_permission_and_no_secret() {
     let text = root_file(".github/workflows/check.yml");
     assert!(!text.contains("secrets."));

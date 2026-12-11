@@ -122,7 +122,7 @@ allowlist in `crates/test-harness/src/architecture.rs` together with the package
 [structure.md](../architecture/structure.md), as an architectural decision (see
 [changes.md](../architecture/changes.md)).
 
-CI (`.github/workflows/check.yml`) runs on push and pull request with read-only repository permissions on
+CI (`.github/workflows/check.yml`) runs on branch push and pull request, not on tags, with read-only permissions on
 `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15` and `macos-15-intel`. Each job bootstraps (reusing a cache of `.tools`
 and the dprint plugin cache that bootstrap still verifies) and runs `cargo dev check` unchanged. On pull requests only,
 the `notes-owed` job also runs `cargo dev notes owed` from the base commit to the head commit. CI has no secrets,
