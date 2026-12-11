@@ -20,28 +20,40 @@ Download the archive for your target from the [latest release](https://github.co
 | macOS, Intel         | `winter-x86_64-apple-darwin.tar.xz`        |
 | macOS, Apple silicon | `winter-aarch64-apple-darwin.tar.xz`       |
 
-Check the archive against its checksum and its build attestation, from the directory holding the download:
+Set `target` to your row's target triple, and run the rest from the directory holding the download:
 
 ```sh
-sha256sum --check winter- <target >.tar.xz.sha256
-gh attestation verify winter- --repo c5xlabs/winter <target >.tar.xz
+target=x86_64-unknown-linux-musl
+archive="winter-$target.tar.xz"
+```
+
+Check the archive against its checksum and its build attestation:
+
+```sh
+sha256sum --check "$archive.sha256"
+gh attestation verify "$archive" --repo c5xlabs/winter
 ```
 
 On macOS, where `sha256sum` may be absent, use `shasum -a 256 --check` instead.
 
-Unpack it and put `winter` on your `PATH`:
+An archive downloaded in a browser on macOS is quarantined and will not run until you clear the flag. Do it before
+unpacking; downloads through `gh release download` or `curl` carry no flag:
 
 ```sh
-tar -xf winter- <target >.tar.xz
+xattr -d com.apple.quarantine "$archive"
 ```
 
-An archive downloaded in a browser on macOS is quarantined and will not run until you clear the flag:
+Unpack it. The archive holds one directory, `winter-$target/`, with the `winter` executable at its root beside the
+license and third-party notices. Move the executable onto your `PATH`:
 
 ```sh
-xattr -d com.apple.quarantine winter- <target >.tar.xz
+tar -xf "$archive"
+mkdir -p ~/.local/bin
+mv "winter-$target/winter" ~/.local/bin/winter
+winter --version
 ```
 
-Run it before unpacking. Downloads through `gh release download` or `curl` carry no flag.
+Add `~/.local/bin` to your `PATH` if it is not already there.
 
 Maintainers publishing a release: [context/tooling/releasing.md](context/tooling/releasing.md).
 
