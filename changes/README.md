@@ -1,7 +1,9 @@
 # Change notes
 
 A change a user would notice carries a change note, committed in the same pull request. `cargo dev notes check`, part of
-`cargo dev check`, validates every file here.
+`cargo dev check`, validates every file here. Anyone landing a change reads [the format](#format) and
+[when a note is owed](#when-a-note-is-owed); `cargo dev notes cut` belongs to the release procedure in
+`context/tooling/releasing.md`.
 
 ## When a note is owed
 
