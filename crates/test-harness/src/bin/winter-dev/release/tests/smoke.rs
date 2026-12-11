@@ -62,6 +62,7 @@ const ALL_STUBS: Stubs = Stubs {
 struct Fixture {
     dir: tempfile::TempDir,
     target: String,
+    tag: String,
     stubs: Stubs,
 }
 
@@ -71,6 +72,7 @@ impl Fixture {
         let fixture = Fixture {
             dir: scratch(),
             target: target.to_owned(),
+            tag: TAG.to_owned(),
             stubs,
         };
         let stage = fixture.stage();
@@ -88,6 +90,14 @@ impl Fixture {
         let exe = scratch.path().join("winter");
         write_script(&exe, &stand_in(behavior)).unwrap();
         Fixture::new(target, &exe, ALL_STUBS)
+    }
+    /// A fixture around the production build, tagged with the workspace version that build prints.
+    fn with_production(target: &str, exe: &Path) -> Self {
+        let mut fixture = Fixture::new(target, exe, Stubs::default());
+        let version = workspace_version();
+        fixture.set("docker-version", &format!("winter {version}\n"));
+        fixture.tag = format!("v{version}");
+        fixture
     }
     fn stage(&self) -> PathBuf {
         self.dir
@@ -113,7 +123,7 @@ impl Fixture {
         write_script(
             &stub.join("bin-docker"),
             &format!(
-                "stub='{dir}'\necho \"$*\" >>\"$stub/docker.log\"\nif [ -f \"$stub/docker-fails\" ]; then echo 'docker: boom' >&2; exit 125; fi\ncase \"$*\" in *--version) cat \"$stub/docker-version\" ;; *--help) cat \"$stub/docker-help\" ;; esac\n"
+                "stub='{dir}'\necho \"$*\" >>\"$stub/docker.log\"\nif [ -f \"$stub/docker-fails\" ]; then echo 'docker: boom' >&2; exit 125; fi\ncase \"$*\" in *--quiet*) ;; *) echo 'Unable to find image locally' >&2 ;; esac\ncase \"$*\" in *--version) cat \"$stub/docker-version\" ;; *--help) cat \"$stub/docker-help\" ;; esac\n"
             ),
         )
         .unwrap();
@@ -183,7 +193,7 @@ impl Fixture {
             .arg(crate::root().join("scripts/release-smoke.sh"))
             .arg(self.assets())
             .arg(&self.target)
-            .arg(TAG)
+            .arg(&self.tag)
             .output()
             .unwrap();
         Outcome {
@@ -549,20 +559,11 @@ fn production() -> &'static (String, PathBuf) {
     })
 }
 
-fn production_tag() -> String {
-    format!("v{}", workspace_version())
-}
-
 #[test]
 fn the_production_build_packaged_for_the_runner_passes() {
     let (target, exe) = production();
     // Only docker is stubbed; readelf, codesign and otool are the real tools.
-    let fixture = Fixture::new(target, exe, Stubs::default());
-    assert_eq!(
-        production_tag(),
-        TAG,
-        "the fixture tag follows the workspace version"
-    );
+    let fixture = Fixture::with_production(target, exe);
     fixture.pack().run().passes();
     #[cfg(not(target_os = "macos"))]
     assert!(fixture.docker_log().lines().count() >= 4);
@@ -582,7 +583,7 @@ fn a_real_dynamically_linked_executable_fails_linux() {
 #[test]
 fn a_production_copy_without_its_signature_fails_macos() {
     let (target, exe) = production();
-    let fixture = Fixture::new(target, exe, Stubs::default());
+    let fixture = Fixture::with_production(target, exe);
     let copy = fixture.stage().join("winter");
     assert!(
         Command::new("codesign")
@@ -599,7 +600,7 @@ fn a_production_copy_without_its_signature_fails_macos() {
 #[test]
 fn a_production_copy_with_another_minimum_os_fails_macos() {
     let (target, exe) = production();
-    let fixture = Fixture::new(target, exe, Stubs::default());
+    let fixture = Fixture::with_production(target, exe);
     let copy = fixture.stage().join("winter");
     let changed = fixture.dir.path().join("winter-14");
     assert!(

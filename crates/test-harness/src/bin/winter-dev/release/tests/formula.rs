@@ -48,7 +48,8 @@ impl World {
         fs::create_dir_all(stub.join("tap/Formula")).unwrap();
         fs::create_dir_all(world.dir.path().join("tmp")).unwrap();
         // `install` and `upgrade` unpack the first file:// archive of the tap's formula that exists
-        // into the prefix, so a wrong rewrite fails the install.
+        // into the prefix, so a wrong rewrite fails the install. As on the runners, `upgrade` keeps the
+        // installed version, `uninstall` removes only the newest one, and `untap` refuses while any is left.
         write_script(
             &stub.join("bin/brew"),
             "log=\"$STUB/log\"\n\
@@ -65,12 +66,20 @@ impl World {
                  rm -rf \"$STUB/stage\"; mkdir -p \"$STUB/stage\" \"$STUB/prefix/bin\"\n\
                  tar -xJf \"$url\" -C \"$STUB/stage\" || exit 1\n\
                  cp \"$(find \"$STUB/stage\" -name winter -type f)\" \"$STUB/prefix/bin/winter\"\n\
+                 : > \"$STUB/keg-$1\"\n\
                  exit 0\n\
                done\n\
                echo \"no archive on disk\" >&2; exit 1 ;;\n\
              uninstall)\n\
+               rm -f \"$STUB/keg-upgrade\"\n\
+               [ \"$2\" = --force ] && rm -f \"$STUB/keg-install\"\n\
                [ -e \"$STUB/keep-binary\" ] || rm -f \"$STUB/prefix/bin/winter\"\n\
                [ -e \"$STUB/remove-marker\" ] && rm -rf \"$XDG_CACHE_HOME/winter\"\n\
+               exit 0 ;;\n\
+             untap)\n\
+               for keg in \"$STUB\"/keg-*; do\n\
+                 [ -e \"$keg\" ] && { echo \"Refusing to untap\" >&2; exit 1; }\n\
+               done\n\
                exit 0 ;;\n\
              esac\n",
         )
@@ -128,6 +137,7 @@ impl World {
         let mut cmd = isolated("bash", &crate::root(), self.dir.path());
         cmd.env("PATH", path)
             .env("STUB", &stub)
+            .env("HOMEBREW_NO_INSTALL_FROM_API", "1")
             .env("TMPDIR", self.dir.path().join("tmp"));
         if let Some(ci) = ci {
             cmd.env("CI", ci);
@@ -249,14 +259,15 @@ fn a_passing_run_installs_upgrades_uninstalls_and_untaps_in_order_under_the_docu
             "tap-new --no-git local/throwaway",
             "install local/throwaway/winter",
             "upgrade local/throwaway/winter",
-            "uninstall local/throwaway/winter",
+            "uninstall --force local/throwaway/winter",
             "untap local/throwaway",
         ]
     );
     let tmp = world.dir.path().join("tmp");
     for call in world.calls() {
         assert!(call.contains("HOMEBREW_NO_AUTO_UPDATE=1"), "{call}");
-        assert!(call.contains("HOMEBREW_NO_INSTALL_FROM_API=1"), "{call}");
+        // The script clears the value it inherits here.
+        assert!(call.contains("HOMEBREW_NO_INSTALL_FROM_API= "), "{call}");
         let inside = |name: &str| {
             let value = call.split(&format!("{name}=")).nth(1).unwrap();
             let value = value.split(' ').next().unwrap();
