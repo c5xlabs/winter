@@ -47,6 +47,13 @@ names the right operation. See [the gate exercise](./exercises.md#gate-exercise)
 CI after the branch is pushed. Setup: pushed branch and `gh`. Success: all four matrix jobs are green, and on a pull
 request `notes-owed` too. See [the CI exercise](./exercises.md#ci-exercise).
 
+### `winter:manual-release-rehearsal`
+
+The whole release workflow, on real runners, before a real tag. Setup: a public fork with Actions enabled, a separate
+clone of it, and `gh`. Success: a candidate and its promotion publish verified releases, and a mismatched tag and a
+`dev-sample` build publish nothing. Run it after changing the release workflows, scripts or `dist-workspace.toml`. See
+[the rehearsal](./exercises.md#release-rehearsal-wintermanual-release-rehearsal).
+
 ### `winter:manual-context-eval`
 
 Cold-agent discovery and behavior of this context. Setup: fresh foreground agents. Success: each scenario is reported

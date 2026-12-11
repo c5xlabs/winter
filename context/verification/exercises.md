@@ -235,6 +235,46 @@ status` is clean at the end.
    fails, the log names `rustfmt-check` with its diff and the final `failed checks` line. Delete the throwaway branch
    with `git push origin --delete <branch>`.
 
+## Release rehearsal (`winter:manual-release-rehearsal`)
+
+Runs the whole release workflow on a public fork, so no real tag is needed to prove it. Needs `gh` logged in as the
+fork's owner. Use a version below the next real release, written `X.Y.Z` here; the fixture formula is `0.0.1`, so start
+at `0.0.2`.
+
+Work in a fresh clone of the fork whose only remote is the fork. Worktrees share their tags, and a rehearsal tag pushed
+to `c5xlabs/winter` would start a real release.
+
+1. Fork `c5xlabs/winter` and open the fork's Actions tab to enable its workflows. Until then a pushed tag starts
+   nothing, and no later run makes up for it: delete the tag from the fork and push it again.
+2. Clone the fork, run `./scripts/bootstrap-dev.sh`, and on a branch set `[workspace.package] repository` to the fork's
+   URL and run `.tools/bin/dist generate`. Commit. This commit never merges.
+3. Cut the candidate: `cargo dev notes cut X.Y.Z`, set `[workspace.package] version` to `X.Y.Z-rc.1`, `cargo update
+   --workspace`, commit, and pass `cargo dev check`. Tag with `git tag -m vX.Y.Z-rc.1 vX.Y.Z-rc.1` (a message, so it
+   works where git signs tags) and push the branch and the tag.
+4. If a job fails, fix the defect in `c5xlabs/winter` with the test that would have caught it, bring the fix to the
+   branch, and cut `-rc.2`. Never move a tag that ran.
+5. Promote the candidate that announced: branch `release/X.Y.Z` from its tag, set the version to `X.Y.Z`, `cargo update
+   --workspace`, commit, tag `vX.Y.Z`, and push both.
+6. Push a tag whose version disagrees with `Cargo.toml`.
+7. On another branch from the candidate, add `features = ["dev-sample"]` under `[package.metadata.dist]` in
+   `crates/cli/Cargo.toml`, cut a candidate of another version, and push its tag.
+
+Success means all of the following:
+
+- The candidate and the promotion run every job, none skipped: `release-check`, four `release-smoke` and four
+  `release-formula` jobs before `announce`, then `release-verify` and `release-body`. The candidate is a prerelease and
+  the promotion is a release.
+- The mismatched tag fails `release-check-plan` at `version-agrees`, builds nothing, and does not announce.
+- The `dev-sample` tag builds, fails `release-smoke`, and does not announce.
+- For both published releases, downloaded with `gh release download`: `gh attestation verify <asset> --repo <fork>`
+  passes for every asset; `readelf -d` shows no `NEEDED` entry for either Linux executable; the macOS `release-smoke`
+  jobs, which check the minimum OS of 15.0 and `codesign -v`, passed on both architectures; every url in `winter.rb` is
+  under the fork's release; the release notes equal the `## X.Y.Z` section of `CHANGELOG.md`; and the body has no
+  Homebrew install section.
+
+Record the run links on the issue or pull request that asked for the rehearsal. Keep the fork until then, and delete it
+when nobody needs the evidence.
+
 ## Context references exercise (`winter:manual-context-references`)
 
 Starting from `AGENTS.md`, follow every route. Success means all of the following:
