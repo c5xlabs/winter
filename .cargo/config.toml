@@ -4,6 +4,6 @@ dev = "run --locked --offline -p winter-test-harness --bin winter-dev --"
 [env]
 # The oldest macOS the release archives support; forced so an ambient value cannot lower it.
 MACOSX_DEPLOYMENT_TARGET = { value = "15.0", force = true }
-# `ring` compiles C for the musl release targets; a `CC` the environment sets still wins.
+# `ring` compiles C for the musl release targets with gcc. Not forced: a `CC_<target>` set in the environment wins.
 CC_x86_64_unknown_linux_musl = "gcc"
 CC_aarch64_unknown_linux_musl = "gcc"
