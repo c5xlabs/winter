@@ -161,12 +161,12 @@ pub fn prepare(
     files: &dyn ConfigFiles,
 ) -> Result<ExecRequest, DispatchError> {
     let group = selection.role.name();
-    let dir = env
-        .cache_home
-        .join("winter/versions")
-        .join(group)
-        .join(selection.version.as_str())
-        .join(env.target);
+    let dir = entry_dir(
+        &env.cache_home,
+        selection.role,
+        &selection.version,
+        env.target,
+    );
     let file = dir.join("component.toml");
     let invalid = |reason: String| DispatchError::InvalidManifest {
         selection: selection.clone(),
@@ -200,6 +200,15 @@ pub fn prepare(
         env: inherited,
         inherited_fds: Vec::new(),
     })
+}
+
+/// The version-cache directory of one release of `role` for `target`.
+pub(crate) fn entry_dir(cache_home: &Path, role: Role, version: &Version, target: &str) -> PathBuf {
+    cache_home
+        .join("winter/versions")
+        .join(role.name())
+        .join(version.as_str())
+        .join(target)
 }
 
 /// Why a `component.toml` cannot be used.

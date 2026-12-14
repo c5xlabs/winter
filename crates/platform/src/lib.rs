@@ -1,6 +1,6 @@
 //! Winter platform: command routing, reply rendering, version resolution, cached-component
-//! dispatch, legacy launch, process replacement and launch contracts for the `winter`
-//! executable.
+//! dispatch, component installation, legacy launch, process replacement and launch contracts for
+//! the `winter` executable.
 //!
 //! The platform's effects are [`UnixProcess`] process replacement, [`terminate_by_signal`], the
 //! [`HostFiles`] adapter, which reads configuration files, component manifests and legacy
@@ -14,17 +14,24 @@
 //! a [`CaptureError`]. [`note_closed_standard_streams`], run at load, lets a replacement hand
 //! over closed the standard streams the executable inherited closed.
 //!
-//! The [`Process`], [`ConfigFiles`] and [`LegacySetup`] ports, [`resolve`], [`prepare`],
-//! [`run_dispatch`], [`dispatch_failure_reply`] and the capture, dispatch and legacy launch
-//! contracts exist in every configuration:
+//! [`run_install`] installs a named or every selected release through the [`VersionCache`] and
+//! [`ReleaseSource`] ports, which have no host adapter; [`ReleaseFork`] binds one named request
+//! to the repository it is rehearsed from.
+//!
+//! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
+//! ports, [`resolve`], [`prepare`], [`run_dispatch`], [`dispatch_failure_reply`],
+//! [`run_install`] and the capture, dispatch, install and legacy launch contracts exist in every
+//! configuration:
 //!
 //! ```
 //! use winter_platform::{
-//!     CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
-//!     HostFiles, HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Process,
-//!     Role, Selection, SelectionSource, UnixProcess, Version, VersionError, XdgHomes,
-//!     capture_failure_reply, dispatch_failure_reply, legacy_failure_reply,
-//!     note_closed_standard_streams, prepare, resolve, run_dispatch, run_legacy,
+//!     Bound, CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
+//!     HostFiles, HostLegacySetup, InstallError, InstallFailure, InstallOutcome, InstallReport,
+//!     InstallRequest, InstallScope, InvalidReleaseRepo, LegacyEnv, LegacyError, LegacyRequest,
+//!     LegacySetup, Limits, Process, Release, ReleaseFork, ReleaseSource, Role, RoleResult,
+//!     Selection, SelectionSource, SourceError, UnixProcess, Version, VersionCache, VersionError,
+//!     XdgHomes, capture_failure_reply, dispatch_failure_reply, legacy_failure_reply,
+//!     note_closed_standard_streams, prepare, resolve, run_dispatch, run_install, run_legacy,
 //!     standard_stream_was_closed, terminate_by_signal, xdg_homes,
 //! };
 //! ```
@@ -37,6 +44,7 @@ mod capture;
 mod cli;
 mod dispatch;
 mod exec_image;
+mod install;
 mod legacy;
 mod process;
 #[cfg(feature = "dev-sample")]
@@ -53,6 +61,11 @@ pub use cli::{
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,
     resolve, run_dispatch,
+};
+pub use install::{
+    Bound, InstallError, InstallFailure, InstallOutcome, InstallReport, InstallRequest,
+    InstallScope, InvalidReleaseRepo, Limits, Release, ReleaseFork, ReleaseSource, RoleResult,
+    SourceError, VersionCache, run_install,
 };
 pub use legacy::{HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, run_legacy};
 pub use process::{
