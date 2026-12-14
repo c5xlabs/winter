@@ -15,11 +15,20 @@ clap = { version = "4.6.7", default-features = false, features = [
   "suggestions",
 ] }
 libc = "0.2.191"
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
+] }
+rustls-native-certs = "0.8"
 thiserror = "2.0.21"
 toml = { version = "1.2.3", default-features = false, features = [
   "parse",
   "std",
   "serde",
+] }
+ureq = { version = "3.5", default-features = false, features = [
+  "rustls-no-provider",
 ] }
 
 [dev-dependencies]
