@@ -14,6 +14,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 /// PEM authority suitable for SSL_CERT_FILE.
 pub const FIXTURE_CA: &[u8] = include_bytes!("certs/ca.pem");
 const IO_BOUND: Duration = Duration::from_secs(2);
+const REQUEST_BOUND: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
@@ -77,6 +78,7 @@ struct State {
     tag_status: HashMap<(String, String), u16>,
     overrides: HashMap<String, VecDeque<SourceResponse>>,
     requests: Vec<RecordedRequest>,
+    errors: Vec<String>,
 }
 
 /// Owns HTTP and HTTPS endpoints and all their worker threads.
@@ -189,6 +191,10 @@ impl FixtureReleaseSource {
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.state.lock().unwrap().requests.clone()
     }
+    /// Server-side transport failures, including their operation and error.
+    pub fn errors(&self) -> Vec<String> {
+        self.state.lock().unwrap().errors.clone()
+    }
     pub fn count(&self, path: &str) -> usize {
         self.requests().iter().filter(|r| r.path == path).count()
     }
@@ -208,16 +214,44 @@ fn serve(
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
 ) {
-    let _ = socket.set_read_timeout(Some(IO_BOUND));
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
     // Short individual writes permit cancellation and an overall response deadline.
     let _ = socket.set_write_timeout(Some(Duration::from_millis(50)));
     if let Some(config) = tls {
-        let connection = rustls::ServerConnection::new(config).unwrap();
+        let mut connection = rustls::ServerConnection::new(config).unwrap();
+        let mut socket = socket;
+        let start = Instant::now();
+        while connection.is_handshaking()
+            && !stop.load(Ordering::SeqCst)
+            && start.elapsed() < REQUEST_BOUND
+        {
+            match connection.complete_io(&mut socket) {
+                Ok(_) => {}
+                Err(e) if transient(&e) => {}
+                Err(e) => {
+                    record_error(&state, format!("TLS handshake: {e:?}"));
+                    return;
+                }
+            }
+        }
+        if connection.is_handshaking() {
+            record_error(
+                &state,
+                format!(
+                    "TLS handshake incomplete after {:?} (stopped: {})",
+                    start.elapsed(),
+                    stop.load(Ordering::SeqCst)
+                ),
+            );
+            return;
+        }
         let mut stream = rustls::StreamOwned::new(connection, socket);
         respond(&mut stream, &state, &stop);
         if !stream.conn.is_handshaking() && !stop.load(Ordering::SeqCst) {
             stream.conn.send_close_notify();
-            let _ = flush_response(&mut stream, &stop, Instant::now());
+            if let Err(e) = flush_response(&mut stream, &stop, Instant::now()) {
+                record_error(&state, format!("TLS close_notify flush: {e:?}"));
+            }
         }
         finish_socket(&mut stream.sock, &stop);
     } else {
@@ -225,6 +259,9 @@ fn serve(
         respond(&mut stream, &state, &stop);
         finish_socket(&mut stream, &stop);
     }
+}
+fn record_error(state: &Mutex<State>, error: String) {
+    state.lock().unwrap().errors.push(error);
 }
 
 // Half-close first, then drain the peer. Closing a socket with unread input can
@@ -246,14 +283,33 @@ fn finish_socket(socket: &mut TcpStream, stop: &AtomicBool) {
 fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &AtomicBool) {
     let mut input = Vec::new();
     let mut byte = [0];
-    let deadline = Instant::now() + IO_BOUND;
-    while input.len() < 16384 && Instant::now() < deadline && !input.ends_with(b"\r\n\r\n") {
-        if stream.read_exact(&mut byte).is_err() {
-            return;
+    let deadline = Instant::now() + REQUEST_BOUND;
+    while input.len() < 16384
+        && Instant::now() < deadline
+        && !stop.load(Ordering::SeqCst)
+        && !input.ends_with(b"\r\n\r\n")
+    {
+        match stream.read_exact(&mut byte) {
+            Ok(()) => input.push(byte[0]),
+            Err(e) if transient(&e) => continue,
+            Err(e) => {
+                record_error(
+                    state,
+                    format!("request read after {} bytes: {e:?}", input.len()),
+                );
+                return;
+            }
         }
-        input.push(byte[0]);
     }
     if !input.ends_with(b"\r\n\r\n") {
+        record_error(
+            state,
+            format!(
+                "request incomplete after {} bytes (stopped: {})",
+                input.len(),
+                stop.load(Ordering::SeqCst)
+            ),
+        );
         return;
     }
     let text = String::from_utf8_lossy(&input);
@@ -309,7 +365,8 @@ fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &Atomic
                     normal.0,
                     normal.1.len()
                 );
-                if !write_response(stream, head.as_bytes(), &[], stop) {
+                if let Err(e) = write_response(stream, head.as_bytes(), &[], stop) {
+                    record_error(state, format!("stall response for {path}: {e:?}"));
                     return;
                 }
                 let start = Instant::now();
@@ -359,22 +416,32 @@ fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &Atomic
         "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
         declared.unwrap_or(body.len())
     );
-    write_response(stream, head.as_bytes(), &body, stop);
+    if let Err(e) = write_response(stream, head.as_bytes(), &body, stop) {
+        record_error(state, format!("response for {path}: {e:?}"));
+    }
 }
 
-fn write_response(stream: &mut impl Write, head: &[u8], body: &[u8], stop: &AtomicBool) -> bool {
+fn write_response(
+    stream: &mut impl Write,
+    head: &[u8],
+    body: &[u8],
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
     let start = Instant::now();
     for mut part in [head, body] {
         while !part.is_empty() && !stop.load(Ordering::SeqCst) && start.elapsed() < IO_BOUND {
             match stream.write(part) {
-                Ok(0) => return false,
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
                 Ok(n) => part = &part[n..],
                 Err(e) if transient(&e) => {}
-                Err(_) => return false,
+                Err(e) => return Err(e),
             }
         }
         if !part.is_empty() {
-            return false;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "response write deadline or cancellation",
+            ));
         }
     }
     flush_response(stream, stop, start)
@@ -389,15 +456,22 @@ fn transient(error: &std::io::Error) -> bool {
     )
 }
 
-fn flush_response(stream: &mut impl Write, stop: &AtomicBool, start: Instant) -> bool {
+fn flush_response(
+    stream: &mut impl Write,
+    stop: &AtomicBool,
+    start: Instant,
+) -> std::io::Result<()> {
     while !stop.load(Ordering::SeqCst) && start.elapsed() < IO_BOUND {
         match stream.flush() {
-            Ok(()) => return true,
+            Ok(()) => return Ok(()),
             Err(e) if transient(&e) => {}
-            Err(_) => return false,
+            Err(e) => return Err(e),
         }
     }
-    false
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "response flush deadline or cancellation",
+    ))
 }
 fn lookup(s: &State, path: &str) -> (u16, Vec<u8>) {
     for ((repo, version), status) in &s.tag_status {
@@ -632,15 +706,16 @@ mod tests {
             Ok(out)
         }
         let trusted = tls_get(&source, true).unwrap_or_else(|failure| match failure {
-            TlsFailure::Handshake(e) => panic!("trusted TLS handshake/certificate failed: {e:?}"),
-            TlsFailure::Request(e) => panic!("trusted TLS request write failed: {e:?}"),
+            TlsFailure::Handshake(e) => panic!("trusted TLS handshake/certificate failed: {e:?}; server: {:?}", source.errors()),
+            TlsFailure::Request(e) => panic!("trusted TLS request write failed: {e:?}; server: {:?}", source.errors()),
             TlsFailure::Read(e, partial) => {
-                panic!("trusted TLS response read failed: {e:?}; partial response: {partial:?}")
+                panic!("trusted TLS response read failed: {e:?}; partial response: {partial:?}; requests: {:?}; server: {:?}", source.requests(), source.errors())
             }
         });
         assert!(
             trusted.starts_with(b"HTTP/1.1 200"),
-            "TLS response: {trusted:?}"
+            "TLS response: {trusted:?}; server errors: {:?}",
+            source.errors()
         );
         assert_eq!(body(&trusted), b"{}");
         match tls_get(&source, false) {
@@ -1045,14 +1120,56 @@ mod tests {
             bytes: Vec::new(),
             flushes: 0,
         };
-        assert!(write_response(
-            &mut output,
-            b"header",
-            b"body",
-            &AtomicBool::new(false)
-        ));
+        write_response(&mut output, b"header", b"body", &AtomicBool::new(false)).unwrap();
         assert_eq!(output.bytes, b"headerbody");
         assert_eq!(output.flushes, 3);
+    }
+
+    #[test]
+    fn request_read_retries_transient_errors() {
+        struct TransientRequest {
+            failures: usize,
+            input: std::io::Cursor<Vec<u8>>,
+            output: Vec<u8>,
+        }
+        impl Read for TransientRequest {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.failures > 0 {
+                    self.failures -= 1;
+                    return Err(if self.failures == 0 {
+                        std::io::ErrorKind::TimedOut
+                    } else {
+                        std::io::ErrorKind::WouldBlock
+                    }
+                    .into());
+                }
+                self.input.read(buf)
+            }
+        }
+        impl Write for TransientRequest {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.output.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = TransientRequest {
+            failures: 2,
+            input: std::io::Cursor::new(
+                b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            ),
+            output: Vec::new(),
+        };
+        let state = Mutex::new(State::default());
+        respond(&mut stream, &state, &AtomicBool::new(false));
+        assert!(
+            stream.output.starts_with(b"HTTP/1.1 404"),
+            "response: {:?}",
+            stream.output
+        );
+        assert!(state.lock().unwrap().errors.is_empty());
     }
 
     #[test]
