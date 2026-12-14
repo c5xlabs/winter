@@ -1,7 +1,7 @@
 //! Loopback release server for installer tests. No request leaves the fixture.
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -215,9 +215,32 @@ fn serve(
         let connection = rustls::ServerConnection::new(config).unwrap();
         let mut stream = rustls::StreamOwned::new(connection, socket);
         respond(&mut stream, &state, &stop);
+        if !stream.conn.is_handshaking() && !stop.load(Ordering::SeqCst) {
+            stream.conn.send_close_notify();
+            let _ = flush_response(&mut stream, &stop, Instant::now());
+        }
+        finish_socket(&mut stream.sock, &stop);
     } else {
         let mut stream = socket;
         respond(&mut stream, &state, &stop);
+        finish_socket(&mut stream, &stop);
+    }
+}
+
+// Half-close first, then drain the peer. Closing a socket with unread input can
+// send TCP RST and discard response bytes on some systems (notably Darwin).
+fn finish_socket(socket: &mut TcpStream, stop: &AtomicBool) {
+    let _ = socket.shutdown(Shutdown::Write);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(25)));
+    let start = Instant::now();
+    let mut buf = [0; 4096];
+    while !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_millis(200) {
+        match socket.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if transient(&e) => {}
+            Err(_) => break,
+        }
     }
 }
 fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &AtomicBool) {
@@ -346,13 +369,7 @@ fn write_response(stream: &mut impl Write, head: &[u8], body: &[u8], stop: &Atom
             match stream.write(part) {
                 Ok(0) => return false,
                 Ok(n) => part = &part[n..],
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::Interrupted
-                    ) => {}
+                Err(e) if transient(&e) => {}
                 Err(_) => return false,
             }
         }
@@ -360,7 +377,27 @@ fn write_response(stream: &mut impl Write, head: &[u8], body: &[u8], stop: &Atom
             return false;
         }
     }
-    !stop.load(Ordering::SeqCst) && stream.flush().is_ok()
+    flush_response(stream, stop, start)
+}
+
+fn transient(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
+fn flush_response(stream: &mut impl Write, stop: &AtomicBool, start: Instant) -> bool {
+    while !stop.load(Ordering::SeqCst) && start.elapsed() < IO_BOUND {
+        match stream.flush() {
+            Ok(()) => return true,
+            Err(e) if transient(&e) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 fn lookup(s: &State, path: &str) -> (u16, Vec<u8>) {
     for ((repo, version), status) in &s.tag_status {
@@ -406,7 +443,9 @@ mod tests {
         )
         .unwrap();
         let mut bytes = Vec::new();
-        let _ = stream.read_to_end(&mut bytes);
+        if let Err(error) = stream.read_to_end(&mut bytes) {
+            panic!("HTTP {path}: {error}; received {bytes:?}");
+        }
         bytes
     }
     #[test]
@@ -540,7 +579,13 @@ mod tests {
     fn tls_trust_and_redirect_chain() {
         let source = FixtureReleaseSource::new().unwrap();
         source.add_tag("a/b", "1");
-        fn tls_get(source: &FixtureReleaseSource, trusted: bool) -> std::io::Result<Vec<u8>> {
+        #[derive(Debug)]
+        enum TlsFailure {
+            Handshake(std::io::Error),
+            Request(std::io::Error),
+            Read(std::io::Error, Vec<u8>),
+        }
+        fn tls_get(source: &FixtureReleaseSource, trusted: bool) -> Result<Vec<u8>, TlsFailure> {
             use rustls::pki_types::pem::PemObject;
             let mut roots = rustls::RootCertStore::empty();
             if trusted {
@@ -562,24 +607,59 @@ mod tests {
                 .split(':')
                 .next()
                 .unwrap();
-            let conn = rustls::ClientConnection::new(
+            let mut conn = rustls::ClientConnection::new(
                 Arc::new(config),
                 host.to_owned().try_into().unwrap(),
             )
             .unwrap();
-            let socket =
+            let mut socket =
                 TcpStream::connect(source.https_base.strip_prefix("https://").unwrap()).unwrap();
             socket.set_read_timeout(Some(IO_BOUND)).unwrap();
+            socket.set_write_timeout(Some(IO_BOUND)).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut socket)
+                    .map_err(TlsFailure::Handshake)?;
+            }
             let mut stream = rustls::StreamOwned::new(conn, socket);
+            // Extra input exercises teardown with unread request bytes.
             stream.write_all(
-                b"GET /repos/a/b/releases/tags/v1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            )?;
+                b"GET /repos/a/b/releases/tags/v1 HTTP/1.1\r\nHost: localhost\r\n\r\nextra input",
+            ).map_err(TlsFailure::Request)?;
             let mut out = Vec::new();
-            let _ = stream.read_to_end(&mut out);
+            if let Err(error) = stream.read_to_end(&mut out) {
+                return Err(TlsFailure::Read(error, out));
+            }
             Ok(out)
         }
-        assert!(tls_get(&source, true).unwrap().starts_with(b"HTTP/1.1 200"));
-        assert!(tls_get(&source, false).is_err());
+        let trusted = tls_get(&source, true).unwrap_or_else(|failure| match failure {
+            TlsFailure::Handshake(e) => panic!("trusted TLS handshake/certificate failed: {e:?}"),
+            TlsFailure::Request(e) => panic!("trusted TLS request write failed: {e:?}"),
+            TlsFailure::Read(e, partial) => {
+                panic!("trusted TLS response read failed: {e:?}; partial response: {partial:?}")
+            }
+        });
+        assert!(
+            trusted.starts_with(b"HTTP/1.1 200"),
+            "TLS response: {trusted:?}"
+        );
+        assert_eq!(body(&trusted), b"{}");
+        match tls_get(&source, false) {
+            Err(TlsFailure::Handshake(error)) => {
+                let tls = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<rustls::Error>());
+                assert!(
+                    matches!(
+                        tls,
+                        Some(rustls::Error::InvalidCertificate(
+                            rustls::CertificateError::UnknownIssuer
+                        ))
+                    ),
+                    "expected untrusted CA, got {error:?}"
+                );
+            }
+            other => panic!("expected untrusted CA handshake error, got {other:?}"),
+        }
         for n in 0..6 {
             let path = format!("/redirect{n}");
             source.set_responses(
@@ -936,5 +1016,73 @@ mod tests {
         let start = Instant::now();
         drop(source);
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn partial_writes_and_transient_flush_are_completed() {
+        struct Partial {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for Partial {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let count = bytes.len().min(2);
+                self.bytes.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == 1 {
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                } else if self.flushes == 2 {
+                    Err(std::io::ErrorKind::TimedOut.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut output = Partial {
+            bytes: Vec::new(),
+            flushes: 0,
+        };
+        assert!(write_response(
+            &mut output,
+            b"header",
+            b"body",
+            &AtomicBool::new(false)
+        ));
+        assert_eq!(output.bytes, b"headerbody");
+        assert_eq!(output.flushes, 3);
+    }
+
+    #[test]
+    fn truncated_response_survives_unread_client_input() {
+        let source = FixtureReleaseSource::new().unwrap();
+        let path = "/a/b/releases/download/v1/hub-target.tar.xz";
+        source.add_asset("a/b", "1", "hub", "target", b"abcdef".to_vec(), vec![]);
+        source.set_responses(path, vec![SourceResponse::Truncate(2)]);
+        let mut socket =
+            TcpStream::connect(source.http_base.strip_prefix("http://").unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\nextra input"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        if let Err(error) = socket.read_to_end(&mut response) {
+            panic!("truncated response read: {error}; bytes: {response:?}");
+        }
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "response: {response:?}"
+        );
+        assert!(
+            response.windows(17).any(|w| w == b"Content-Length: 6"),
+            "response: {response:?}"
+        );
+        assert_eq!(body(&response), b"ab", "response: {response:?}");
     }
 }
