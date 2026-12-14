@@ -27,6 +27,9 @@ never reads a selection, pin or cache outside its own fixture tree. Stand-ins ta
 | The host directories of a launch  | `RuntimeFixture::invocation`: `cwd`, `HOME`, the XDG directories, `TMPDIR` and `PATH` in one tree    |
 | A cached component release        | `write_cached_component`, with a `StandIn`                                                           |
 | A legacy workspace or source tree | `write_legacy_source` and `enable_legacy`                                                            |
+| Release archives and checksums    | `build_fixture_archive`, `FixtureArchive` and `ArchiveVariant`                                       |
+| Release HTTP and HTTPS source     | `FixtureReleaseSource`, `SourceResponse`, `Hold`, `RecordedRequest` and `FIXTURE_CA`                 |
+| CONNECT proxy                     | `FixtureConnectProxy`, confined to configured loopback upstreams                                     |
 | `uv`                              | `write_stub_uv` (a script ending as `UvEnd` says) or `write_linked_uv` (the process fixture)         |
 | The launched component or Python  | `winter-process-fixture` linked under the program's name, steered by `Control`, reporting a `Record` |
 
@@ -62,6 +65,7 @@ The dispatch cases by subject, each focused by running its tier with its filter,
 | What survives the replacement: PID, inputs, streams, exit, signals                   | Service                  | `tests/service/handoff.rs`                                         | `handoff::`                              | Both          |
 | `UnixProcess` across a real replacement                                              | Service                  | `tests/service/process_adapter.rs`                                 | `process_adapter::`                      | Both          |
 | Overlapping launches, cancelled synchronization, what a launch writes                | Service                  | `tests/service/legacy_leases.rs`                                   | `legacy_leases::`                        | Both          |
+| Release archive, source and proxy fixtures                                           | Unit                     | `release_fixtures`                                                 | `release_fixtures::`                     | Both          |
 | The stand-ins themselves                                                             | Service                  | `tests/service/stand_ins.rs`                                       | `stand_ins::`                            | Both          |
 | Production rejecting `sample` and running no decoy                                   | Service                  | `service.rs`, `production_rejects_commands_and_decoys`             | `production_rejects_commands_and_decoys` | Production    |
 | The development sample: its raw tail, its handoff and the guards before it           | Unit, Component, Service | `cli.rs` `tests::sample`, `sample.rs`, and `sample` in both suites | `sample::`                               | Development   |

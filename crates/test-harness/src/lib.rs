@@ -72,7 +72,10 @@ pub use dispatch::{
     Control, Descriptor, HOST_TARGET, Record, StandIn, UvEnd, assert_no_ancestor_selection,
     enable_legacy, write_cached_component, write_legacy_source, write_linked_uv, write_stub_uv,
 };
-pub use release_fixtures::{ArchiveVariant, FixtureArchive, build_fixture_archive};
+pub use release_fixtures::{
+    ArchiveVariant, FIXTURE_CA, FixtureArchive, FixtureConnectProxy, FixtureReleaseSource, Hold,
+    RecordedRequest, SourceResponse, build_fixture_archive,
+};
 pub use running::{Running, invoke, live_processes, start};
 pub use script::write_script;
 
