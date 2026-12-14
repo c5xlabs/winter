@@ -64,6 +64,7 @@ impl FixtureConnectProxy {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5))
                     }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -118,6 +119,7 @@ fn serve(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(2))
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return,
         }
     }
@@ -143,17 +145,24 @@ fn serve(
         .ok()
         .filter(|addr| upstreams.contains(addr));
     let Some(destination) = destination else {
-        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+        let _ = write_response(
+            &mut client,
+            b"HTTP/1.1 403 Forbidden\r\n\r\n",
+            deadline,
+            stop,
+        );
         return;
     };
     let Ok(mut upstream) = TcpStream::connect_timeout(&destination, CONNECT_BOUND) else {
         return;
     };
     let _ = upstream.set_nonblocking(true);
-    if client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .is_err()
-    {
+    if !write_response(
+        &mut client,
+        b"HTTP/1.1 200 Connection Established\r\n\r\n",
+        deadline,
+        stop,
+    ) {
         return;
     }
     // Each direction has a fixed-size pending buffer and the whole tunnel has a deadline.
@@ -175,6 +184,26 @@ fn serve(
     }
 }
 
+fn write_response(
+    client: &mut impl Write,
+    mut response: &[u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> bool {
+    while !response.is_empty() && Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        match client.write(response) {
+            Ok(0) => return false,
+            Ok(n) => response = &response[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(2))
+            }
+            Err(_) => return false,
+        }
+    }
+    response.is_empty()
+}
+
 fn transfer(
     from: &mut TcpStream,
     to: &mut TcpStream,
@@ -189,7 +218,11 @@ fn transfer(
                 let _ = to.shutdown(Shutdown::Write);
             }
             Ok(n) => pending.extend_from_slice(&buffer[..n]),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
             Err(_) => return false,
         }
     }
@@ -199,7 +232,11 @@ fn transfer(
             Ok(n) => {
                 pending.drain(..n);
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
             Err(_) => return false,
         }
     }
@@ -209,6 +246,66 @@ fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_retry(
+        reader: &mut impl Read,
+        buffer: &mut [u8],
+        deadline: Instant,
+    ) -> io::Result<usize> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match reader.read(buffer) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_io_is_retried() {
+        struct InterruptedOnce(bool);
+        impl Read for InterruptedOnce {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                buffer[0] = 42;
+                Ok(1)
+            }
+        }
+        impl Write for InterruptedOnce {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(buffer.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut byte = [0];
+        assert_eq!(
+            read_retry(
+                &mut InterruptedOnce(false),
+                &mut byte,
+                Instant::now() + BOUND
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(byte, [42]);
+        assert!(write_response(
+            &mut InterruptedOnce(false),
+            b"response",
+            Instant::now() + BOUND,
+            &AtomicBool::new(false)
+        ));
+    }
 
     fn connect(proxy: &FixtureConnectProxy, destination: SocketAddr) -> TcpStream {
         let mut client = TcpStream::connect(proxy.address).unwrap();
@@ -258,8 +355,14 @@ mod tests {
         let started = Instant::now();
         drop(proxy);
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(client.read(&mut [0]).unwrap(), 0);
-        assert_eq!(upstream.read(&mut [0]).unwrap(), 0);
+        assert_eq!(
+            read_retry(&mut client, &mut [0], Instant::now() + BOUND).unwrap(),
+            0
+        );
+        assert_eq!(
+            read_retry(&mut upstream, &mut [0], Instant::now() + BOUND).unwrap(),
+            0
+        );
 
         let proxy = FixtureConnectProxy::with_tunnel_lifetime(
             vec![destination],
@@ -268,7 +371,10 @@ mod tests {
         .unwrap();
         let mut client = connect(&proxy, destination);
         let (_upstream, _) = listener.accept().unwrap();
-        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        assert_eq!(
+            read_retry(&mut client, &mut [0], Instant::now() + BOUND).unwrap(),
+            0
+        );
     }
 
     #[test]
