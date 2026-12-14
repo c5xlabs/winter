@@ -176,11 +176,11 @@ pub fn build_fixture_archive(
         let mut xz = XzWriter::new(Vec::new(), options)?;
         xz.write_all(&raw)?;
         let compressed = xz.finish()?;
-        if let ArchiveVariant::DownloadedOver(limit) = variant {
-            if compressed.len() <= limit {
-                payload_size += limit - compressed.len() + 1024;
-                continue;
-            }
+        if let ArchiveVariant::DownloadedOver(limit) = variant
+            && compressed.len() <= limit
+        {
+            payload_size += limit - compressed.len() + 1024;
+            continue;
         }
         break compressed;
     };
