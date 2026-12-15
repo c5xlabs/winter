@@ -104,28 +104,9 @@ fn serve(
 ) {
     let deadline = Instant::now() + BOUND;
     let _ = client.set_nonblocking(true);
-    // Read one byte at a time so bytes following the header stay in the tunnel.
-    let mut header = Vec::new();
-    while header.len() < 8192 && Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-        let mut byte = [0];
-        match client.read(&mut byte) {
-            Ok(0) => return,
-            Ok(_) => {
-                header.push(byte[0]);
-                if header.ends_with(b"\r\n\r\n") {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(2))
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
-        }
-    }
-    if !header.ends_with(b"\r\n\r\n") {
+    let Some(header) = read_header(&mut client, deadline, stop) else {
         return;
-    }
+    };
     let Ok(text) = std::str::from_utf8(&header) else {
         return;
     };
@@ -182,6 +163,29 @@ fn serve(
         }
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+fn read_header(client: &mut impl Read, deadline: Instant, stop: &AtomicBool) -> Option<Vec<u8>> {
+    // Read one byte at a time so bytes following the header stay in the tunnel.
+    let mut header = Vec::new();
+    while header.len() < 8192 && Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        let mut byte = [0];
+        match client.read(&mut byte) {
+            Ok(0) => return None,
+            Ok(_) => {
+                header.push(byte[0]);
+                if header.ends_with(b"\r\n\r\n") {
+                    return Some(header);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(2))
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn write_response(
@@ -265,15 +269,14 @@ mod tests {
 
     #[test]
     fn interrupted_io_is_retried() {
-        struct InterruptedOnce(bool);
+        struct InterruptedOnce(bool, &'static [u8]);
         impl Read for InterruptedOnce {
             fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
                 if !self.0 {
                     self.0 = true;
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                buffer[0] = 42;
-                Ok(1)
+                self.1.read(buffer)
             }
         }
         impl Write for InterruptedOnce {
@@ -288,23 +291,31 @@ mod tests {
                 Ok(())
             }
         }
-        let mut byte = [0];
         assert_eq!(
-            read_retry(
-                &mut InterruptedOnce(false),
-                &mut byte,
-                Instant::now() + BOUND
-            )
-            .unwrap(),
-            1
+            read_header(
+                &mut InterruptedOnce(false, b"CONNECT 127.0.0.1:1 HTTP/1.1\r\n\r\n"),
+                Instant::now() + BOUND,
+                &AtomicBool::new(false),
+            ),
+            Some(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\n\r\n".to_vec())
         );
-        assert_eq!(byte, [42]);
         assert!(write_response(
-            &mut InterruptedOnce(false),
+            &mut InterruptedOnce(false, b""),
             b"response",
             Instant::now() + BOUND,
             &AtomicBool::new(false)
         ));
+    }
+
+    #[test]
+    fn rejects_non_loopback_upstreams() {
+        for address in ["192.0.2.1:443", "[2001:db8::1]:443"] {
+            let error = match FixtureConnectProxy::new(vec![address.parse().unwrap()]) {
+                Ok(_) => panic!("accepted non-loopback upstream {address}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     fn connect(proxy: &FixtureConnectProxy, destination: SocketAddr) -> TcpStream {
