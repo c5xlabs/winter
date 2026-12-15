@@ -1,7 +1,7 @@
 //! Release-layout archives for controlled installation tests; never production assets.
 use lzma_rust2::{XzOptions, XzWriter};
 use sha2::{Digest, Sha256};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 
 /// One deliberate defect or bound-exceeding input in an otherwise valid archive.
 #[derive(Debug, Clone, Copy)]
@@ -50,7 +50,8 @@ pub fn build_fixture_archive(
         _ => 0,
     };
     let archive = loop {
-        let mut tar = tar::Builder::new(Vec::new());
+        let xz = XzWriter::new(Vec::new(), XzOptions::with_preset(0))?;
+        let mut tar = tar::Builder::new(xz);
         entry(
             &mut tar,
             &format!("{root}/"),
@@ -149,33 +150,39 @@ pub fn build_fixture_archive(
             entry(&mut tar, &path, kind, 0o644, b"", link)?;
         }
         if payload_size > 0 {
-            // Deterministic incompressible bytes, so a modest bound does not require huge fixtures.
-            let mut state = 0x123456789abcdefu64;
-            let padding: Vec<u8> = (0..payload_size)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    state as u8
-                })
-                .collect();
-            entry(
-                &mut tar,
-                &format!("{root}/padding"),
-                tar::EntryType::Regular,
-                0o644,
-                &padding,
-                None,
-            )?;
+            if matches!(variant, ArchiveVariant::ExtractedOver(_)) {
+                let mut header = tar::Header::new_gnu();
+                header.set_path(format!("{root}/padding"))?;
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(0o644);
+                header.set_size(payload_size as u64);
+                header.set_cksum();
+                tar.append(&header, io::repeat(0).take(payload_size as u64))?;
+            } else {
+                // Download-bound fixtures need incompressible bytes.
+                let mut state = 0x123456789abcdefu64;
+                let padding: Vec<u8> = (0..payload_size)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state as u8
+                    })
+                    .collect();
+                entry(
+                    &mut tar,
+                    &format!("{root}/padding"),
+                    tar::EntryType::Regular,
+                    0o644,
+                    &padding,
+                    None,
+                )?;
+            }
         }
-        let raw = tar.into_inner()?;
-        let mut options = XzOptions::with_preset(0);
+        let mut compressed = tar.into_inner()?.finish()?;
         if let ArchiveVariant::DictionarySize(size) = variant {
-            options.lzma_options.dict_size = size;
+            set_dictionary_size(&mut compressed, size);
         }
-        let mut xz = XzWriter::new(Vec::new(), options)?;
-        xz.write_all(&raw)?;
-        let compressed = xz.finish()?;
         if let ArchiveVariant::DownloadedOver(limit) = variant
             && compressed.len() <= limit
         {
@@ -193,8 +200,8 @@ pub fn build_fixture_archive(
     })
 }
 
-fn entry(
-    tar: &mut tar::Builder<Vec<u8>>,
+fn entry<W: Write>(
+    tar: &mut tar::Builder<W>,
     path: &str,
     kind: tar::EntryType,
     mode: u32,
@@ -221,12 +228,55 @@ fn entry(
     tar.append(&header, data)
 }
 
+// Change only the LZMA2 decoder property in the XZ block header. The payload was
+// encoded with preset 0's small dictionary, so any larger advertised dictionary
+// remains sufficient without allocating that dictionary in the encoder.
+fn set_dictionary_size(xz: &mut [u8], size: u32) {
+    let property = (0..=40u8)
+        .find(|&p| {
+            let dictionary = if p == 40 {
+                u32::MAX
+            } else {
+                (2 | u32::from(p & 1)) << (u32::from(p / 2) + 11)
+            };
+            dictionary >= size.max(1 << 18)
+        })
+        .unwrap();
+    let header_len = (usize::from(xz[12]) + 1) * 4;
+    assert_eq!(&xz[14..16], &[0x21, 1]);
+    xz[16] = property;
+    let mut crc = !0u32;
+    for &byte in &xz[12..12 + header_len - 4] {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    xz[12 + header_len - 4..12 + header_len].copy_from_slice(&(!crc).to_le_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ArchiveVariant as V, build_fixture_archive};
     use std::io::Read;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+
+    fn host_tool(name: &str, args: &[&str], stdin: Vec<u8>) -> crate::Observation {
+        let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("missing host tool {name}"));
+        let runtime = crate::RuntimeFixture::new().unwrap();
+        let mut call = runtime.invocation(executable);
+        call.args = args.iter().map(Into::into).collect();
+        call.stdin = stdin;
+        let output = crate::invoke(call).unwrap();
+        assert_eq!(
+            output.termination,
+            crate::Termination::Code(0),
+            "{output:?}"
+        );
+        output
+    }
 
     #[test]
     fn oversized_caller_paths_return_invalid_input() {
@@ -277,34 +327,17 @@ mod tests {
         let dir = crate::tempdir().unwrap();
         let path = dir.path().join(&a.name);
         std::fs::write(&path, &a.archive).unwrap();
-        let sum = Command::new("sha256sum")
-            .arg(&path)
-            .output()
-            .or_else(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    Command::new("shasum")
-                        .arg("-a")
-                        .arg("256")
-                        .arg(&path)
-                        .output()
-                } else {
-                    Err(error)
-                }
-            })
-            .unwrap();
-        assert!(sum.status.success());
+        let has_sha256sum = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .any(|dir| dir.join("sha256sum").is_file());
+        let path = path.to_str().unwrap();
+        let sum = if has_sha256sum {
+            host_tool("sha256sum", &[path], vec![])
+        } else {
+            host_tool("shasum", &["-a", "256", path], vec![])
+        };
         assert_eq!(&a.checksum[..64], &sum.stdout[..64]);
-        let xz = Command::new("xz").arg("-dc").arg(&path).output().unwrap();
-        assert!(xz.status.success());
-        let mut tar = Command::new("tar")
-            .args(["-tf", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        tar.stdin.take().unwrap().write_all(&xz.stdout).unwrap();
-        let output = tar.wait_with_output().unwrap();
-        assert!(output.status.success());
+        let xz = host_tool("xz", &["-dc", path], vec![]);
+        let output = host_tool("tar", &["-tf", "-"], xz.stdout);
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
             "winter-hub-test-target/\nwinter-hub-test-target/winter-hub\nwinter-hub-test-target/LICENSE\nwinter-hub-test-target/THIRD-PARTY-NOTICES.md\nwinter-hub-test-target/component.toml\n"
@@ -386,18 +419,25 @@ mod tests {
             assert_eq!(ext, [key]);
         }
         assert!(fixture(V::DownloadedOver(8192)).archive.len() > 8192);
-        assert!(decoded(&fixture(V::ExtractedOver(8192)).archive).len() > 8192);
-        let a = fixture(V::DictionarySize(1 << 20));
+        let extracted = fixture(V::ExtractedOver(1024 * 1024));
+        assert!(extracted.archive.len() < 8192);
+        assert!(decoded(&extracted.archive).len() > 1024 * 1024);
+        let a = fixture(V::DictionarySize(1 << 30));
         let dir = crate::tempdir().unwrap();
         let path = dir.path().join("a.xz");
         std::fs::write(&path, a.archive).unwrap();
-        let output = Command::new("xz")
-            .args(["--robot", "--list", "--verbose", "--verbose"])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
+        let output = host_tool(
+            "xz",
+            &[
+                "--robot",
+                "--list",
+                "--verbose",
+                "--verbose",
+                path.to_str().unwrap(),
+            ],
+            vec![],
+        );
         let info = String::from_utf8(output.stdout).unwrap();
-        assert!(info.contains("dict=1MiB"), "{info}");
+        assert!(info.contains("dict=1GiB"), "{info}");
     }
 }
