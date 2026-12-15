@@ -16,7 +16,7 @@ exercise.
 ## Setup and commands
 
 Host prerequisites: rustup 1.28 or newer, a C linker toolchain (`cc`), on Linux also `gcc` (which `ring` uses for the
-musl targets), Bash, curl, tar, `xz`, and `sha256sum` or `shasum`.
+musl targets), Bash, curl, tar, `xz`, `jq` usable with an isolated `HOME`, and `sha256sum` or `shasum`.
 
 Run `./scripts/bootstrap-dev.sh` explicitly once per checkout, with network access. It installs the pinned Rust
 toolchain, fetches locked crates, installs tools pinned in `dev-tools.env` into `.tools/`, and warms dprint's plugin
