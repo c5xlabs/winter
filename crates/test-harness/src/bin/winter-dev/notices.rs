@@ -208,7 +208,7 @@ SOFTWARE.
             assert!(!root.join(FILE).exists());
         };
         // Permissive, but a license family the production graph does not need.
-        depend(root, &vendor(root, "apache", "Apache-2.0", None));
+        depend(root, &vendor(root, "zlib", "Zlib", None));
         refused();
         // A workspace crate that is publishable is no longer ignored as private.
         declare(root, "license = \"FSL-1.1-ALv2\"\n", "");

@@ -1,7 +1,9 @@
 # What `cargo dev notices` lists in THIRD-PARTY-NOTICES.md: the crates compiled into the production
 # `winter` for the release targets. `accepted` is exactly what that graph needs, so a dependency
 # bringing a new license family fails until it is added here.
-accepted = ["MIT", "Unicode-3.0"]
+accepted = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
+# cargo-about's built-in clarification of the license files `ring` ships.
+workarounds = ["ring"]
 targets = [
   "x86_64-unknown-linux-musl",
   "aarch64-unknown-linux-musl",

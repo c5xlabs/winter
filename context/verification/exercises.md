@@ -211,7 +211,9 @@ status` is clean at the end.
    64-hex-digit line to its `-o` target, `./scripts/bootstrap-dev.sh` exits 1 naming a checksum mismatch and
    `.tools/bin/cargo-about` stays absent; rerun bootstrap to restore it. Renaming `.tools/bin/dist` makes `cargo dev
    check` fail `dist-generate-check` with the same guidance, and the same `curl` stand-in leaves `.tools/bin/dist`
-   absent. After a `cargo dev format --write`, `.github/workflows/release.yml` is byte-identical.
+   absent. On Linux, with `PATH` narrowed to a directory of symlinks to every other prerequisite but no `gcc`,
+   `./scripts/bootstrap-dev.sh` exits 1 naming the missing `gcc`. After a `cargo dev format --write`,
+   `.github/workflows/release.yml` is byte-identical.
 5. With executable marker-writing `shellcheck` and `pyflakes` files first on `PATH`, `cargo dev lint` writes no marker.
 6. Run `cargo dev check` with the network disabled (`unshare -rn` where permitted; otherwise proxy variables pointed at
    a closed loopback port, and record which): it passes. Then `cargo dev test unit --configuration production --filter

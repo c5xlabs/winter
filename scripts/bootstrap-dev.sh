@@ -15,6 +15,10 @@ die() {
 for tool in rustup cc curl tar xz; do
 	command -v "$tool" >/dev/null 2>&1 || die "missing prerequisite '$tool'; see context/tooling/development.md"
 done
+# `ring` builds the Linux musl targets with gcc (.cargo/config.toml).
+if [[ "$(uname -s)" == Linux ]]; then
+	command -v gcc >/dev/null 2>&1 || die "missing prerequisite 'gcc'; see context/tooling/development.md"
+fi
 if command -v sha256sum >/dev/null 2>&1; then
 	sha_check=(sha256sum -c)
 elif command -v shasum >/dev/null 2>&1; then
