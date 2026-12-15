@@ -5,7 +5,9 @@ mod formula;
 
 use super::*;
 use crate::tests::{isolated, isolated_git, scratch};
+use std::ffi::OsStr;
 use std::fs;
+use std::path::Path;
 use std::path::PathBuf;
 use winter_test_harness::write_script;
 use yaml_rust2::{Yaml, YamlLoader};
@@ -974,6 +976,31 @@ const ARCHIVES: [&str; 2] = [
     "winter-aarch64-apple-darwin.tar.xz",
 ];
 
+// A version-manager shim may exist on PATH but not work with the fixture's isolated HOME.
+fn usable_jq(path: &OsStr, home: &Path) -> Option<PathBuf> {
+    std::env::split_paths(path).find_map(|dir| {
+        let candidate = fs::canonicalize(dir.join("jq")).ok()?;
+        isolated(candidate.to_str()?, home, home)
+            .args(["-n", "1"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success() && output.stdout == b"1\n")
+            .map(|_| candidate)
+    })
+}
+
+#[test]
+fn release_verify_selects_jq_usable_with_isolated_home() {
+    let dir = scratch();
+    let bad = dir.path().join("bad");
+    let good = dir.path().join("good");
+    write_script(&bad.join("jq"), "[ \"$1\" = --version ] && exit 0\nexit 1").unwrap();
+    write_script(&good.join("jq"), "echo 1").unwrap();
+    let path = std::env::join_paths([&bad, &good]).unwrap();
+    assert_eq!(usable_jq(&path, dir.path()), Some(good.join("jq")));
+    assert_eq!(usable_jq(bad.as_os_str(), dir.path()), None);
+}
+
 /// A stubbed published release for `release-verify.sh`: assets under `release/` that the script
 /// downloads through `file://`, and `gh` and `git` stubs answering the attestation and tag lookups.
 struct Published {
@@ -1068,6 +1095,13 @@ impl Published {
     }
     fn run(&self) -> Outcome {
         let stub_bin = self.dir.path().join("stub/bin");
+        let host_path = std::env::var_os("PATH").unwrap_or_default();
+        let jq = usable_jq(&host_path, self.dir.path())
+            .expect("release verification tests require jq usable with an isolated HOME");
+        let jq_link = stub_bin.join("jq");
+        if !jq_link.exists() {
+            std::os::unix::fs::symlink(jq, jq_link).unwrap();
+        }
         let path = format!(
             "{}:{}",
             stub_bin.display(),
