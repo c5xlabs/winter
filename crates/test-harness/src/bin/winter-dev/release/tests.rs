@@ -994,10 +994,15 @@ fn release_verify_selects_jq_usable_with_isolated_home() {
     let dir = scratch();
     let bad = dir.path().join("bad");
     let good = dir.path().join("good");
+    let alias = dir.path().join("good-alias");
     write_script(&bad.join("jq"), "[ \"$1\" = --version ] && exit 0\nexit 1").unwrap();
     write_script(&good.join("jq"), "echo 1").unwrap();
-    let path = std::env::join_paths([&bad, &good]).unwrap();
-    assert_eq!(usable_jq(&path, dir.path()), Some(good.join("jq")));
+    std::os::unix::fs::symlink(&good, &alias).unwrap();
+    let path = std::env::join_paths([&bad, &alias]).unwrap();
+    assert_eq!(
+        usable_jq(&path, dir.path()),
+        Some(fs::canonicalize(good.join("jq")).unwrap())
+    );
     assert_eq!(usable_jq(bad.as_os_str(), dir.path()), None);
 }
 
