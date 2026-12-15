@@ -91,10 +91,23 @@ pub struct FixtureReleaseSource {
 }
 impl FixtureReleaseSource {
     pub fn new() -> std::io::Result<Self> {
+        Self::start(
+            |listener| listener.set_nonblocking(true),
+            thread::spawn,
+            Arc::new(|| {}),
+        )
+    }
+
+    fn start(
+        setup: impl FnMut(&TcpListener) -> std::io::Result<()>,
+        mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> JoinHandle<()>,
+        on_handshake: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<Self> {
         let http = TcpListener::bind("127.0.0.1:0")?;
         let https = TcpListener::bind("127.0.0.1:0")?;
         let http_base = format!("http://{}", http.local_addr()?);
         let https_base = format!("https://{}", https.local_addr()?);
+        setup_listeners([&http, &https], setup)?;
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
         // The fixture deliberately uses the same ring provider as the installer.
@@ -115,10 +128,10 @@ impl FixtureReleaseSource {
             .unwrap();
         let mut threads = Vec::new();
         for (listener, tls) in [(http, None), (https, Some(Arc::new(config)))] {
-            listener.set_nonblocking(true)?;
             let state = state.clone();
             let stop = stop.clone();
-            threads.push(thread::spawn(move || {
+            let on_handshake = on_handshake.clone();
+            threads.push(spawn(Box::new(move || {
                 let mut workers = Vec::new();
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -126,7 +139,10 @@ impl FixtureReleaseSource {
                             let state = state.clone();
                             let stop = stop.clone();
                             let tls = tls.clone();
-                            workers.push(thread::spawn(move || serve(socket, tls, state, stop)));
+                            let on_handshake = on_handshake.clone();
+                            workers.push(thread::spawn(move || {
+                                serve(socket, tls, state, stop, &*on_handshake);
+                            }));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5))
@@ -137,7 +153,7 @@ impl FixtureReleaseSource {
                 for worker in workers {
                     let _ = worker.join();
                 }
-            }));
+            })));
         }
         Ok(Self {
             state,
@@ -199,6 +215,16 @@ impl FixtureReleaseSource {
         self.requests().iter().filter(|r| r.path == path).count()
     }
 }
+
+fn setup_listeners(
+    listeners: [&TcpListener; 2],
+    mut setup: impl FnMut(&TcpListener) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for listener in listeners {
+        setup(listener)?;
+    }
+    Ok(())
+}
 impl Drop for FixtureReleaseSource {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -213,13 +239,19 @@ fn serve(
     tls: Option<Arc<rustls::ServerConfig>>,
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
+    on_handshake: &dyn Fn(),
 ) {
     let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
     // Short individual writes permit cancellation and an overall response deadline.
     let _ = socket.set_write_timeout(Some(Duration::from_millis(50)));
     if let Some(config) = tls {
         let mut connection = rustls::ServerConnection::new(config).unwrap();
-        let mut socket = socket;
+        let mut socket = BoundedSocket {
+            socket,
+            stop: &stop,
+            deadline: Instant::now() + REQUEST_BOUND,
+            on_first_read: Some(on_handshake),
+        };
         let start = Instant::now();
         while connection.is_handshaking()
             && !stop.load(Ordering::SeqCst)
@@ -245,19 +277,86 @@ fn serve(
             );
             return;
         }
-        let mut stream = rustls::StreamOwned::new(connection, socket);
+        socket.deadline = Instant::now() + REQUEST_BOUND;
+        let mut stream = BoundedTls {
+            stream: rustls::StreamOwned::new(connection, socket),
+            writing: false,
+        };
         respond(&mut stream, &state, &stop);
-        if !stream.conn.is_handshaking() && !stop.load(Ordering::SeqCst) {
-            stream.conn.send_close_notify();
+        if !stream.stream.conn.is_handshaking() && !stop.load(Ordering::SeqCst) {
+            stream.stream.conn.send_close_notify();
+            stream.stream.sock.deadline = Instant::now() + IO_BOUND;
             if let Err(e) = flush_response(&mut stream, &stop, Instant::now()) {
                 record_error(&state, format!("TLS close_notify flush: {e:?}"));
             }
         }
-        finish_socket(&mut stream.sock, &stop);
+        finish_socket(&mut stream.stream.sock.socket, &stop);
     } else {
         let mut stream = socket;
         respond(&mut stream, &state, &stop);
         finish_socket(&mut stream, &stop);
+    }
+}
+
+// rustls may perform arbitrarily many successful socket operations inside one
+// StreamOwned operation. Check cancellation and the operation deadline at the
+// socket boundary rather than only after rustls returns.
+struct BoundedSocket<'a> {
+    socket: TcpStream,
+    stop: &'a AtomicBool,
+    deadline: Instant,
+    on_first_read: Option<&'a dyn Fn()>,
+}
+impl BoundedSocket<'_> {
+    fn check(&self) -> std::io::Result<()> {
+        if self.stop.load(Ordering::SeqCst) || Instant::now() >= self.deadline {
+            Err(std::io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Read for BoundedSocket<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check()?;
+        let result = self.socket.read(buf);
+        if matches!(result, Ok(n) if n > 0)
+            && let Some(callback) = self.on_first_read.take()
+        {
+            callback();
+        }
+        result
+    }
+}
+impl Write for BoundedSocket<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.socket.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.check()?;
+        self.socket.flush()
+    }
+}
+struct BoundedTls<'a> {
+    stream: rustls::StreamOwned<rustls::ServerConnection, BoundedSocket<'a>>,
+    writing: bool,
+}
+impl Read for BoundedTls<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+impl Write for BoundedTls<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.writing {
+            self.stream.sock.deadline = Instant::now() + IO_BOUND;
+            self.writing = true;
+        }
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
     }
 }
 fn record_error(state: &Mutex<State>, error: String) {
@@ -506,6 +605,63 @@ fn lookup(s: &State, path: &str) -> (u16, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn listener_setup_failure_precedes_thread_start() {
+        let mut calls = 0;
+        let mut spawned = 0;
+        let result = FixtureReleaseSource::start(
+            |listener| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(std::io::Error::other("injected setup failure"));
+                }
+                listener.set_nonblocking(true)
+            },
+            |task| {
+                spawned += 1;
+                thread::spawn(task)
+            },
+            Arc::new(|| {}),
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+        assert_eq!(spawned, 0);
+    }
+
+    #[test]
+    fn trickling_tls_handshake_does_not_block_teardown() {
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let source = FixtureReleaseSource::start(
+            |listener| listener.set_nonblocking(true),
+            thread::spawn,
+            Arc::new(move || {
+                accepted_tx.send(()).unwrap();
+            }),
+        )
+        .unwrap();
+        let mut socket =
+            TcpStream::connect(source.https_base.strip_prefix("https://").unwrap()).unwrap();
+        socket.write_all(&[22, 3, 3, 0x40, 0]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = thread::spawn(move || {
+            for i in 0..200 {
+                if socket.write_all(&[0]).is_err() {
+                    break;
+                }
+                if i == 0 {
+                    tx.send(()).unwrap();
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        accepted_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let start = Instant::now();
+        drop(source);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        client.join().unwrap();
+    }
+
     fn get(base: &str, path: &str) -> Vec<u8> {
         let mut stream = TcpStream::connect(base.strip_prefix("http://").unwrap()).unwrap();
         stream
