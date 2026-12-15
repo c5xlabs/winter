@@ -1,0 +1,1361 @@
+//! Loopback release server for installer tests. No request leaves the fixture.
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+/// PEM authority suitable for SSL_CERT_FILE.
+pub const FIXTURE_CA: &[u8] = include_bytes!("certs/ca.pem");
+const IO_BOUND: Duration = Duration::from_secs(2);
+const REQUEST_BOUND: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug)]
+pub struct RecordedRequest {
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// A response override, consumed once for its exact request path.
+#[derive(Clone, Debug)]
+pub enum SourceResponse {
+    Status(u16),
+    RateLimit,
+    Corrupt,
+    Truncate(usize),
+    Stall(Duration),
+    Hold(Hold, Box<SourceResponse>),
+    Redirect(String),
+    Normal,
+}
+
+/// A causal rendezvous: wait for arrival before releasing a held response.
+#[derive(Clone, Debug)]
+pub struct Hold {
+    state: Arc<(Mutex<(usize, bool)>, Condvar)>,
+    lifetime: Duration,
+}
+impl Default for Hold {
+    fn default() -> Self {
+        Self::new(IO_BOUND)
+    }
+}
+impl Hold {
+    /// Bound each held response's lifetime, even when no release or teardown occurs.
+    pub fn new(lifetime: Duration) -> Self {
+        Self {
+            state: Arc::new((Mutex::new((0, false)), Condvar::new())),
+            lifetime,
+        }
+    }
+    pub fn wait_for_arrival(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.state;
+        let state = lock.lock().unwrap();
+        cv.wait_timeout_while(state, timeout, |s| s.0 == 0)
+            .unwrap()
+            .0
+            .0
+            > 0
+    }
+    pub fn release(&self) {
+        let (lock, cv) = &*self.state;
+        lock.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+}
+
+type Assets = HashMap<(String, String), (Vec<u8>, Vec<u8>)>;
+
+#[derive(Default)]
+struct State {
+    tags: HashMap<(String, String), Assets>,
+    tag_status: HashMap<(String, String), u16>,
+    overrides: HashMap<String, VecDeque<SourceResponse>>,
+    requests: Vec<RecordedRequest>,
+    errors: Vec<String>,
+}
+
+/// Owns HTTP and HTTPS endpoints and all their worker threads.
+pub struct FixtureReleaseSource {
+    state: Arc<Mutex<State>>,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    pub http_base: String,
+    pub https_base: String,
+}
+impl FixtureReleaseSource {
+    pub fn new() -> std::io::Result<Self> {
+        Self::start(
+            |listener| listener.set_nonblocking(true),
+            thread::spawn,
+            Arc::new(|| {}),
+        )
+    }
+
+    fn start(
+        setup: impl FnMut(&TcpListener) -> std::io::Result<()>,
+        mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> JoinHandle<()>,
+        on_handshake: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<Self> {
+        let http = TcpListener::bind("127.0.0.1:0")?;
+        let https = TcpListener::bind("127.0.0.1:0")?;
+        let http_base = format!("http://{}", http.local_addr()?);
+        let https_base = format!("https://{}", https.local_addr()?);
+        setup_listeners([&http, &https], setup)?;
+        let state = Arc::new(Mutex::new(State::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        // The fixture deliberately uses the same ring provider as the installer.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(
+                    include_bytes!("certs/server.der").to_vec(),
+                )],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                    include_bytes!("certs/server-key.der").to_vec(),
+                )),
+            )
+            .unwrap();
+        let mut threads = Vec::new();
+        for (listener, tls) in [(http, None), (https, Some(Arc::new(config)))] {
+            let state = state.clone();
+            let stop = stop.clone();
+            let on_handshake = on_handshake.clone();
+            threads.push(spawn(Box::new(move || {
+                let mut workers = Vec::new();
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            let state = state.clone();
+                            let stop = stop.clone();
+                            let tls = tls.clone();
+                            let on_handshake = on_handshake.clone();
+                            workers.push(thread::spawn(move || {
+                                serve(socket, tls, state, stop, &*on_handshake);
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            })));
+        }
+        Ok(Self {
+            state,
+            stop,
+            threads,
+            http_base,
+            https_base,
+        })
+    }
+    /// Register a tag independently of its assets.
+    pub fn add_tag(&self, repo: &str, version: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .tags
+            .entry((repo.into(), version.into()))
+            .or_default();
+    }
+    /// Override a tag lookup persistently, independently of its registered assets.
+    pub fn set_tag_status(&self, repo: &str, version: &str, status: u16) {
+        self.state
+            .lock()
+            .unwrap()
+            .tag_status
+            .insert((repo.into(), version.into()), status);
+    }
+    pub fn add_asset(
+        &self,
+        repo: &str,
+        version: &str,
+        executable: &str,
+        target: &str,
+        archive: Vec<u8>,
+        checksum: Vec<u8>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .tags
+            .entry((repo.into(), version.into()))
+            .or_default()
+            .insert((executable.into(), target.into()), (archive, checksum));
+    }
+    pub fn set_responses(&self, path: &str, responses: Vec<SourceResponse>) {
+        self.state
+            .lock()
+            .unwrap()
+            .overrides
+            .insert(path.into(), responses.into());
+    }
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.lock().unwrap().requests.clone()
+    }
+    /// Server-side transport failures, including their operation and error.
+    pub fn errors(&self) -> Vec<String> {
+        self.state.lock().unwrap().errors.clone()
+    }
+    pub fn count(&self, path: &str) -> usize {
+        self.requests().iter().filter(|r| r.path == path).count()
+    }
+}
+
+fn setup_listeners(
+    listeners: [&TcpListener; 2],
+    mut setup: impl FnMut(&TcpListener) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for listener in listeners {
+        setup(listener)?;
+    }
+    Ok(())
+}
+impl Drop for FixtureReleaseSource {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+fn serve(
+    socket: TcpStream,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    state: Arc<Mutex<State>>,
+    stop: Arc<AtomicBool>,
+    on_handshake: &dyn Fn(),
+) {
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+    // Short individual writes permit cancellation and an overall response deadline.
+    let _ = socket.set_write_timeout(Some(Duration::from_millis(50)));
+    if let Some(config) = tls {
+        let mut connection = rustls::ServerConnection::new(config).unwrap();
+        let mut socket = BoundedSocket {
+            socket,
+            stop: &stop,
+            deadline: Instant::now() + REQUEST_BOUND,
+            on_first_read: Some(on_handshake),
+        };
+        let start = Instant::now();
+        while connection.is_handshaking()
+            && !stop.load(Ordering::SeqCst)
+            && start.elapsed() < REQUEST_BOUND
+        {
+            match connection.complete_io(&mut socket) {
+                Ok(_) => {}
+                Err(e) if transient(&e) => {}
+                Err(e) => {
+                    record_error(&state, format!("TLS handshake: {e:?}"));
+                    return;
+                }
+            }
+        }
+        if connection.is_handshaking() {
+            record_error(
+                &state,
+                format!(
+                    "TLS handshake incomplete after {:?} (stopped: {})",
+                    start.elapsed(),
+                    stop.load(Ordering::SeqCst)
+                ),
+            );
+            return;
+        }
+        socket.deadline = Instant::now() + REQUEST_BOUND;
+        let mut stream = BoundedTls {
+            stream: rustls::StreamOwned::new(connection, socket),
+            writing: false,
+        };
+        respond(&mut stream, &state, &stop);
+        if !stream.stream.conn.is_handshaking() && !stop.load(Ordering::SeqCst) {
+            stream.stream.conn.send_close_notify();
+            stream.stream.sock.deadline = Instant::now() + IO_BOUND;
+            if let Err(e) = flush_response(&mut stream, &stop, Instant::now()) {
+                record_error(&state, format!("TLS close_notify flush: {e:?}"));
+            }
+        }
+        finish_socket(&mut stream.stream.sock.socket, &stop);
+    } else {
+        let mut stream = socket;
+        respond(&mut stream, &state, &stop);
+        finish_socket(&mut stream, &stop);
+    }
+}
+
+// rustls may perform arbitrarily many successful socket operations inside one
+// StreamOwned operation. Check cancellation and the operation deadline at the
+// socket boundary rather than only after rustls returns.
+struct BoundedSocket<'a> {
+    socket: TcpStream,
+    stop: &'a AtomicBool,
+    deadline: Instant,
+    on_first_read: Option<&'a dyn Fn()>,
+}
+impl BoundedSocket<'_> {
+    fn check(&self) -> std::io::Result<()> {
+        if self.stop.load(Ordering::SeqCst) || Instant::now() >= self.deadline {
+            Err(std::io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Read for BoundedSocket<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check()?;
+        let result = self.socket.read(buf);
+        if matches!(result, Ok(n) if n > 0)
+            && let Some(callback) = self.on_first_read.take()
+        {
+            callback();
+        }
+        result
+    }
+}
+impl Write for BoundedSocket<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.socket.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.check()?;
+        self.socket.flush()
+    }
+}
+struct BoundedTls<'a> {
+    stream: rustls::StreamOwned<rustls::ServerConnection, BoundedSocket<'a>>,
+    writing: bool,
+}
+impl Read for BoundedTls<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+impl Write for BoundedTls<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.writing {
+            self.stream.sock.deadline = Instant::now() + IO_BOUND;
+            self.writing = true;
+        }
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+fn record_error(state: &Mutex<State>, error: String) {
+    state.lock().unwrap().errors.push(error);
+}
+
+// Half-close first, then drain the peer. Closing a socket with unread input can
+// send TCP RST and discard response bytes on some systems (notably Darwin).
+fn finish_socket(socket: &mut TcpStream, stop: &AtomicBool) {
+    let _ = socket.shutdown(Shutdown::Write);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(25)));
+    let start = Instant::now();
+    let mut buf = [0; 4096];
+    while !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_millis(200) {
+        match socket.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if transient(&e) => {}
+            Err(_) => break,
+        }
+    }
+}
+fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &AtomicBool) {
+    let mut input = Vec::new();
+    let mut byte = [0];
+    let deadline = Instant::now() + REQUEST_BOUND;
+    while input.len() < 16384
+        && Instant::now() < deadline
+        && !stop.load(Ordering::SeqCst)
+        && !input.ends_with(b"\r\n\r\n")
+    {
+        match stream.read_exact(&mut byte) {
+            Ok(()) => input.push(byte[0]),
+            Err(e) if transient(&e) => continue,
+            Err(e) => {
+                record_error(
+                    state,
+                    format!("request read after {} bytes: {e:?}", input.len()),
+                );
+                return;
+            }
+        }
+    }
+    if !input.ends_with(b"\r\n\r\n") {
+        record_error(
+            state,
+            format!(
+                "request incomplete after {} bytes (stopped: {})",
+                input.len(),
+                stop.load(Ordering::SeqCst)
+            ),
+        );
+        return;
+    }
+    let text = String::from_utf8_lossy(&input);
+    let mut lines = text.split("\r\n");
+    let Some(path) = lines.next().and_then(|l| l.split_whitespace().nth(1)) else {
+        return;
+    };
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let (mut response, normal) = {
+        let mut s = state.lock().unwrap();
+        s.requests.push(RecordedRequest {
+            path: path.into(),
+            headers,
+        });
+        let normal = lookup(&s, path);
+        let response = s
+            .overrides
+            .get_mut(path)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or(SourceResponse::Normal);
+        (response, normal)
+    };
+    loop {
+        match response {
+            SourceResponse::Hold(ref hold, ref next) => {
+                let (lock, cv) = &*hold.state;
+                let mut s = lock.lock().unwrap();
+                s.0 += 1;
+                cv.notify_all();
+                let start = Instant::now();
+                while !s.1 && !stop.load(Ordering::SeqCst) && start.elapsed() < hold.lifetime {
+                    s = cv
+                        .wait_timeout(
+                            s,
+                            Duration::from_millis(25)
+                                .min(hold.lifetime.saturating_sub(start.elapsed())),
+                        )
+                        .unwrap()
+                        .0;
+                }
+                if !s.1 || stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                drop(s);
+                response = *next.clone();
+            }
+            SourceResponse::Stall(duration) => {
+                let head = format!(
+                    "HTTP/1.1 {} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    normal.0,
+                    normal.1.len()
+                );
+                if let Err(e) = write_response(stream, head.as_bytes(), &[], stop) {
+                    record_error(state, format!("stall response for {path}: {e:?}"));
+                    return;
+                }
+                let start = Instant::now();
+                while start.elapsed() < duration && !stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                return;
+            }
+            _ => break,
+        }
+    }
+    let (status, mut body) = normal;
+    let mut extra = String::new();
+    let mut declared = None;
+    let status = match response {
+        SourceResponse::Normal => status,
+        SourceResponse::Status(n) => {
+            body.clear();
+            n
+        }
+        SourceResponse::RateLimit => {
+            body.clear();
+            extra.push_str("x-ratelimit-remaining: 0\r\n");
+            403
+        }
+        SourceResponse::Redirect(location) => {
+            body.clear();
+            extra.push_str(&format!("Location: {location}\r\n"));
+            302
+        }
+        SourceResponse::Corrupt => {
+            if body.is_empty() {
+                body.push(1);
+            } else {
+                body[0] ^= 0xff;
+            }
+            status
+        }
+        SourceResponse::Truncate(n) => {
+            declared = Some(body.len());
+            body.truncate(n);
+            status
+        }
+        SourceResponse::Hold(..) | SourceResponse::Stall(..) => unreachable!(),
+    };
+    let head = format!(
+        "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+        declared.unwrap_or(body.len())
+    );
+    if let Err(e) = write_response(stream, head.as_bytes(), &body, stop) {
+        record_error(state, format!("response for {path}: {e:?}"));
+    }
+}
+
+fn write_response(
+    stream: &mut impl Write,
+    head: &[u8],
+    body: &[u8],
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    let start = Instant::now();
+    for mut part in [head, body] {
+        while !part.is_empty() && !stop.load(Ordering::SeqCst) && start.elapsed() < IO_BOUND {
+            match stream.write(part) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => part = &part[n..],
+                Err(e) if transient(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if !part.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "response write deadline or cancellation",
+            ));
+        }
+    }
+    flush_response(stream, stop, start)
+}
+
+fn transient(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
+fn flush_response(
+    stream: &mut impl Write,
+    stop: &AtomicBool,
+    start: Instant,
+) -> std::io::Result<()> {
+    while !stop.load(Ordering::SeqCst) && start.elapsed() < IO_BOUND {
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if transient(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "response flush deadline or cancellation",
+    ))
+}
+fn lookup(s: &State, path: &str) -> (u16, Vec<u8>) {
+    for ((repo, version), status) in &s.tag_status {
+        if path == format!("/repos/{repo}/releases/tags/v{version}") {
+            return (
+                *status,
+                if *status == 200 {
+                    b"{}".to_vec()
+                } else {
+                    Vec::new()
+                },
+            );
+        }
+    }
+    for ((repo, version), assets) in &s.tags {
+        if path == format!("/repos/{repo}/releases/tags/v{version}") {
+            return (200, b"{}".to_vec());
+        }
+        for ((exe, target), (archive, checksum)) in assets {
+            let base = format!("/{repo}/releases/download/v{version}/{exe}-{target}.tar.xz");
+            if path == base {
+                return (200, archive.clone());
+            }
+            if path == format!("{base}.sha256") {
+                return (200, checksum.clone());
+            }
+        }
+    }
+    (404, Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn listener_setup_failure_precedes_thread_start() {
+        let mut calls = 0;
+        let mut spawned = 0;
+        let result = FixtureReleaseSource::start(
+            |listener| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(std::io::Error::other("injected setup failure"));
+                }
+                listener.set_nonblocking(true)
+            },
+            |task| {
+                spawned += 1;
+                thread::spawn(task)
+            },
+            Arc::new(|| {}),
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+        assert_eq!(spawned, 0);
+    }
+
+    #[test]
+    fn trickling_tls_handshake_does_not_block_teardown() {
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let source = FixtureReleaseSource::start(
+            |listener| listener.set_nonblocking(true),
+            thread::spawn,
+            Arc::new(move || {
+                accepted_tx.send(()).unwrap();
+            }),
+        )
+        .unwrap();
+        let mut socket =
+            TcpStream::connect(source.https_base.strip_prefix("https://").unwrap()).unwrap();
+        socket.write_all(&[22, 3, 3, 0x40, 0]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = thread::spawn(move || {
+            for i in 0..200 {
+                if socket.write_all(&[0]).is_err() {
+                    break;
+                }
+                if i == 0 {
+                    tx.send(()).unwrap();
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        accepted_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let start = Instant::now();
+        drop(source);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        client.join().unwrap();
+    }
+
+    fn get(base: &str, path: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect(base.strip_prefix("http://").unwrap()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Test: value\r\n\r\n"
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        if let Err(error) = stream.read_to_end(&mut bytes) {
+            panic!("HTTP {path}: {error}; received {bytes:?}");
+        }
+        bytes
+    }
+    #[test]
+    fn catalog_sequences_and_recording() {
+        let source = FixtureReleaseSource::new().unwrap();
+        source.add_tag("official/fleet", "1");
+        source.add_asset(
+            "official/fleet",
+            "1",
+            "hub",
+            "target",
+            b"hub".to_vec(),
+            b"sum".to_vec(),
+        );
+        source.add_asset(
+            "official/fleet",
+            "1",
+            "runner",
+            "target",
+            b"runner".to_vec(),
+            b"sum2".to_vec(),
+        );
+        source.add_asset(
+            "fork/fleet",
+            "1",
+            "hub",
+            "target",
+            b"fork".to_vec(),
+            b"forksum".to_vec(),
+        );
+        let tag = "/repos/official/fleet/releases/tags/v1";
+        let path = "/official/fleet/releases/download/v1/hub-target.tar.xz";
+        assert!(get(&source.http_base, tag).starts_with(b"HTTP/1.1 200"));
+        assert!(
+            get(&source.http_base, "/repos/official/fleet/releases/tags/v2")
+                .starts_with(b"HTTP/1.1 404")
+        );
+        assert!(
+            get(
+                &source.http_base,
+                "/official/fleet/releases/download/v1/hub-other.tar.xz"
+            )
+            .starts_with(b"HTTP/1.1 404")
+        );
+        source.set_responses(
+            path,
+            vec![SourceResponse::RateLimit, SourceResponse::Normal],
+        );
+        assert!(
+            get(&source.http_base, path)
+                .windows(24)
+                .any(|w| w == b"x-ratelimit-remaining: 0")
+        );
+        assert!(get(&source.http_base, path).ends_with(b"hub"));
+        assert!(
+            get(
+                &source.http_base,
+                "/fork/fleet/releases/download/v1/hub-target.tar.xz"
+            )
+            .ends_with(b"fork")
+        );
+        assert!(
+            get(
+                &source.http_base,
+                "/official/fleet/releases/download/v1/runner-target.tar.xz"
+            )
+            .ends_with(b"runner")
+        );
+        assert_eq!(source.count(path), 2);
+        assert!(
+            source
+                .requests()
+                .iter()
+                .any(|r| r.headers.contains(&("x-test".into(), "value".into())))
+        );
+    }
+    #[test]
+    fn faults_and_hold_are_bounded() {
+        let source = FixtureReleaseSource::new().unwrap();
+        source.add_asset("a/b", "1", "exe", "t", b"abcdef".to_vec(), vec![]);
+        let path = "/a/b/releases/download/v1/exe-t.tar.xz";
+        source.set_responses(
+            path,
+            vec![
+                SourceResponse::Corrupt,
+                SourceResponse::Truncate(2),
+                SourceResponse::Redirect("http://example.com/".into()),
+                SourceResponse::Stall(Duration::from_millis(30)),
+            ],
+        );
+        assert!(!get(&source.http_base, path).ends_with(b"abcdef"));
+        let truncated = get(&source.http_base, path);
+        assert!(truncated.ends_with(b"ab"));
+        assert!(truncated.windows(17).any(|w| w == b"Content-Length: 6"));
+        assert!(
+            get(&source.http_base, path)
+                .windows(28)
+                .any(|w| w == b"Location: http://example.com")
+        );
+        assert!(get(&source.http_base, path).ends_with(b"\r\n\r\n"));
+        let hold = Hold::default();
+        source.set_responses(
+            path,
+            vec![SourceResponse::Hold(
+                hold.clone(),
+                Box::new(SourceResponse::Corrupt),
+            )],
+        );
+        let base = source.http_base.clone();
+        let client = thread::spawn(move || get(&base, path));
+        assert!(hold.wait_for_arrival(Duration::from_secs(1)));
+        hold.release();
+        assert!(!client.join().unwrap().ends_with(b"abcdef"));
+        let hold = Hold::default();
+        source.set_responses(
+            path,
+            vec![SourceResponse::Hold(
+                hold.clone(),
+                Box::new(SourceResponse::Normal),
+            )],
+        );
+        let base = source.http_base.clone();
+        let client = thread::spawn(move || get(&base, path));
+        assert!(hold.wait_for_arrival(Duration::from_secs(1)));
+        let start = Instant::now();
+        drop(source);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let _ = client.join();
+    }
+    #[test]
+    fn tls_trust_and_redirect_chain() {
+        let source = FixtureReleaseSource::new().unwrap();
+        source.add_tag("a/b", "1");
+        #[derive(Debug)]
+        enum TlsFailure {
+            Handshake(std::io::Error),
+            Request(std::io::Error),
+            Read(std::io::Error, Vec<u8>),
+        }
+        fn tls_get(source: &FixtureReleaseSource, trusted: bool) -> Result<Vec<u8>, TlsFailure> {
+            use rustls::pki_types::pem::PemObject;
+            let mut roots = rustls::RootCertStore::empty();
+            if trusted {
+                let cert = CertificateDer::from_pem_slice(FIXTURE_CA).unwrap();
+                assert_eq!(cert.as_ref(), include_bytes!("certs/ca.der"));
+                roots.add(cert).unwrap();
+            }
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let host = source
+                .https_base
+                .strip_prefix("https://")
+                .unwrap()
+                .split(':')
+                .next()
+                .unwrap();
+            let mut conn = rustls::ClientConnection::new(
+                Arc::new(config),
+                host.to_owned().try_into().unwrap(),
+            )
+            .unwrap();
+            let mut socket =
+                TcpStream::connect(source.https_base.strip_prefix("https://").unwrap()).unwrap();
+            socket.set_read_timeout(Some(IO_BOUND)).unwrap();
+            socket.set_write_timeout(Some(IO_BOUND)).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut socket)
+                    .map_err(TlsFailure::Handshake)?;
+            }
+            let mut stream = rustls::StreamOwned::new(conn, socket);
+            // Extra input exercises teardown with unread request bytes.
+            stream.write_all(
+                b"GET /repos/a/b/releases/tags/v1 HTTP/1.1\r\nHost: localhost\r\n\r\nextra input",
+            ).map_err(TlsFailure::Request)?;
+            let mut out = Vec::new();
+            if let Err(error) = stream.read_to_end(&mut out) {
+                return Err(TlsFailure::Read(error, out));
+            }
+            Ok(out)
+        }
+        let trusted = tls_get(&source, true).unwrap_or_else(|failure| match failure {
+            TlsFailure::Handshake(e) => panic!("trusted TLS handshake/certificate failed: {e:?}; server: {:?}", source.errors()),
+            TlsFailure::Request(e) => panic!("trusted TLS request write failed: {e:?}; server: {:?}", source.errors()),
+            TlsFailure::Read(e, partial) => {
+                panic!("trusted TLS response read failed: {e:?}; partial response: {partial:?}; requests: {:?}; server: {:?}", source.requests(), source.errors())
+            }
+        });
+        assert!(
+            trusted.starts_with(b"HTTP/1.1 200"),
+            "TLS response: {trusted:?}; server errors: {:?}",
+            source.errors()
+        );
+        assert_eq!(body(&trusted), b"{}");
+        match tls_get(&source, false) {
+            Err(TlsFailure::Handshake(error)) => {
+                let tls = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<rustls::Error>());
+                assert!(
+                    matches!(
+                        tls,
+                        Some(rustls::Error::InvalidCertificate(
+                            rustls::CertificateError::UnknownIssuer
+                        ))
+                    ),
+                    "expected untrusted CA, got {error:?}"
+                );
+            }
+            other => panic!("expected untrusted CA handshake error, got {other:?}"),
+        }
+        for n in 0..6 {
+            let path = format!("/redirect{n}");
+            source.set_responses(
+                &path,
+                vec![SourceResponse::Redirect(format!("/redirect{}", n + 1))],
+            );
+            let response = get(&source.http_base, &path);
+            assert!(response.starts_with(b"HTTP/1.1 302"));
+        }
+        for location in [
+            source.https_base.clone(),
+            source.http_base.clone(),
+            "http://example.com".to_string(),
+        ] {
+            source.set_responses(
+                "/redirect",
+                vec![SourceResponse::Redirect(location.clone())],
+            );
+            assert!(
+                String::from_utf8(get(&source.http_base, "/redirect"))
+                    .unwrap()
+                    .contains(&format!("Location: {location}"))
+            );
+        }
+    }
+    fn body(response: &[u8]) -> &[u8] {
+        let end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        &response[end..]
+    }
+    fn assert_recorded(source: &FixtureReleaseSource, path: &str, count: usize) {
+        let records: Vec<_> = source
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == path)
+            .collect();
+        assert_eq!(records.len(), count, "{path}");
+        for record in records {
+            assert!(record.headers.contains(&("x-test".into(), "value".into())));
+            assert!(
+                record
+                    .headers
+                    .contains(&("host".into(), "localhost".into()))
+            );
+        }
+    }
+    #[test]
+    fn repository_checksums_tag_availability_and_independent_sequences() {
+        let source = FixtureReleaseSource::new().unwrap();
+        for (repo, data, checksum) in [
+            (
+                "official/fleet",
+                b"official".as_slice(),
+                b"official-sum".as_slice(),
+            ),
+            ("fork/fleet", b"fork".as_slice(), b"fork-sum".as_slice()),
+        ] {
+            source.add_asset(repo, "1", "hub", "target", data.to_vec(), checksum.to_vec());
+        }
+        source.set_tag_status("fork/fleet", "1", 404);
+        let official = "/official/fleet/releases/download/v1/hub-target.tar.xz";
+        let fork = "/fork/fleet/releases/download/v1/hub-target.tar.xz";
+        let official_tag = "/repos/official/fleet/releases/tags/v1";
+        let fork_tag = "/repos/fork/fleet/releases/tags/v1";
+        source.set_responses(
+            official,
+            vec![SourceResponse::Status(503), SourceResponse::Normal],
+        );
+        for (path, expected) in [
+            (format!("{official}.sha256"), b"official-sum".as_slice()),
+            (format!("{fork}.sha256"), b"fork-sum".as_slice()),
+        ] {
+            let result = get(&source.http_base, &path);
+            assert!(result.starts_with(b"HTTP/1.1 200"));
+            assert_eq!(body(&result), expected);
+            assert_recorded(&source, &path, 1);
+        }
+        assert!(get(&source.http_base, official_tag).starts_with(b"HTTP/1.1 200"));
+        assert!(get(&source.http_base, fork_tag).starts_with(b"HTTP/1.1 404"));
+        assert_eq!(body(&get(&source.http_base, fork)), b"fork");
+        assert!(get(&source.http_base, official).starts_with(b"HTTP/1.1 503"));
+        // Neither an API request nor a different asset consumes the second response.
+        assert!(get(&source.http_base, fork_tag).starts_with(b"HTTP/1.1 404"));
+        assert_eq!(body(&get(&source.http_base, fork)), b"fork");
+        let result = get(&source.http_base, official);
+        assert!(result.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(body(&result), b"official");
+        let fallback = get(&source.http_base, official);
+        assert!(fallback.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(body(&fallback), b"official");
+        assert_recorded(&source, official, 3);
+        assert_recorded(&source, fork, 2);
+        assert_recorded(&source, official_tag, 1);
+        assert_recorded(&source, fork_tag, 2);
+    }
+    #[test]
+    fn archive_corruption_differs_from_advertised_digest() {
+        use crate::{ArchiveVariant, build_fixture_archive};
+        use sha2::{Digest, Sha256};
+        let fixture =
+            build_fixture_archive("hub", "target", b"executable", ArchiveVariant::Valid).unwrap();
+        let source = FixtureReleaseSource::new().unwrap();
+        source.add_asset(
+            "a/b",
+            "1",
+            "hub",
+            "target",
+            fixture.archive.clone(),
+            fixture.checksum.clone(),
+        );
+        let path = "/a/b/releases/download/v1/hub-target.tar.xz";
+        let checksum_path = format!("{path}.sha256");
+        let checksum = get(&source.http_base, &checksum_path);
+        assert!(checksum.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(body(&checksum), fixture.checksum);
+        let original = format!("{:x}", Sha256::digest(&fixture.archive));
+        assert_eq!(&body(&checksum)[..64], original.as_bytes());
+        source.set_responses(path, vec![SourceResponse::Corrupt]);
+        let damaged = get(&source.http_base, path);
+        assert!(damaged.starts_with(b"HTTP/1.1 200"));
+        assert_ne!(
+            format!("{:x}", Sha256::digest(body(&damaged))).as_bytes(),
+            &body(&checksum)[..64]
+        );
+        assert_recorded(&source, path, 1);
+        assert_recorded(&source, &checksum_path, 1);
+    }
+    #[test]
+    fn held_connection_allows_other_requests_and_has_deadline() {
+        use std::sync::mpsc;
+        let source = FixtureReleaseSource::new().unwrap();
+        source.add_asset(
+            "a/b",
+            "1",
+            "hub",
+            "target",
+            b"body".to_vec(),
+            b"sum".to_vec(),
+        );
+        let path = "/a/b/releases/download/v1/hub-target.tar.xz";
+        let tag = "/repos/a/b/releases/tags/v1";
+        let hold = Hold::default();
+        source.set_responses(
+            path,
+            vec![SourceResponse::Hold(
+                hold.clone(),
+                Box::new(SourceResponse::Status(503)),
+            )],
+        );
+        let (tx, rx) = mpsc::channel();
+        let base = source.http_base.clone();
+        let client = thread::spawn(move || tx.send(get(&base, path)).unwrap());
+        assert!(hold.wait_for_arrival(Duration::from_secs(1)));
+        assert!(get(&source.http_base, tag).starts_with(b"HTTP/1.1 200"));
+        assert!(rx.try_recv().is_err());
+        hold.release();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .starts_with(b"HTTP/1.1 503")
+        );
+        client.join().unwrap();
+        assert_recorded(&source, path, 1);
+        assert_recorded(&source, tag, 1);
+        let hold = Hold::default();
+        source.set_responses(
+            path,
+            vec![SourceResponse::Hold(
+                hold.clone(),
+                Box::new(SourceResponse::Normal),
+            )],
+        );
+        let base = source.http_base.clone();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(base.strip_prefix("http://").unwrap()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Test: value\r\n\r\n"
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).unwrap();
+            out
+        });
+        assert!(hold.wait_for_arrival(Duration::from_secs(1)));
+        let started = Instant::now();
+        assert!(client.join().unwrap().is_empty());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_recorded(&source, path, 2);
+    }
+    #[test]
+    fn stall_leaves_body_open_without_bytes() {
+        let source = FixtureReleaseSource::new().unwrap();
+        source.add_asset("a/b", "1", "hub", "target", b"body".to_vec(), vec![]);
+        let path = "/a/b/releases/download/v1/hub-target.tar.xz";
+        source.set_responses(path, vec![SourceResponse::Stall(Duration::from_secs(1))]);
+        let mut socket =
+            TcpStream::connect(source.http_base.strip_prefix("http://").unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Test: value\r\n\r\n"
+        )
+        .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 200"));
+        assert!(head.windows(17).any(|w| w == b"Content-Length: 4"));
+        let err = socket.read(&mut byte).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        assert_recorded(&source, path, 1);
+    }
+    #[test]
+    fn redirect_locations_and_sixth_response() {
+        let source = FixtureReleaseSource::new().unwrap();
+        for (index, location) in [
+            format!("{}/destination", source.https_base),
+            format!("{}/destination", source.http_base),
+            "http://example.com/destination".into(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = format!("/location{index}");
+            source.set_responses(&path, vec![SourceResponse::Redirect(location.clone())]);
+            let response = get(&source.http_base, &path);
+            assert!(response.starts_with(b"HTTP/1.1 302"));
+            assert!(
+                String::from_utf8(response)
+                    .unwrap()
+                    .contains(&format!("Location: {location}\r\n"))
+            );
+            assert_recorded(&source, &path, 1);
+        }
+        assert_eq!(source.count("/destination"), 0);
+        for n in 0..6 {
+            source.set_responses(
+                &format!("/hop{n}"),
+                vec![SourceResponse::Redirect(format!("/hop{}", n + 1))],
+            );
+        }
+        // Request exactly the six responses; never contact an external redirect target.
+        for n in 0..6 {
+            let path = format!("/hop{n}");
+            let response = get(&source.http_base, &path);
+            assert!(response.starts_with(b"HTTP/1.1 302"));
+            assert!(
+                String::from_utf8(response)
+                    .unwrap()
+                    .contains(&format!("Location: /hop{}\r\n", n + 1))
+            );
+            assert_recorded(&source, &path, 1);
+        }
+        assert_eq!(source.count("/hop6"), 0);
+    }
+    #[test]
+    fn long_stall_and_hold_honor_configured_lifetimes() {
+        let source = FixtureReleaseSource::new().unwrap();
+        source.add_asset("a/b", "1", "hub", "target", b"body".to_vec(), vec![]);
+        let path = "/a/b/releases/download/v1/hub-target.tar.xz";
+        source.set_responses(path, vec![SourceResponse::Stall(Duration::from_secs(4))]);
+        let mut socket =
+            TcpStream::connect(source.http_base.strip_prefix("http://").unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(2200)))
+            .unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Test: value\r\n\r\n"
+        )
+        .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 200"));
+        let err = socket.read(&mut byte).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        let hold = Hold::new(Duration::from_secs(4));
+        source.set_responses(
+            path,
+            vec![SourceResponse::Hold(
+                hold.clone(),
+                Box::new(SourceResponse::Normal),
+            )],
+        );
+        let mut held =
+            TcpStream::connect(source.http_base.strip_prefix("http://").unwrap()).unwrap();
+        held.set_read_timeout(Some(Duration::from_millis(2200)))
+            .unwrap();
+        write!(
+            held,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Test: value\r\n\r\n"
+        )
+        .unwrap();
+        assert!(hold.wait_for_arrival(Duration::from_secs(1)));
+        let err = held.read(&mut byte).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        hold.release();
+        let mut response = Vec::new();
+        held.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(body(&response), b"body");
+        assert_recorded(&source, path, 2);
+        let start = Instant::now();
+        drop(source);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+    #[test]
+    fn nonreading_client_does_not_block_teardown() {
+        let source = FixtureReleaseSource::new().unwrap();
+        let path = "/a/b/releases/download/v1/hub-target.tar.xz";
+        source.add_asset(
+            "a/b",
+            "1",
+            "hub",
+            "target",
+            vec![42; 32 * 1024 * 1024],
+            vec![],
+        );
+        let mut socket =
+            TcpStream::connect(source.http_base.strip_prefix("http://").unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Test: value\r\n\r\n"
+        )
+        .unwrap();
+        let mut byte = [0];
+        socket.read_exact(&mut byte).unwrap();
+        assert_eq!(byte[0], b'H');
+        assert_recorded(&source, path, 1);
+        let start = Instant::now();
+        drop(source);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn partial_writes_and_transient_flush_are_completed() {
+        struct Partial {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for Partial {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let count = bytes.len().min(2);
+                self.bytes.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == 1 {
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                } else if self.flushes == 2 {
+                    Err(std::io::ErrorKind::TimedOut.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut output = Partial {
+            bytes: Vec::new(),
+            flushes: 0,
+        };
+        write_response(&mut output, b"header", b"body", &AtomicBool::new(false)).unwrap();
+        assert_eq!(output.bytes, b"headerbody");
+        assert_eq!(output.flushes, 3);
+    }
+
+    #[test]
+    fn request_read_retries_transient_errors() {
+        struct TransientRequest {
+            failures: usize,
+            input: std::io::Cursor<Vec<u8>>,
+            output: Vec<u8>,
+        }
+        impl Read for TransientRequest {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.failures > 0 {
+                    self.failures -= 1;
+                    return Err(if self.failures == 0 {
+                        std::io::ErrorKind::TimedOut
+                    } else {
+                        std::io::ErrorKind::WouldBlock
+                    }
+                    .into());
+                }
+                self.input.read(buf)
+            }
+        }
+        impl Write for TransientRequest {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.output.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = TransientRequest {
+            failures: 2,
+            input: std::io::Cursor::new(
+                b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            ),
+            output: Vec::new(),
+        };
+        let state = Mutex::new(State::default());
+        respond(&mut stream, &state, &AtomicBool::new(false));
+        assert!(
+            stream.output.starts_with(b"HTTP/1.1 404"),
+            "response: {:?}",
+            stream.output
+        );
+        assert!(state.lock().unwrap().errors.is_empty());
+    }
+
+    #[test]
+    fn truncated_response_survives_unread_client_input() {
+        let source = FixtureReleaseSource::new().unwrap();
+        let path = "/a/b/releases/download/v1/hub-target.tar.xz";
+        source.add_asset("a/b", "1", "hub", "target", b"abcdef".to_vec(), vec![]);
+        source.set_responses(path, vec![SourceResponse::Truncate(2)]);
+        let mut socket =
+            TcpStream::connect(source.http_base.strip_prefix("http://").unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\nextra input"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        if let Err(error) = socket.read_to_end(&mut response) {
+            panic!("truncated response read: {error}; bytes: {response:?}");
+        }
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "response: {response:?}"
+        );
+        assert!(
+            response.windows(17).any(|w| w == b"Content-Length: 6"),
+            "response: {response:?}"
+        );
+        assert_eq!(body(&response), b"ab", "response: {response:?}");
+    }
+}

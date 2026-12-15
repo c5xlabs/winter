@@ -5,7 +5,9 @@ mod formula;
 
 use super::*;
 use crate::tests::{isolated, isolated_git, scratch};
+use std::ffi::OsStr;
 use std::fs;
+use std::path::Path;
 use std::path::PathBuf;
 use winter_test_harness::write_script;
 use yaml_rust2::{Yaml, YamlLoader};
@@ -974,6 +976,70 @@ const ARCHIVES: [&str; 2] = [
     "winter-aarch64-apple-darwin.tar.xz",
 ];
 
+// A version-manager shim may exist on PATH but not work with the fixture's isolated HOME.
+fn usable_jq(path: &OsStr, home: &Path) -> Option<PathBuf> {
+    usable_jq_with_timeout(path, home, std::time::Duration::from_secs(5))
+}
+
+fn usable_jq_with_timeout(
+    path: &OsStr,
+    home: &Path,
+    timeout: std::time::Duration,
+) -> Option<PathBuf> {
+    std::env::split_paths(path).find_map(|dir| {
+        let candidate = fs::canonicalize(dir).ok()?.join("jq");
+        let mut command = isolated(candidate.to_str()?, home, home);
+        command.args(["-n", "1"]);
+        crate::run(
+            &mut command,
+            &std::sync::atomic::AtomicBool::new(false),
+            timeout,
+        )
+        .ok()
+        .filter(|output| output.status.success() && output.stdout == b"1\n")
+        .map(|_| candidate)
+    })
+}
+
+#[test]
+fn release_verify_selects_jq_usable_with_isolated_home() {
+    let dir = scratch();
+    let bad = dir.path().join("bad");
+    let good = dir.path().join("good");
+    let alias = dir.path().join("good-alias");
+    write_script(&bad.join("jq"), "[ \"$1\" = --version ] && exit 0\nexit 1").unwrap();
+    write_script(
+        &good.join("actual"),
+        &format!(
+            "[ \"$HOME\" = '{}' ] || exit 1\n[ \"${{0##*/}}\" = jq ] || exit 1\necho 1",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("actual", good.join("jq")).unwrap();
+    std::os::unix::fs::symlink(&good, &alias).unwrap();
+    let path = std::env::join_paths([&bad, &alias]).unwrap();
+    assert_eq!(
+        usable_jq(&path, dir.path()),
+        Some(fs::canonicalize(&good).unwrap().join("jq"))
+    );
+    assert_eq!(usable_jq(bad.as_os_str(), dir.path()), None);
+}
+
+#[test]
+fn release_verify_skips_a_hung_jq_candidate() {
+    let dir = scratch();
+    let hung = dir.path().join("hung");
+    let good = dir.path().join("good");
+    write_script(&hung.join("jq"), "exec sleep 30").unwrap();
+    write_script(&good.join("jq"), "echo 1").unwrap();
+    let path = std::env::join_paths([&hung, &good]).unwrap();
+    assert_eq!(
+        usable_jq_with_timeout(&path, dir.path(), std::time::Duration::from_millis(500)),
+        Some(fs::canonicalize(good).unwrap().join("jq"))
+    );
+}
+
 /// A stubbed published release for `release-verify.sh`: assets under `release/` that the script
 /// downloads through `file://`, and `gh` and `git` stubs answering the attestation and tag lookups.
 struct Published {
@@ -1068,6 +1134,13 @@ impl Published {
     }
     fn run(&self) -> Outcome {
         let stub_bin = self.dir.path().join("stub/bin");
+        let host_path = std::env::var_os("PATH").unwrap_or_default();
+        let jq = usable_jq(&host_path, self.dir.path())
+            .expect("release verification tests require jq usable with an isolated HOME");
+        let jq_link = stub_bin.join("jq");
+        if !jq_link.exists() {
+            std::os::unix::fs::symlink(jq, jq_link).unwrap();
+        }
         let path = format!(
             "{}:{}",
             stub_bin.display(),
