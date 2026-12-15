@@ -3,11 +3,11 @@
 This file owns where each test lives. For the tier rules, see `wctx:test-tiers` and `wctx:tests-follow-the-subject`. For
 process fixtures, see `winter-context:/standards/testing/process-fixtures.md`.
 
-| Tier      | Location                                        | Subject                                                                                                                                           |
-| --------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Unit      | Inline `#[cfg(test)] mod tests` beside the code | Package internals, binary units and doctests                                                                                                      |
-| Component | `crates/test-harness/tests/component.rs`        | The platform facade in process, with controlled port doubles (`Process`, `ConfigFiles`) and stub synchronizer executables; never launches the CLI |
-| Service   | `crates/test-harness/tests/service.rs`          | Built executables through `RuntimeFixture`, `invoke` and `start`; run only through the driver                                                     |
+| Tier      | Location                                        | Subject                                                                                                                                                                            |
+| --------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Unit      | Inline `#[cfg(test)] mod tests` beside the code | Package internals, binary units and doctests                                                                                                                                       |
+| Component | `crates/test-harness/tests/component.rs`        | The platform facade in process, with controlled port doubles (`Process`, `ConfigFiles`, `VersionCache`, `ReleaseSource`) and stub synchronizer executables; never launches the CLI |
+| Service   | `crates/test-harness/tests/service.rs`          | Built executables through `RuntimeFixture`, `invoke` and `start`; run only through the driver                                                                                      |
 
 - Shared fixtures live in the `winter-test-harness` library and are never copied between suites.
 - Overlapping or held launches use the harness's `start` handle, and a venv lease is held only by a launched process: a
@@ -49,11 +49,13 @@ The dispatch cases by subject, each focused by running its tier with its filter,
 | Manifest faults, identity fields, the handoff integer, executable normalization      | Unit                     | `dispatch.rs`                                                      | `dispatch::tests::`                      | Both          |
 | The argument and environment image of an `execve`                                    | Unit                     | `exec_image.rs`                                                    | `exec_image::tests::`                    | Both          |
 | `UnixProcess` refusing a request before any effect, and the working directory        | Unit                     | `process.rs`                                                       | `process::tests::`                       | Both          |
+| Install contract: rehearsal binding, default limits, error causes                    | Unit                     | `install.rs`                                                       | `install::tests::`                       | Both          |
 | Legacy selection and the order of setup effects                                      | Unit                     | `legacy.rs`, `tests` and `tests::preparation`                      | `legacy::tests::`                        | Both          |
 | Venv freshness, stamp and lease states                                               | Unit                     | `legacy/venv.rs`                                                   | `legacy::venv::`                         | Both          |
 | Synchronizer lookup, signal forwarding and reaping                                   | Unit                     | `legacy/uv.rs`                                                     | `legacy::uv::`                           | Both          |
 | Version selection across pin, `.winterrc` and user default                           | Component                | `component.rs`, `selection`                                        | `selection::`                            | Both          |
 | Cached release, manifest faults, no fallback and no write                            | Component                | `component.rs`, `dispatch`                                         | `dispatch::`                             | Both          |
+| Install selection walk and the named form                                            | Component                | `component.rs`, `install`                                          | `install::`                              | Both          |
 | Legacy setup through `HostLegacySetup` to the process port                           | Component                | `component.rs`, `legacy_launch`                                    | `legacy_launch::`                        | Both          |
 | XDG derivation and capture failures                                                  | Component                | `component.rs`, `capture`                                          | `capture::`                              | Both          |
 | The built launcher on each route, closed streams, timeouts, a signalled synchronizer | Service                  | `tests/service/dispatch.rs`                                        | `dispatch::`                             | Both          |

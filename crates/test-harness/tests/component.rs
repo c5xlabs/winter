@@ -842,6 +842,340 @@ mod dispatch {
     }
 }
 
+mod install {
+    use super::*;
+    use winter_platform::{
+        InstallError, InstallFailure, InstallOutcome, InstallReport, InstallScope, Release,
+        ReleaseSource, RoleResult, SourceError, Version, VersionCache, run_install,
+    };
+
+    const CWD: &str = "/srv/app";
+    const PIN: &str = "/srv/app/.winter/config.toml";
+    const RC: &str = "/srv/.winterrc";
+    const USER: &str = "/xdg/winter/config.toml";
+
+    /// What the cache double answers for one role.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Fetch,
+        Warn,
+        Present,
+        Refuse,
+    }
+
+    /// Records each release and cache home, and answers as scripted per role, fetching cleanly
+    /// by default.
+    #[derive(Default)]
+    struct RecordingCache {
+        answers: Vec<(Role, Answer)>,
+        seen: RefCell<Vec<(Release, PathBuf)>>,
+    }
+
+    impl RecordingCache {
+        fn answering(answers: &[(Role, Answer)]) -> Self {
+            Self {
+                answers: answers.to_vec(),
+                ..Self::default()
+            }
+        }
+
+        /// The role and version of each install, in order; the target and cache home are the
+        /// ones `run` passes.
+        fn installed(&self) -> Vec<(Role, String)> {
+            self.seen
+                .borrow()
+                .iter()
+                .map(|(release, cache_home)| {
+                    assert_eq!(release.target, "test-target");
+                    assert_eq!(cache_home, Path::new("/elsewhere"));
+                    (release.role, release.version.as_str().to_owned())
+                })
+                .collect()
+        }
+    }
+
+    impl VersionCache for RecordingCache {
+        fn install(
+            &self,
+            release: &Release,
+            cache_home: &Path,
+            _: &dyn ReleaseSource,
+        ) -> Result<InstallOutcome, InstallError> {
+            self.seen
+                .borrow_mut()
+                .push((release.clone(), cache_home.to_owned()));
+            let answer = self
+                .answers
+                .iter()
+                .find(|(role, _)| *role == release.role)
+                .map_or(Answer::Fetch, |(_, answer)| *answer);
+            match answer {
+                Answer::Fetch => Ok(InstallOutcome::Fetched { sync_warning: None }),
+                Answer::Warn => Ok(InstallOutcome::Fetched {
+                    sync_warning: Some(io::Error::other("not synced")),
+                }),
+                Answer::Present => Ok(InstallOutcome::AlreadyPresent),
+                Answer::Refuse => Err(InstallError::Unusable {
+                    release: release.clone(),
+                    reason: "refused".to_owned(),
+                }),
+            }
+        }
+    }
+
+    /// The walk only hands the source to the cache.
+    struct UnusedSource;
+
+    impl ReleaseSource for UnusedSource {
+        fn checksum(&self, _: &Release) -> Result<[u8; 32], SourceError> {
+            panic!("the source was called");
+        }
+
+        fn download(&self, _: &Release, _: &mut dyn io::Write) -> Result<String, SourceError> {
+            panic!("the source was called");
+        }
+    }
+
+    fn run(scope: InstallScope, files: &MemoryFiles, cache: &RecordingCache) -> InstallReport {
+        run_install(
+            scope,
+            "test-target",
+            Path::new("/elsewhere"),
+            files,
+            cache,
+            &UnusedSource,
+        )
+    }
+
+    fn selected() -> InstallScope {
+        InstallScope::Selected(DispatchEnv {
+            cwd: CWD.into(),
+            config_home: "/xdg".into(),
+            cache_home: "/cache".into(),
+            target: "test-target",
+            inherited: vec![],
+        })
+    }
+
+    fn named(role: Role, version: &str) -> InstallScope {
+        InstallScope::Release(role, Version::parse(version).unwrap())
+    }
+
+    fn versions(entries: &[(&str, &str)]) -> String {
+        entries
+            .iter()
+            .fold("[versions]\n".to_owned(), |table, (role, version)| {
+                format!("{table}{role} = \"{version}\"\n")
+            })
+    }
+
+    /// One line per result: the role, its version and how it ended.
+    fn summary(results: &[RoleResult]) -> Vec<(Role, Option<&str>, &'static str)> {
+        results
+            .iter()
+            .map(|entry| {
+                let ended = match &entry.result {
+                    Ok(InstallOutcome::Fetched { sync_warning: None }) => "fetched",
+                    Ok(InstallOutcome::Fetched { .. }) => "warned",
+                    Ok(InstallOutcome::AlreadyPresent) => "present",
+                    Err(InstallFailure::Install(_)) => "failed",
+                    Err(InstallFailure::Config(_)) => "config",
+                };
+                (
+                    entry.role,
+                    entry.version.as_ref().map(Version::as_str),
+                    ended,
+                )
+            })
+            .collect()
+    }
+
+    fn expected(installs: &[(Role, &str)]) -> Vec<(Role, String)> {
+        installs
+            .iter()
+            .map(|&(role, version)| (role, version.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn selected_roles_install_in_role_order_by_pin_directory_and_user_precedence() {
+        let all = |version| {
+            versions(&[
+                ("workspace", version),
+                ("hub", version),
+                ("runner", version),
+            ])
+        };
+        let files = MemoryFiles::default()
+            .with(PIN, versions(&[("workspace", "1.0.0"), ("hub", "9.0.0")]))
+            .with(RC, versions(&[("workspace", "9.0.0"), ("hub", "2.0.0")]))
+            .with(USER, all("3.0.0"));
+        let cache = RecordingCache::answering(&[(Role::Hub, Answer::Present)]);
+
+        let report = run(selected(), &files, &cache);
+
+        assert_eq!(
+            cache.installed(),
+            expected(&[
+                (Role::Workspace, "1.0.0"),
+                (Role::Hub, "2.0.0"),
+                (Role::Runner, "3.0.0"),
+            ])
+        );
+        assert_eq!(
+            summary(&report.results),
+            [
+                (Role::Workspace, Some("1.0.0"), "fetched"),
+                (Role::Hub, Some("2.0.0"), "present"),
+                (Role::Runner, Some("3.0.0"), "fetched"),
+            ]
+        );
+        assert_eq!(report.unselected, None);
+    }
+
+    #[test]
+    fn an_unreadable_or_invalid_selection_fails_its_role_alone() {
+        let rc = versions(&[("hub", "2.0.0"), ("runner", "3.0.0")]);
+        for broken in [
+            MemoryFiles::default().with(PIN, "not toml ["),
+            MemoryFiles::default().with(PIN, versions(&[("workspace", "latest")])),
+            MemoryFiles::default().failing(PIN, io::ErrorKind::PermissionDenied),
+        ] {
+            let files = broken.with(RC, &rc);
+            let cache = RecordingCache::default();
+
+            let report = run(selected(), &files, &cache);
+
+            assert_eq!(
+                summary(&report.results),
+                [
+                    (Role::Workspace, None, "config"),
+                    (Role::Hub, Some("2.0.0"), "fetched"),
+                    (Role::Runner, Some("3.0.0"), "fetched"),
+                ]
+            );
+            assert!(matches!(
+                &report.results[0].result,
+                Err(InstallFailure::Config(DispatchError::InvalidConfig {
+                    role: Role::Workspace,
+                    file,
+                    ..
+                })) if file == Path::new(PIN)
+            ));
+            assert_eq!(
+                cache.installed(),
+                expected(&[(Role::Hub, "2.0.0"), (Role::Runner, "3.0.0")])
+            );
+            assert_eq!(report.unselected, None);
+        }
+        // A broken file every role reads fails each, and is not "nothing selected".
+        let files = MemoryFiles::default().with(RC, "not toml [");
+        let cache = RecordingCache::default();
+        let report = run(selected(), &files, &cache);
+        assert_eq!(
+            summary(&report.results),
+            [Role::Workspace, Role::Hub, Role::Runner].map(|role| (role, None, "config"))
+        );
+        assert_eq!(report.unselected, None);
+        assert!(cache.installed().is_empty());
+    }
+
+    #[test]
+    fn a_failed_install_does_not_stop_the_roles_after_it() {
+        let files = MemoryFiles::default().with(
+            RC,
+            versions(&[
+                ("workspace", "1.0.0"),
+                ("hub", "2.0.0"),
+                ("runner", "3.0.0"),
+            ]),
+        );
+        let cache = RecordingCache::answering(&[
+            (Role::Workspace, Answer::Refuse),
+            (Role::Hub, Answer::Warn),
+            (Role::Runner, Answer::Refuse),
+        ]);
+
+        let report = run(selected(), &files, &cache);
+
+        assert_eq!(
+            summary(&report.results),
+            [
+                (Role::Workspace, Some("1.0.0"), "failed"),
+                (Role::Hub, Some("2.0.0"), "warned"),
+                (Role::Runner, Some("3.0.0"), "failed"),
+            ]
+        );
+        assert!(matches!(
+            &report.results[1].result,
+            Ok(InstallOutcome::Fetched { sync_warning: Some(warning) })
+                if warning.to_string() == "not synced"
+        ));
+        assert_eq!(report.unselected, None);
+    }
+
+    #[test]
+    fn no_selection_anywhere_lists_each_searched_file_once_in_first_seen_order() {
+        let files = MemoryFiles::default();
+        let cache = RecordingCache::default();
+
+        let report = run(selected(), &files, &cache);
+
+        assert!(report.results.is_empty() && cache.installed().is_empty());
+        let searched = [
+            PIN,
+            "/srv/.winter/config.toml",
+            "/.winter/config.toml",
+            "/.winterrc",
+            RC,
+            "/srv/app/.winterrc",
+            USER,
+        ];
+        assert_eq!(
+            report.unselected,
+            Some(searched.map(PathBuf::from).to_vec())
+        );
+    }
+
+    #[test]
+    fn one_selected_role_has_the_only_result() {
+        let files = MemoryFiles::default().with(USER, versions(&[("hub", "2.0.0")]));
+        let cache = RecordingCache::default();
+
+        let report = run(selected(), &files, &cache);
+
+        assert_eq!(
+            summary(&report.results),
+            [(Role::Hub, Some("2.0.0"), "fetched")]
+        );
+        assert_eq!(cache.installed(), expected(&[(Role::Hub, "2.0.0")]));
+        assert_eq!(report.unselected, None);
+    }
+
+    #[test]
+    fn a_named_release_reads_no_selection_file() {
+        for (answer, ended) in [
+            (Answer::Fetch, "fetched"),
+            (Answer::Warn, "warned"),
+            (Answer::Present, "present"),
+            (Answer::Refuse, "failed"),
+        ] {
+            let files = MemoryFiles::default().with(RC, "not toml [");
+            let cache = RecordingCache::answering(&[(Role::Runner, answer)]);
+
+            let report = run(named(Role::Runner, "4.0.0-rc.1"), &files, &cache);
+
+            assert_eq!(files.reads(), Vec::<PathBuf>::new());
+            assert_eq!(cache.installed(), expected(&[(Role::Runner, "4.0.0-rc.1")]));
+            assert_eq!(
+                summary(&report.results),
+                [(Role::Runner, Some("4.0.0-rc.1"), ended)]
+            );
+            assert_eq!(report.unselected, None);
+        }
+    }
+}
+
 #[cfg(feature = "dev-sample")]
 mod sample {
     use super::*;
