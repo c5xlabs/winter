@@ -12,13 +12,14 @@
 //! performs no I/O and reads nothing from the process: callers pass argument vectors, an
 //! executable identity and captured inputs. [`classify`] routes a command line to a [`Route`],
 //! whose foundation [`Request`] is answered with a [`Reply`]. [`xdg_homes`] derives the
-//! directories dispatch reads from a captured environment, and [`capture_failure_reply`] renders
-//! a [`CaptureError`]. [`note_closed_standard_streams`], run at load, lets a replacement hand
+//! directories dispatch and install read from a captured environment, and
+//! [`capture_failure_reply`] and [`install_capture_failure_reply`] render a [`CaptureError`]. [`note_closed_standard_streams`], run at load, lets a replacement hand
 //! over closed the standard streams the executable inherited closed.
 //!
 //! [`run_install`] installs a named or every selected release through the [`VersionCache`] and
 //! [`ReleaseSource`] ports, and [`HostVersionCache`] and [`GitHubReleases`] are their host
 //! adapters; [`ReleaseFork`] binds one named request to the repository it is rehearsed from.
+//! [`install_reply`], [`rehearsal_reply`] and [`invalid_release_repo_reply`] render the outcome.
 //!
 //! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
 //! ports, [`resolve`], [`prepare`], [`run_dispatch`], [`dispatch_failure_reply`],
@@ -33,9 +34,10 @@
 //!     LegacyError, LegacyRequest, LegacySetup, Limits, Process, Release, ReleaseFork,
 //!     ReleaseSource, Role, RoleResult, Selection, SelectionSource, SourceError, UnixProcess,
 //!     Version, VersionCache, VersionError, XdgHomes, capture_failure_reply, dispatch_failure_reply,
-//!     legacy_failure_reply,
-//!     note_closed_standard_streams, prepare, resolve, run_dispatch, run_install, run_legacy,
-//!     standard_stream_was_closed, terminate_by_signal, xdg_homes,
+//!     install_capture_failure_reply, install_reply, invalid_release_repo_reply,
+//!     legacy_failure_reply, note_closed_standard_streams, prepare, rehearsal_reply, resolve,
+//!     run_dispatch, run_install, run_legacy, standard_stream_was_closed, terminate_by_signal,
+//!     xdg_homes,
 //! };
 //! ```
 #![cfg_attr(
@@ -56,12 +58,15 @@ mod selection;
 #[cfg(test)]
 mod test_gate;
 
-pub use capture::{CaptureError, XdgHomes, capture_failure_reply, xdg_homes};
+pub use capture::{
+    CaptureError, XdgHomes, capture_failure_reply, install_capture_failure_reply, xdg_homes,
+};
 #[cfg(feature = "dev-sample")]
 pub use cli::launch_failure_reply;
 pub use cli::{
     Classification, CliIdentity, Control, Reply, Request, Route, UsageError, classify,
-    control_reply, dispatch_failure_reply, legacy_failure_reply, usage_reply,
+    control_reply, dispatch_failure_reply, install_reply, invalid_release_repo_reply,
+    legacy_failure_reply, rehearsal_reply, usage_reply,
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,

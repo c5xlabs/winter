@@ -114,6 +114,12 @@ pub struct InvalidReleaseRepo {
     role: Role,
 }
 
+impl InvalidReleaseRepo {
+    pub(crate) fn role(&self) -> Role {
+        self.role
+    }
+}
+
 /// How much of a release [`run_install`] is asked for.
 #[derive(Debug)]
 pub enum InstallScope {

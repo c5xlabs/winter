@@ -2,15 +2,20 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::dispatch::{DispatchError, DispatchRequest, HANDOFF, Role, Selection};
+use crate::install::{
+    InstallFailure, InstallOutcome, InstallReport, InstallRequest, InvalidReleaseRepo, ReleaseFork,
+};
 use crate::legacy::{LegacyError, LegacyRequest};
 #[cfg(feature = "dev-sample")]
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
+use crate::selection::Version;
 
 /// Identity of the executable hosting the platform.
 #[derive(Clone, Copy, Debug)]
@@ -23,12 +28,16 @@ pub struct CliIdentity {
 pub enum Control {
     Help,
     Version,
+    /// The help of the `install` subcommand.
+    InstallHelp,
 }
 
 /// A parsed command-line request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Control(Control),
+    /// Install component releases into the version cache.
+    Install(InstallRequest),
     /// Development only: hand the raw tail to the sample executable.
     #[cfg(feature = "dev-sample")]
     Sample(SampleRequest),
@@ -121,7 +130,34 @@ fn command(identity: &CliIdentity) -> Command {
                 .action(ArgAction::Count)
                 .help("Report launcher diagnostics on stderr; give it before the command"),
         )
+        .subcommand(install_command())
         .after_help(after_help)
+}
+
+/// The `install` subcommand. A role and its version are given together or not at all.
+fn install_command() -> Command {
+    let role = PossibleValuesParser::new(Role::ALL.map(Role::name)).map(|name| {
+        Role::ALL
+            .into_iter()
+            .find(|role| role.name() == name)
+            .expect("the parser accepts role names only")
+    });
+    Command::new("install")
+        .about("Install the named component release, or every selected one")
+        .arg(
+            Arg::new("role")
+                .value_name("ROLE")
+                .value_parser(role)
+                .requires("version")
+                .hide_possible_values(true)
+                .help("workspace, hub or runner; omit it to install every selected version"),
+        )
+        .arg(
+            Arg::new("version")
+                .value_name("VERSION")
+                .value_parser(Version::parse)
+                .help("The exact release version, MAJOR.MINOR.PATCH[-PRERELEASE]"),
+        )
 }
 
 /// Reads the control a root parser result asks for.
@@ -231,6 +267,10 @@ fn select_route(
             args: args.split_off(position + 1),
         })));
     }
+    if token == "install" {
+        reject_override(command, source_override.is_some(), &token)?;
+        return install(command, &args[position..]);
+    }
     if command.find_subcommand(&token).is_some() {
         reject_override(command, source_override.is_some(), &token)?;
         return answer(control(
@@ -251,6 +291,23 @@ fn select_route(
         source_override,
         init_index: None,
     }))
+}
+
+/// Reads the `install` subcommand and its arguments, `tokens` starting at its name.
+fn install(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageError> {
+    let request = match command.try_get_matches_from_mut(tokens) {
+        Ok(matches) => {
+            let release = matches.subcommand_matches("install").and_then(|matches| {
+                let role = matches.get_one::<Role>("role").copied()?;
+                let version = matches.get_one::<Version>("version")?.clone();
+                Some((role, version))
+            });
+            Request::Install(InstallRequest { release })
+        }
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::InstallHelp),
+        Err(err) => return Err(UsageError(err.render().to_string())),
+    };
+    Ok(Route::Foundation(request))
 }
 
 /// Lets the root parser read an option prefix that names no legacy command.
@@ -312,14 +369,23 @@ fn usage_error(command: &mut Command, kind: ErrorKind, message: &str) -> UsageEr
 
 /// Renders the reply for a control request.
 pub fn control_reply(request: Control, identity: CliIdentity) -> Reply {
+    let trimmed = |mut text: String| {
+        text.truncate(text.trim_end_matches('\n').len());
+        text.push('\n');
+        text
+    };
     let stdout = match request {
-        Control::Help => {
-            let mut text = command(&identity).render_help().to_string();
-            text.truncate(text.trim_end_matches('\n').len());
-            text.push('\n');
-            text
-        }
+        Control::Help => trimmed(command(&identity).render_help().to_string()),
         Control::Version => command(&identity).render_version(),
+        Control::InstallHelp => {
+            let mut command = command(&identity);
+            // Building names the subcommand `winter install` in its usage line.
+            command.build();
+            let install = command
+                .find_subcommand_mut("install")
+                .expect("install is registered");
+            trimmed(install.render_help().to_string())
+        }
     };
     Reply {
         stdout: stdout.into_bytes(),
@@ -431,6 +497,86 @@ pub fn legacy_failure_reply(error: LegacyError) -> Reply {
     }
 }
 
+/// Renders the reply for an install: one outcome line per role on stdout, and on stderr a
+/// diagnostic per failed role and unsynced publication, in role order. Exit 1 when a role
+/// failed or nothing was selected.
+pub fn install_reply(report: InstallReport) -> Reply {
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let mut exit_code = 0;
+    for entry in &report.results {
+        let role = entry.role.name();
+        let version = entry.version.as_ref().map_or("-", Version::as_str);
+        // A selection that could not be read has no version to name.
+        let subject = match &entry.version {
+            Some(version) => format!("{role} {}", version.as_str()),
+            None => role.to_owned(),
+        };
+        let (outcome, cause) = match &entry.result {
+            Ok(InstallOutcome::Fetched { sync_warning }) => {
+                if let Some(error) = sync_warning {
+                    stderr.push_str(&format!(
+                        "winter: warning: installed {subject} but could not sync the cache \
+                         directory: {error}\n"
+                    ));
+                }
+                ("fetched", None)
+            }
+            Ok(InstallOutcome::AlreadyPresent) => ("already-present", None),
+            Err(InstallFailure::Install(error)) => ("failed", Some(error.to_string())),
+            Err(InstallFailure::Config(error)) => ("failed", Some(error.to_string())),
+        };
+        stdout.push_str(&format!("{role} {version} {outcome}\n"));
+        if let Some(cause) = cause {
+            exit_code = 1;
+            stderr.push_str(&format!(
+                "winter: cannot install {subject}: {}\n",
+                cause.trim_end()
+            ));
+        }
+    }
+    if let Some(searched) = &report.unselected {
+        exit_code = 1;
+        stderr.push_str("winter: cannot install: no version is selected; searched:");
+        for file in searched {
+            stderr.push_str(&format!("\n  {}", file.display()));
+        }
+        stderr.push('\n');
+    }
+    Reply {
+        stdout: stdout.into_bytes(),
+        stderr: stderr.into_bytes(),
+        exit_code,
+    }
+}
+
+/// Renders [`install_reply`] for a request rehearsed from `fork` into its cache `home`, led on
+/// stderr by the line that names both.
+pub fn rehearsal_reply(fork: &ReleaseFork, home: &Path, report: InstallReport) -> Reply {
+    let mut reply = install_reply(report);
+    let mut stderr = format!(
+        "winter: {} rehearsal from {}; XDG_CACHE_HOME={}\n",
+        fork.role().name(),
+        fork.repository(),
+        home.display()
+    )
+    .into_bytes();
+    stderr.append(&mut reply.stderr);
+    reply.stderr = stderr;
+    reply
+}
+
+/// Renders the reply for a rehearsal variable that is not `owner/repo`, naming the variable and
+/// never its value. `version` is that of the named release.
+pub fn invalid_release_repo_reply(error: InvalidReleaseRepo, version: &Version) -> Reply {
+    let subject = format!("{} {}", error.role().name(), version.as_str());
+    Reply {
+        stdout: format!("{subject} failed\n").into_bytes(),
+        stderr: format!("winter: cannot install {subject}: {error}\n").into_bytes(),
+        exit_code: 1,
+    }
+}
+
 /// Renders the reply for a usage error.
 pub fn usage_reply(error: UsageError) -> Reply {
     Reply {
@@ -441,14 +587,12 @@ pub fn usage_reply(error: UsageError) -> Reply {
 }
 
 #[cfg(test)]
-#[allow(irrefutable_let_patterns)] // production has a single request variant
 mod tests {
     use std::os::unix::ffi::OsStringExt;
     use std::process::ExitStatus;
 
     use super::*;
     use crate::dispatch::SelectionSource;
-    use crate::selection::Version;
 
     const ID: CliIdentity = CliIdentity {
         version: "9.8.7-test",
@@ -522,7 +666,7 @@ mod tests {
     #[test]
     fn help_content_is_production_only() {
         let text = String::from_utf8(help_for(argv(&[])).stdout).unwrap();
-        for banned in ["sample", "Development", "install", "\x1b"] {
+        for banned in ["sample", "Development", "\x1b"] {
             assert!(!text.contains(banned), "unexpected {banned}");
         }
         assert!(text.lines().all(|l| l.chars().count() <= 100));
@@ -985,6 +1129,81 @@ mod tests {
             );
         }
 
+        fn installs(release: Option<(Role, &str)>) -> Route {
+            let release = release.map(|(role, version)| (role, Version::parse(version).unwrap()));
+            Route::Foundation(Request::Install(InstallRequest { release }))
+        }
+
+        #[test]
+        fn install_takes_a_role_and_version_together_or_neither() {
+            assert_eq!(route(&["install"]), installs(None));
+            for (group, role) in [
+                ("workspace", Role::Workspace),
+                ("hub", Role::Hub),
+                ("runner", Role::Runner),
+            ] {
+                assert_eq!(
+                    route(&["install", group, "1.2.3-rc.1"]),
+                    installs(Some((role, "1.2.3-rc.1")))
+                );
+            }
+            for args in [&["-v", "install"][..], &["--verbose", "-v", "install"]] {
+                let classification = run(args).unwrap();
+                assert!(classification.verbose);
+                assert_eq!(classification.route, installs(None), "{args:?}");
+            }
+            for args in [
+                &["install", "--help"][..],
+                &["install", "-h"],
+                &["-v", "install", "hub", "--help"],
+            ] {
+                assert_eq!(route(args), answered(Control::InstallHelp), "{args:?}");
+            }
+        }
+
+        #[test]
+        fn malformed_install_arguments_are_usage_errors() {
+            assert_usage(&["install", "fleet", "1.2.3"], "fleet");
+            assert_usage(&["install", "Hub", "1.2.3"], "Hub");
+            assert_usage(&["install", "hub", "latest"], "latest");
+            assert_usage(&["install", "hub", "v1.2.3"], "v1.2.3");
+            assert_usage(&["install", "hub", "../1.2.3"], "../1.2.3");
+            assert_usage(&["install", "hub"], "<VERSION>");
+            assert_usage(&["install", "hub", "1.2.3", "extra"], "extra");
+            assert_usage(&["install", "--version"], "--version");
+            assert_usage(&["install", "-v"], "-v");
+            assert_usage(&["--winter=x", "install"], "install");
+            assert_usage(&["--winter=x", "-v", "install", "hub", "1.2.3"], "install");
+            assert_usage(&["--opt", "install"], "--opt");
+            for bad in [&["install"][..], &["install", "hub"]] {
+                let mut full = argv(bad);
+                full.push(native(b"\xff"));
+                assert_eq!(usage_reply(classify(full, &ID).unwrap_err()).exit_code, 2);
+            }
+        }
+
+        #[test]
+        fn install_is_listed_in_the_help_and_has_its_own() {
+            let root = String::from_utf8(help_for(argv(&[])).stdout).unwrap();
+            let (_, commands) = root.split_once("Commands:\n").expect("a commands section");
+            assert!(commands.starts_with("  install "), "{root}");
+            assert!(!SURFACE.contains("install"));
+
+            let reply = help_for(argv(&["install", "--help"]));
+            assert!(reply.stderr.is_empty() && reply.exit_code == 0);
+            let text = String::from_utf8(reply.stdout).unwrap();
+            assert!(
+                text.contains("Usage: winter install [ROLE] [VERSION]"),
+                "{text}"
+            );
+            for want in ["workspace", "hub", "runner", "-h, --help"] {
+                assert!(text.contains(want), "missing {want}: {text}");
+            }
+            assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
+            assert!(!text.contains('\x1b'));
+            assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
+        }
+
         #[cfg(not(feature = "dev-sample"))]
         #[test]
         fn production_does_not_support_sample() {
@@ -1059,6 +1278,253 @@ mod tests {
                 assert!(text.starts_with("winter: development sample handoff failed:"));
                 assert!(text.contains(SAMPLE_PATH_ENV), "{text}");
             }
+        }
+    }
+
+    mod install {
+        use crate::dispatch::DispatchError;
+        use crate::install::{InstallError, Release, RoleResult, SourceError};
+
+        use super::*;
+
+        fn version(value: &str) -> Version {
+            Version::parse(value).unwrap()
+        }
+
+        fn release() -> Release {
+            Release {
+                role: Role::Runner,
+                version: version("1.9.2"),
+                target: "test-target",
+            }
+        }
+
+        fn result(
+            role: Role,
+            selected: Option<&str>,
+            result: Result<InstallOutcome, InstallFailure>,
+        ) -> RoleResult {
+            RoleResult {
+                role,
+                version: selected.map(version),
+                result,
+            }
+        }
+
+        fn warned() -> Result<InstallOutcome, InstallFailure> {
+            Ok(InstallOutcome::Fetched {
+                sync_warning: Some(io::Error::other("not-synced")),
+            })
+        }
+
+        fn refused() -> Result<InstallOutcome, InstallFailure> {
+            Err(InstallFailure::Install(InstallError::Unusable {
+                release: release(),
+                reason: "refused".to_owned(),
+            }))
+        }
+
+        fn report(results: Vec<RoleResult>) -> InstallReport {
+            InstallReport {
+                results,
+                unselected: None,
+            }
+        }
+
+        fn reply(stdout: &str, stderr: &str, exit_code: u8) -> Reply {
+            Reply {
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                exit_code,
+            }
+        }
+
+        const WARNING: &str = "winter: warning: installed hub 2.0.0 but could not sync the cache \
+                               directory: not-synced\n";
+
+        #[test]
+        fn satisfied_roles_exit_zero_with_one_outcome_line_each() {
+            let results = vec![
+                result(
+                    Role::Workspace,
+                    Some("1.4.0"),
+                    Ok(InstallOutcome::Fetched { sync_warning: None }),
+                ),
+                result(Role::Hub, Some("2.0.0"), Ok(InstallOutcome::AlreadyPresent)),
+            ];
+            assert_eq!(
+                install_reply(report(results)),
+                reply(
+                    "workspace 1.4.0 fetched\nhub 2.0.0 already-present\n",
+                    "",
+                    0
+                )
+            );
+        }
+
+        #[test]
+        fn a_sync_warning_alone_keeps_the_install_successful() {
+            let results = vec![result(Role::Hub, Some("2.0.0"), warned())];
+            assert_eq!(
+                install_reply(report(results)),
+                reply("hub 2.0.0 fetched\n", WARNING, 0)
+            );
+        }
+
+        #[test]
+        fn a_mixed_report_exits_one_with_messages_in_role_order() {
+            let invalid = DispatchError::InvalidConfig {
+                role: Role::Workspace,
+                file: "/a/.winterrc".into(),
+                reason: "broken\n".to_owned(),
+            };
+            let results = vec![
+                result(Role::Workspace, None, Err(InstallFailure::Config(invalid))),
+                result(Role::Hub, Some("2.0.0"), warned()),
+                result(Role::Runner, Some("1.9.2"), refused()),
+            ];
+            let stderr = format!(
+                "winter: cannot install workspace: invalid configuration /a/.winterrc: broken\n\
+                 {WARNING}\
+                 winter: cannot install runner 1.9.2: not a usable component: refused\n"
+            );
+            assert_eq!(
+                install_reply(report(results)),
+                reply(
+                    "workspace - failed\nhub 2.0.0 fetched\nrunner 1.9.2 failed\n",
+                    &stderr,
+                    1
+                )
+            );
+        }
+
+        #[test]
+        fn each_install_error_is_the_cause_of_one_diagnostic() {
+            let errors = [
+                InstallError::Source {
+                    release: release(),
+                    cause: SourceError::UnknownVersion {
+                        repository: "c5xlabs/winter-fleet".to_owned(),
+                    },
+                },
+                InstallError::Source {
+                    release: release(),
+                    cause: SourceError::NotPublishedForTarget {
+                        repository: "c5xlabs/winter-fleet".to_owned(),
+                    },
+                },
+                InstallError::Source {
+                    release: release(),
+                    cause: SourceError::Network {
+                        url: "https://example.com/a".to_owned(),
+                        detail: "no bytes for 30 s".to_owned(),
+                        bound: None,
+                    },
+                },
+                InstallError::Source {
+                    release: release(),
+                    cause: SourceError::MalformedChecksum {
+                        url: "https://example.com/a".to_owned(),
+                    },
+                },
+                InstallError::ChecksumMismatch {
+                    release: release(),
+                    url: "https://example.com/a".to_owned(),
+                },
+                InstallError::Unusable {
+                    release: release(),
+                    reason: "refused".to_owned(),
+                },
+                InstallError::NeedsNewerWinter {
+                    release: release(),
+                    entry: None,
+                    declared: 2,
+                    supported: 1,
+                },
+                InstallError::InvalidEntry {
+                    release: release(),
+                    dir: "/cache/entry".into(),
+                    reason: "no manifest".to_owned(),
+                },
+                InstallError::LockTimeout {
+                    release: release(),
+                    lock: "/cache/entry.lock".into(),
+                },
+                InstallError::Cache {
+                    release: release(),
+                    path: "/cache/entry".into(),
+                    cause: io::Error::other("disk full"),
+                },
+            ];
+            for error in errors {
+                let line = format!("winter: cannot install runner 1.9.2: {error}\n");
+                let results = vec![result(
+                    Role::Runner,
+                    Some("1.9.2"),
+                    Err(InstallFailure::Install(error)),
+                )];
+                assert_eq!(
+                    install_reply(report(results)),
+                    reply("runner 1.9.2 failed\n", &line, 1)
+                );
+            }
+        }
+
+        #[test]
+        fn no_selection_lists_the_searched_files_and_exits_one() {
+            let report = InstallReport {
+                results: vec![],
+                unselected: Some(vec!["/a/.winterrc".into(), "/xdg/config.toml".into()]),
+            };
+            let stderr = "winter: cannot install: no version is selected; searched:\n  \
+                          /a/.winterrc\n  /xdg/config.toml\n";
+            assert_eq!(install_reply(report), reply("", stderr, 1));
+        }
+
+        fn fork() -> ReleaseFork {
+            let request = InstallRequest {
+                release: Some((Role::Hub, version("2.0.0"))),
+            };
+            let inherited = [("WINTER_HUB_RELEASE_REPO".into(), "Example/Fork".into())];
+            ReleaseFork::for_request(&request, &inherited)
+                .unwrap()
+                .unwrap()
+        }
+
+        #[test]
+        fn a_rehearsal_leads_with_its_source_and_keeps_the_outcome() {
+            let source = "winter: hub rehearsal from example/fork; XDG_CACHE_HOME=/k/fork\n";
+            let results = vec![result(Role::Hub, Some("2.0.0"), warned())];
+            assert_eq!(
+                rehearsal_reply(&fork(), Path::new("/k/fork"), report(results)),
+                reply("hub 2.0.0 fetched\n", &format!("{source}{WARNING}"), 0)
+            );
+            let results = vec![result(Role::Hub, Some("2.0.0"), refused())];
+            let failed = "winter: cannot install hub 2.0.0: not a usable component: refused\n";
+            assert_eq!(
+                rehearsal_reply(&fork(), Path::new("/k/fork"), report(results)),
+                reply("hub 2.0.0 failed\n", &format!("{source}{failed}"), 1)
+            );
+        }
+
+        #[test]
+        fn an_invalid_release_repo_names_only_the_variable() {
+            let request = InstallRequest {
+                release: Some((Role::Hub, version("2.0.0"))),
+            };
+            let inherited = [(
+                "WINTER_HUB_RELEASE_REPO".into(),
+                "https://user:secret@host/r".into(),
+            )];
+            let error = ReleaseFork::for_request(&request, &inherited).unwrap_err();
+            assert_eq!(
+                invalid_release_repo_reply(error, &version("2.0.0")),
+                reply(
+                    "hub 2.0.0 failed\n",
+                    "winter: cannot install hub 2.0.0: WINTER_HUB_RELEASE_REPO must be owner/repo\n",
+                    1
+                )
+            );
         }
     }
 
