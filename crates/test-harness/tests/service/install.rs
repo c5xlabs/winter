@@ -145,6 +145,7 @@ impl Installer {
         let launcher = bin.join("winter");
         if !launcher.exists() {
             symlink(&self.input.cli, launcher).unwrap();
+            *self.written.borrow_mut() = outside_cache(self.fixture.path());
         }
         let mut call = self.fixture.invocation("/bin/sh");
         call.args = args(&["-c", command]);
