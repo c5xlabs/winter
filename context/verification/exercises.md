@@ -257,6 +257,53 @@ Confirm each of these in the output:
 
 The last line is `install exercise passed`. Remove the printed temporary tree when finished.
 
+## Cache upgrade exercise
+
+During deprecation, run the [production terminal exercise](#production-terminal-exercise) with this block inserted
+immediately after `chmod +x "$release/winter-hub"`. It uses the disposable cache and the same `hub = "1.0.0"` pin for
+both launches. Both must exit zero and print `[--flag][a b][winter hub]`.
+
+```sh
+mv "$release" "$work/entry"
+mv "$work/entry/winter-hub" "$work/recorder"
+ln -s "$work/recorder" "$work/entry/winter-hub"
+ln -s "$work/entry" "$release"
+run hub --flag 'a b' >"$work/linked"
+mv "$release" "$work/retired-link"
+mkdir "$release"
+cp "$work/entry/component.toml" "$release/"
+cp -p "$work/recorder" "$release/winter-hub"
+run hub --flag 'a b' >"$work/regular"
+printf '%s\n' '[--flag][a b][winter hub]' >"$work/expected"
+cmp "$work/expected" "$work/linked"
+cmp "$work/linked" "$work/regular"
+```
+
+For exact reinstall, run the [install exercise](#install-exercise) in a fresh tree. Before its final `cmp`, while the
+loopback server is running, move the official target directory aside, link it back and retire the link:
+
+```sh
+entry="$work/cache/winter/versions/workspace/0.1.0-rc.1/$target"
+mv "$entry" "$work/original"
+ln -s "$work/original" "$entry"
+mv "$entry" "$work/retired-link"
+run "$cli" install workspace 0.1.0-rc.1
+test -d "$entry" && test ! -L "$entry" || exit 1
+for file in component.toml winter-workspace; do
+	test -f "$entry/$file"
+	test ! -L "$entry/$file"
+done
+run "$cli" workspace
+```
+
+Expect `fetched`, `workspace from c5xlabs/winter-workspace` and an unchanged pin. For this variant replace the install
+exercise's log check: expect one fork checksum and archive pair followed by two official pairs and no other requests.
+
+Before enforcing refusal, confirm on the [official releases page](https://github.com/c5xlabs/winter/releases) that
+`vX.Y.Z` was published as a stable release earlier than the proposed breaking release. Check `git show
+vX.Y.Z:changes/X.Y.Z/linked-version-cache.md` for `kind: deprecated` and the migration, and confirm the same advice in
+the `X.Y.Z` section of `git show vX.Y.Z:CHANGELOG.md`. An unreleased note or RC does not qualify.
+
 ## Development sample exercise
 
 Run from the checkout root after bootstrap, in an interactive shell.

@@ -37,6 +37,13 @@ release each install from a loopback source and run from their own cache home. S
 [the production exercise](./exercises.md#production-terminal-exercise) and
 [the install exercise](./exercises.md#install-exercise).
 
+### `winter:manual-cache-upgrade`
+
+Use the bootstrapped checkout, Python 3 and a disposable cache in the
+[cache upgrade exercise](./exercises.md#cache-upgrade-exercise). During deprecation the same selection reaches the
+recorder through linked and regular entries. Exact reinstall restores the selected release. Before refusal, confirm the
+deprecation shipped in an earlier stable tag.
+
 ### `winter:manual-sample`
 
 The development sample handoff. Setup: bootstrapped checkout, interactive shell. Success: the JSON line, exit codes and
