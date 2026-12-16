@@ -1,6 +1,8 @@
 //! Version selection: release validation, the configuration-file port and its filesystem
 //! adapter, and the reading of every file that can select a version.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -73,6 +75,80 @@ pub struct HostFiles;
 impl ConfigFiles for HostFiles {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(path)
+    }
+}
+
+type ObservedFile = Result<Vec<u8>, (io::ErrorKind, String)>;
+
+/// File reads shared for one observation. Drop this view before observing again.
+pub struct ViewFiles<'a> {
+    files: &'a dyn ConfigFiles,
+    observed: RefCell<HashMap<PathBuf, ObservedFile>>,
+}
+
+impl<'a> ViewFiles<'a> {
+    pub fn new(files: &'a dyn ConfigFiles) -> Self {
+        Self {
+            files,
+            observed: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Seed the user configuration from a caller's locked read, including absence.
+    pub fn with_user_file(
+        files: &'a dyn ConfigFiles,
+        config_home: &Path,
+        content: Option<Vec<u8>>,
+    ) -> Self {
+        let view = Self::new(files);
+        view.observed.borrow_mut().insert(
+            config_home.join("winter/config.toml"),
+            content.ok_or_else(|| (io::ErrorKind::NotFound, "file not found".to_owned())),
+        );
+        view
+    }
+
+    /// Resolve only the effective selection, preserving the shim's short circuit.
+    pub fn effective(
+        &self,
+        role: Role,
+        env: &crate::dispatch::DispatchEnv,
+    ) -> Result<Option<crate::dispatch::Selection>, DispatchError> {
+        match crate::dispatch::resolve(role, env, self) {
+            Ok(selection) => Ok(Some(selection)),
+            Err(DispatchError::NoSelection { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Observe both effective selection and independent user default.
+    pub fn role(&self, role: Role, env: &crate::dispatch::DispatchEnv) -> RoleView {
+        let effective = self.effective(role, env);
+        let default = Search::new(self, role)
+            .user_default(&env.config_home)
+            .map(|found| found.map(|(version, _)| version));
+        RoleView { effective, default }
+    }
+}
+
+/// Independent results for one role in a shared observation.
+#[derive(Debug)]
+pub struct RoleView {
+    pub effective: Result<Option<crate::dispatch::Selection>, DispatchError>,
+    pub default: Result<Option<Version>, DispatchError>,
+}
+
+impl ConfigFiles for ViewFiles<'_> {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let mut observed = self.observed.borrow_mut();
+        let result = observed.entry(path.to_owned()).or_insert_with(|| {
+            self.files
+                .read(path)
+                .map_err(|error| (error.kind(), error.to_string()))
+        });
+        result
+            .clone()
+            .map_err(|(kind, message)| io::Error::new(kind, message))
     }
 }
 
