@@ -151,16 +151,37 @@ public `winter` executable or its help and version identity, and needs no alias,
 This checkout does not install `winter` or change an existing installation. Use `cargo dev run -- ...` or the absolute
 path to `scripts/winter-cli` rather than an unqualified `winter`; an installed workspace CLI can coexist on PATH.
 
-Dispatch commands run through `cargo dev run -- ...` or `scripts/winter-cli` act on the caller's real environment:
+Commands run through `cargo dev run -- ...` or `scripts/winter-cli` act on the caller's real environment:
 
-| Route                        | Reads                                                                                             | Writes                                                                                          |
-| ---------------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `workspace`, `hub`, `runner` | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)     | Nothing itself; the component it becomes does as it will                                        |
-| Legacy commands              | The nearest `.winter/config.toml` and the selected source tree; no `HOME` or XDG directory needed | When stale, the selected source's environment and its lease, which may be outside the workspace |
-| `init`                       | The working directory's `tools/winter-cli` or the selected source tree                            | The working directory's `.winter/config.toml` if absent, then as a legacy command               |
+| Route                        | Reads                                                                                                                 | Writes                                                                                          |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `workspace`, `hub`, `runner` | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                         | Nothing itself; the component it becomes does as it will                                        |
+| Legacy commands              | The nearest `.winter/config.toml` and the selected source tree; no `HOME` or XDG directory needed                     | When stale, the selected source's environment and its lease, which may be outside the workspace |
+| `init`                       | The working directory's `tools/winter-cli` or the selected source tree                                                | The working directory's `.winter/config.toml` if absent, then as a legacy command               |
+| `install`                    | Selections above the working directory (no-argument form only), and the XDG configuration and cache (or under `HOME`) | The caller's version cache; it downloads from the release source, GitHub unless a base is set   |
 
-A legacy synchronization also runs `uv` from `PATH`, which has caches of its own. Exercise dispatch only inside fixture
-trees with an isolated `HOME`, XDG directories and `PATH`: by test through the
+A legacy synchronization also runs `uv` from `PATH`, which has caches of its own. Exercise dispatch and install only
+inside fixture trees with an isolated `HOME`, XDG directories and `PATH`: by test through the
 [dispatch tests](../standards/testing.md#dispatch-tests), or by hand as
-[the production exercise](../verification/exercises.md#production-terminal-exercise) does. The code that owns each write
-is in [structure.md](../architecture/structure.md#write-boundaries).
+[the production exercise](../verification/exercises.md#production-terminal-exercise) and
+[the install exercise](../verification/exercises.md#install-exercise) do. The code that owns each write is in
+[structure.md](../architecture/structure.md#write-boundaries).
+
+`WINTER_RELEASE_DOWNLOAD_URL` and `WINTER_RELEASE_API_URL` replace the release asset and lookup bases. Each must be an
+`https://` URL or an `http://` URL on a loopback host. Set both to a local fixture server so an install never reaches
+GitHub.
+
+A component rehearsal installs one release from a fork instead of its official repository. The fork is named per role,
+as `owner/repo`:
+
+| Role        | Variable                        |
+| ----------- | ------------------------------- |
+| `workspace` | `WINTER_WORKSPACE_RELEASE_REPO` |
+| `hub`       | `WINTER_HUB_RELEASE_REPO`       |
+| `runner`    | `WINTER_RUNNER_RELEASE_REPO`    |
+
+Only an exact `winter install <role> <version>` of the matching role reads its variable. The no-argument form, the other
+roles, selection and dispatch ignore it. The rehearsal installs into its own cache home and reports it on stderr as
+`winter: <role> rehearsal from <owner>/<repo>; XDG_CACHE_HOME=<home>`. Run the rehearsed version with `XDG_CACHE_HOME`
+set to that home. The home is `$XDG_CACHE_HOME/winter/rehearsals/<owner>/<repo>`, kept apart from the official
+`winter/versions`, which a rehearsal never touches. A value that is not `owner/repo` fails before any lookup.

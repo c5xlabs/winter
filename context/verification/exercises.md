@@ -151,6 +151,112 @@ Confirm each of these in the output:
 
 The last line is `dispatch exercise passed`. Remove the printed temporary tree when finished.
 
+## Install exercise
+
+Run in the same shell after the production exercise's first block, which sets `cli` and `work`. A loopback server stands
+in for GitHub: both release bases point at it, and the environment is cleared, so no proxy or token is used. It serves a
+stand-in `workspace 0.1.0-rc.1` from the official repository and from a fork, each printing where it came from. The fork
+is rehearsed first, then the official release is installed by selection.
+
+```sh
+(
+	set -e
+	mkdir -p "$work/home" "$work/config" "$work/cache" "$work/cwd" "$work/bin"
+	d="$work"
+	while :; do
+		for f in "$d/.winterrc" "$d/.winter/config.toml"; do
+			if [ -e "$f" ]; then
+				echo "stop: $f would be read by a dispatch" >&2
+				exit 1
+			fi
+		done
+		[ "$d" = / ] && break
+		d="$(dirname "$d")"
+	done
+	run() {
+		env -i HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" \
+			PATH="$work/bin" WINTER_RELEASE_DOWNLOAD_URL="$base" WINTER_RELEASE_API_URL="$base" "$@"
+	}
+	cd "$work/cwd"
+	printf '[versions]\nworkspace = "0.1.0-rc.1"\n' >.winterrc
+	target="$(env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" "$cli" workspace 2>&1 |
+		sed -n 's|.*; expected .*/||p')"
+	test -n "$target"
+
+	# A release archive and checksum laid out as GitHub serves them, under <owner>/<repo>.
+	release() {
+		dir="$work/releases/$1/releases/download/v0.1.0-rc.1"
+		root="winter-workspace-$target"
+		mkdir -p "$work/stage/$1/$root" "$dir"
+		printf '#!/bin/sh\necho "workspace from %s"\n' "$1" >"$work/stage/$1/$root/winter-workspace"
+		chmod 755 "$work/stage/$1/$root/winter-workspace"
+		printf 'handoff = 1\nexecutable = "winter-workspace"\n' >"$work/stage/$1/$root/component.toml"
+		COPYFILE_DISABLE=1 tar -C "$work/stage/$1" -cJf "$dir/$root.tar.xz" "$root"
+		python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' \
+			"$dir/$root.tar.xz" >"$dir/$root.tar.xz.sha256"
+	}
+	release c5xlabs/winter-workspace
+	release example/workspace-fork
+
+	port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+	python3 -m http.server "$port" --bind 127.0.0.1 --directory "$work/releases" 2>"$work/server.log" &
+	server=$!
+	trap 'kill "$server"' EXIT
+	base="http://127.0.0.1:$port"
+	ready=
+	for _ in $(seq 100); do
+		if ! kill -0 "$server" 2>/dev/null; then
+			break
+		fi
+		if env -i python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' \
+			"$port" 2>/dev/null; then
+			ready=1
+			break
+		fi
+		sleep 0.1
+	done
+	if [ -z "$ready" ]; then
+		echo "stop: the release server did not start" >&2
+		cat "$work/server.log" >&2
+		exit 1
+	fi
+	cp .winterrc "$work/winterrc.before"
+
+	# 1. Rehearse the fork's release and run it from the reported home.
+	run WINTER_WORKSPACE_RELEASE_REPO=example/workspace-fork "$cli" install workspace 0.1.0-rc.1 2>"$work/err" ||
+		{
+			cat "$work/err" >&2
+			exit 1
+		}
+	cat "$work/err"
+	home="$(sed -n 's/.*; XDG_CACHE_HOME=//p' "$work/err")"
+	test "$home" = "$work/cache/winter/rehearsals/example/workspace-fork"
+	env -i HOME="$work/home" XDG_CACHE_HOME="$home" PATH="$work/bin" "$cli" workspace
+
+	# 2. Install the selection. Neither variable applies: the form names no release, and hub is not
+	#    selected. The official release runs from the original cache.
+	run WINTER_HUB_RELEASE_REPO=example/fleet-fork WINTER_WORKSPACE_RELEASE_REPO=example/workspace-fork \
+		"$cli" install
+	run "$cli" install workspace 0.1.0-rc.1
+	env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" PATH="$work/bin" "$cli" workspace
+
+	cmp .winterrc "$work/winterrc.before"
+	echo 'install exercise passed'
+)
+```
+
+Confirm each of these in the output:
+
+1. `workspace 0.1.0-rc.1 fetched`, with `winter: workspace rehearsal from example/workspace-fork; XDG_CACHE_HOME=<home>`
+   on stderr. Run from that home, the release prints `workspace from example/workspace-fork`.
+2. The selection form prints `workspace 0.1.0-rc.1 fetched` again, now from the official repository, and the exact
+   install after it prints `already-present`. Run from the original cache, the release prints `workspace from
+   c5xlabs/winter-workspace`.
+3. `$work/server.log` holds one checksum and one archive request under `/example/workspace-fork/`, then the same under
+   `/c5xlabs/winter-workspace/`, and nothing else. The selection file is unchanged.
+
+The last line is `install exercise passed`. Remove the printed temporary tree when finished.
+
 ## Development sample exercise
 
 Run from the checkout root after bootstrap, in an interactive shell.

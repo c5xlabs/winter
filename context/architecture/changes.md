@@ -37,10 +37,27 @@ tests that pin each owner, and the focused run of each, are in [Dispatch tests](
 | A failure                                 | The variant of the module's error enum, and its arm and exit code in the `cli.rs` or `capture.rs` renderer  |
 | What the replacement receives             | The builder of that route's `ExecRequest`, and `UnixProcess` when the replacement itself changes            |
 
+## Changing installation
+
+Each row names the code that owns one kind of change to `winter install`, which fetches what dispatch later runs; the
+tests that pin each owner are in [Dispatch tests](../standards/testing.md#dispatch-tests).
+
+| Change                                                     | Touch                                                                                                                                                                                                    |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A role's executable or official release repository         | `install/github.rs::role_entry`, the one role table                                                                                                                                                      |
+| An asset, checksum or release lookup URL                   | `install/github.rs`, and `FixtureReleaseSource` in the harness, which serves the same paths                                                                                                              |
+| How a fetched release becomes a cache entry                | `install/cache.rs::HostVersionCache`: the lock, staging, extraction and the publishing rename                                                                                                            |
+| What an archive must declare                               | `install/cache.rs` (`admit`, `confine`, `write_manifest`), `dispatch.rs::validate` when dispatch reads it too, and `build_fixture_archive` in the harness                                                |
+| A size, time or memory bound                               | A field of `install.rs::Limits` and its `DEFAULT`                                                                                                                                                        |
+| Which request a fork rehearses, and the variable naming it | `install.rs::ReleaseFork::for_request`, `repo_variable` and `cache_home` (the rehearsal's own cache home), and `rehearsal_reply` in `cli.rs`                                                             |
+| A host input install reads                                 | `main.rs::install`, and the readers of the `host.environment` snapshot: `install/github.rs::Inputs::from_snapshot` and `ReleaseFork::for_request`; a new effect is [Adding an effect](#adding-an-effect) |
+
 The install adapter's write of a cached release is decided under `decision:component-install/cache-write-boundary`: it
 belongs to `install/cache.rs::HostVersionCache`, the only writer of a cached release. A change to what it writes, where,
 or how it publishes touches that file and the [Install write boundary](./structure.md#write-boundaries). It reuses
 `dispatch.rs::validate` and `selection.rs::read_table` for the manifest and never copies them.
+
+## Adding an effect
 
 A new effect outside legacy setup is a port in `winter-platform`, a host adapter beside it, a field of `Host` and its
 wiring in `main`; the platform function takes the port as a parameter and never constructs the adapter. A legacy setup
