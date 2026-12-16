@@ -13,6 +13,9 @@ use winter_platform::{
     control_reply, resolve, usage_reply,
 };
 
+#[path = "component/release_source.rs"]
+mod release_source;
+
 const ID: CliIdentity = CliIdentity {
     version: "7.6.5-component",
 };

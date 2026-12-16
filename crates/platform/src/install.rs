@@ -8,6 +8,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod github;
+
+pub use github::GitHubReleases;
+
 use crate::dispatch::{DispatchEnv, DispatchError, Role, resolve};
 use crate::selection::{ConfigFiles, Version};
 

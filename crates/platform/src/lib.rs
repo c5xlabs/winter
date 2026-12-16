@@ -5,6 +5,7 @@
 //! The platform's effects are [`UnixProcess`] process replacement, [`terminate_by_signal`], the
 //! [`HostFiles`] adapter, which reads configuration files, component manifests and legacy
 //! sources, [`HostVersionCache`], which fetches, unpacks and publishes cached component releases,
+//! the [`GitHubReleases`] adapter, which fetches release files over HTTPS from release hosts,
 //! and three private legacy adapters: the venv adapter, which holds the lease and sync stamp of
 //! the legacy CLI's environment, the uv synchronizer, and the bootstrap write of an absent
 //! workspace configuration. [`HostLegacySetup`] composes the legacy ones. Everything else
@@ -16,8 +17,8 @@
 //! over closed the standard streams the executable inherited closed.
 //!
 //! [`run_install`] installs a named or every selected release through the [`VersionCache`] and
-//! [`ReleaseSource`] ports, and [`HostVersionCache`] is the host adapter of the first;
-//! [`ReleaseFork`] binds one named request to the repository it is rehearsed from.
+//! [`ReleaseSource`] ports, and [`HostVersionCache`] and [`GitHubReleases`] are their host
+//! adapters; [`ReleaseFork`] binds one named request to the repository it is rehearsed from.
 //!
 //! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
 //! ports, [`resolve`], [`prepare`], [`run_dispatch`], [`dispatch_failure_reply`],
@@ -27,11 +28,12 @@
 //! ```
 //! use winter_platform::{
 //!     Bound, CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
-//!     HostFiles, HostLegacySetup, HostVersionCache, InstallError, InstallFailure, InstallOutcome,
-//!     InstallReport, InstallRequest, InstallScope, InvalidReleaseRepo, LegacyEnv, LegacyError,
-//!     LegacyRequest, LegacySetup, Limits, Process, Release, ReleaseFork, ReleaseSource, Role,
-//!     RoleResult, Selection, SelectionSource, SourceError, UnixProcess, Version, VersionCache,
-//!     VersionError, XdgHomes, capture_failure_reply, dispatch_failure_reply, legacy_failure_reply,
+//!     GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallError, InstallFailure,
+//!     InstallOutcome, InstallReport, InstallRequest, InstallScope, InvalidReleaseRepo, LegacyEnv,
+//!     LegacyError, LegacyRequest, LegacySetup, Limits, Process, Release, ReleaseFork,
+//!     ReleaseSource, Role, RoleResult, Selection, SelectionSource, SourceError, UnixProcess,
+//!     Version, VersionCache, VersionError, XdgHomes, capture_failure_reply, dispatch_failure_reply,
+//!     legacy_failure_reply,
 //!     note_closed_standard_streams, prepare, resolve, run_dispatch, run_install, run_legacy,
 //!     standard_stream_was_closed, terminate_by_signal, xdg_homes,
 //! };
@@ -66,9 +68,9 @@ pub use dispatch::{
     resolve, run_dispatch,
 };
 pub use install::{
-    Bound, HostVersionCache, InstallError, InstallFailure, InstallOutcome, InstallReport,
-    InstallRequest, InstallScope, InvalidReleaseRepo, Limits, Release, ReleaseFork, ReleaseSource,
-    RoleResult, SourceError, VersionCache, run_install,
+    Bound, GitHubReleases, HostVersionCache, InstallError, InstallFailure, InstallOutcome,
+    InstallReport, InstallRequest, InstallScope, InvalidReleaseRepo, Limits, Release, ReleaseFork,
+    ReleaseSource, RoleResult, SourceError, VersionCache, run_install,
 };
 pub use legacy::{HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, run_legacy};
 pub use process::{

@@ -197,6 +197,17 @@ impl RuntimeFixture {
         ] {
             env.insert(OsString::from(key), self.path().join(name).into_os_string());
         }
+        // A launcher that links CoreFoundation, as the root loading of the release source does on
+        // macOS, sets this variable to the invoking user's value at startup, replacing any other.
+        // Supplying that value keeps the environment a test expects the one the program hands on.
+        if cfg!(target_os = "macos") {
+            // SAFETY: `getuid` has no preconditions and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            env.insert(
+                "__CF_USER_TEXT_ENCODING".into(),
+                format!("{uid:#X}:0x0:0x0").replacen("0X", "0x", 1).into(),
+            );
+        }
         Invocation {
             executable: executable.into(),
             args: Vec::new(),

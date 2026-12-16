@@ -25,7 +25,9 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
   version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement, the lock,
   the staging sweep, the download, the extraction, the manifest rewrite and the publishing rename, and a private
-  durability seam for the staged sync, the rename and the parent sync.
+  durability seam for the staged sync, the rename and the parent sync. The release source's host adapter is
+  `install/github.rs::GitHubReleases`: HTTPS fetching from release hosts, the role table, redirects, proxy and the
+  release lookup. It is the only code that names `ureq`, `rustls` or `rustls-native-certs`.
 - `process.rs` also owns ending the launcher by a signal and the record of the standard streams closed at entry, which a
   replacement closes again. `main.rs` takes that record from a load-time initializer, before the Rust runtime reopens
   them, and fails its own writes to them.
@@ -79,6 +81,7 @@ one environment snapshot only for a route that needs them, and only component di
 | Legacy source lookups          | `LegacyFiles`, private; extends `ConfigFiles` and changes nothing                                   | `HostFiles`                                     |
 | Dependency synchronizer        | `Synchronizer`, private                                                                             | `legacy/uv.rs::UvSynchronizer`                  |
 | Legacy setup as a whole        | `LegacySetup`                                                                                       | `HostLegacySetup`, which composes the two above |
+| Release source                 | `ReleaseSource`                                                                                     | `install/github.rs::GitHubReleases`             |
 | Process replacement            | `Process`                                                                                           | `UnixProcess`, wrapped by `main.rs::Announcing` |
 | Launcher diagnostics           | `Host.diagnostics`                                                                                  | `main.rs::Inherited` over descriptor 2          |
 
@@ -86,7 +89,10 @@ The private ports are injected inside the platform: `prepare_launch` takes them 
 passes the host ones. `venv.rs` and `bootstrap.rs` have no port; tests run them against a temporary directory.
 `Announcing` wraps the process port on the modern and legacy routes only. Three host effects are not injected:
 `terminate_by_signal`, the record `note_closed_standard_streams` takes at load, and `HostLegacySetup` pointing the
-synchronizer's output at the launcher's stderr.
+synchronizer's output at the launcher's stderr. Two reads of `std::env` outside `main.rs` are not injected either:
+`rustls-native-certs` reads `SSL_CERT_FILE` and `SSL_CERT_DIR` when `GitHubReleases` loads the host's roots, and
+`ureq`'s `Config::default()` reads the proxy variables, a result `GitHubReleases` always replaces with the proxy of its
+snapshot.
 
 ## Write boundaries
 
