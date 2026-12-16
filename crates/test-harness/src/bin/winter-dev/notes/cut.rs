@@ -19,8 +19,7 @@ use std::sync::atomic::AtomicBool;
 const TITLE: &str = "# Changelog";
 const NO_CHANGE: &str = "This release carries no user-visible change.";
 const INSTALLING: &str = "### Installing\n\n\
-    See [Install](https://github.com/c5xlabs/winter#install), including the one step a \
-    browser-downloaded macOS archive needs before it runs.";
+    See [Installation](https://github.com/c5xlabs/winter#-installation).";
 // A complete `git log` or formatted section; a longer one is refused, never truncated.
 const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
 

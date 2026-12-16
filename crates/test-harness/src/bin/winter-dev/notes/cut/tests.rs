@@ -124,8 +124,7 @@ fn a_section_orders_upgrades_and_kinds_and_lists_commits_since_the_previous_stab
              Use `--new`.\n\n### Added\n\n- `winter sample` is new.\n\n### Changed\n\n\
              - `winter --version` prints the full version.\n\n### Removed\n\n- `--old` is gone.\n\n\
              ### Fixed\n\n- `winter --help` lists every command.\n\n### Installing\n\n\
-             See [Install](https://github.com/c5xlabs/winter#install), including the one step a \
-             browser-downloaded macOS archive\nneeds before it runs.\n\n\
+             See [Installation](https://github.com/c5xlabs/winter#-installation).\n\n\
              <details><summary>Commits</summary>\n\n<!-- dprint-ignore -->\n\
              - `fix: through head` ({second})\n- `feat: since the release` ({first})\n\n\
              </details>\n"

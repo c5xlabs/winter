@@ -92,4 +92,4 @@ Prove a change to the release workflows, scripts or `dist-workspace.toml` on a f
 
 ## Install instructions
 
-Users install from [the README](../../README.md#install); the release notes' `### Installing` section links there.
+Users install from [the README](../../README.md#-installation); the release notes' `### Installing` section links there.
