@@ -639,7 +639,7 @@ fn a_stale_launch_writes_only_what_synchronization_owns() {
         &tree.path("cache"),
         "hub",
         "1.0.0",
-        StandIn::Link(&input.process_fixture),
+        StandIn::Copy(&input.process_fixture),
     )
     .unwrap();
     fs::write(tree.path("home/untouched"), "home").unwrap();

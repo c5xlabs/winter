@@ -35,7 +35,8 @@
 //! The dispatch fixtures build the trees a launcher reads: [`write_cached_component`] caches a
 //! component under the [`HOST_TARGET`]; [`write_legacy_source`], [`enable_legacy`] and
 //! [`write_stub_uv`] make a legacy workspace or source tree whose synchronizer installs a
-//! [`StandIn`] and ends as a [`UvEnd`] says. Call [`assert_no_ancestor_selection`] before
+//! [`StandIn`] and ends as a [`UvEnd`] says. A valid cache entry takes [`StandIn::Copy`], a
+//! regular file; [`StandIn::Link`] is for legacy entrypoints and refusal cases. Call [`assert_no_ancestor_selection`] before
 //! dispatching from a fixture tree.
 //!
 //! `winter-process-fixture` under a program's name stands in for it, steered by the
