@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+
+- `winter install <role> <version>` fetches a `workspace`, `hub` or `runner` release into the version cache, and bare
+  `winter install` fetches every selected version. To rehearse an explicitly named version from a fork, set
+  `WINTER_<ROLE>_RELEASE_REPO` to `owner/repo`; that release is cached apart from the official one.
+
+### Changed
+
+- When `winter workspace`, `winter hub` or `winter runner` finds its selected version missing from the cache, it now
+  also prints the `winter install <role> <version>` command that fetches it.
+
+### Installing
+
+See [Install](https://github.com/c5xlabs/winter#install), including the one step a browser-downloaded macOS archive
+needs before it runs.
+
+<details><summary>Commits</summary>
+
+<!-- dprint-ignore -->
+- `docs(platform): document how installation changes and how to exercise it` (ba2444a)
+- `Merge pull request #80 from c5xlabs/test/install-cross-process-service-cases` (df11479)
+- `test(platform): record the shell launcher link as an expected write` (0e990f1)
+- `test(platform): observe lock waiters and guard the install cases' controls` (866528f)
+- `test(platform): prove installation across separate winter processes` (c4f8e62)
+- `Merge pull request #79 from c5xlabs/feat/name-install-command-when-not-cached` (09de0c6)
+- `test(platform): select the install hint test with the failure renderers` (91e98e5)
+- `feat(platform): name the install command when a release is not cached` (f1e44c0)
+- `Merge pull request #78 from c5xlabs/feat/wire-install-command` (70324b1)
+- `test(platform): cover the fork rehearsal through the built launcher` (a68d066)
+- `feat(platform): wire winter install` (2c67d13)
+- `Merge pull request #76 from c5xlabs/feat/install-github-release-source` (7e7c9fb)
+- `fix(test-harness): match the CoreFoundation encoding value the launcher sets on macOS` (82f9bd0)
+- `fix(test-harness): pre-set the CoreFoundation encoding variable on macOS` (c81ab2c)
+- `feat(platform): add the GitHub release source` (2fa2b7a)
+- `Merge pull request #77 from c5xlabs/feat/install-version-cache` (680ffc3)
+- `fix(platform): flush staged files as they are written and tidy the install re-export` (4e2daac)
+- `feat(platform): build the version cache adapter` (5c11019)
+- `Merge pull request #75 from c5xlabs/chore/install-release-fixtures` (fa832e7)
+- `fix(test-harness): bound TLS socket progress and listener setup` (add9a0b)
+- `fix(test-harness): bound archive fixture resources` (f4ca23b)
+- `test(test-harness): pin proxy interruption and confinement` (74f6f91)
+- `fix(test-harness): bound isolated jq selection` (fcd498d)
+- `fix(test-harness): compare canonical fixture paths` (87de413)
+- `fix(test-harness): select jq usable in isolated release tests` (2358ec0)
+- `fix(test-harness): retry interrupted proxy io` (ccb4240)
+- `fix(test-harness): bound and observe tls handshakes` (56653fe)
+- `fix(test-harness): finish release responses cleanly` (973fb1c)
+- `chore(test-harness): serve controlled release fixtures` (69c4906)
+- `chore(test-harness): satisfy archive lint` (c91565b)
+- `chore(test-harness): add release archive fixtures` (cd4fc9c)
+- `Merge pull request #74 from c5xlabs/chore/tls-crates-build-prereqs` (0343582)
+- `Merge pull request #73 from c5xlabs/feat/install-contract-selection-walk` (623344f)
+- `feat(winter-cli): add the install contract and the selection walk` (ac39325)
+- `chore(platform): say which CC variable overrides the musl default` (9d0c0a4)
+- `chore(platform): add the TLS crates and their build prerequisites` (8da057d)
+
+</details>
+
 ## 0.1.0
 
 ### Added
