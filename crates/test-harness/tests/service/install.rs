@@ -1,11 +1,12 @@
 //! The built launcher installing from a loopback fixture release source into an isolated cache.
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
 use winter_test_harness::{
-    ArchiveVariant, FixtureReleaseSource, HOST_TARGET, Observation, RuntimeFixture, Termination,
-    build_fixture_archive, invoke,
+    ArchiveVariant, FixtureReleaseSource, HOST_TARGET, Invocation, Observation, RuntimeFixture,
+    Termination, build_fixture_archive, invoke,
 };
 
 use super::{Inputs, args, inputs, isolated};
@@ -47,6 +48,25 @@ impl Installer {
     fn run(&self, arguments: &[&str], overrides: &[(&str, &str)]) -> Observation {
         let mut call = self.fixture.invocation(&self.input.cli);
         call.args = args(arguments);
+        self.launch(call, overrides)
+    }
+
+    /// Runs `command` as a shell would, with the built launcher first on `PATH` as `winter`.
+    fn shell(&self, command: &str, overrides: &[(&str, &str)]) -> Observation {
+        let bin = self.fixture.path().join("bin");
+        let launcher = bin.join("winter");
+        if !launcher.exists() {
+            symlink(&self.input.cli, launcher).unwrap();
+        }
+        let mut call = self.fixture.invocation("/bin/sh");
+        call.args = args(&["-c", command]);
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        call.env.insert("PATH".into(), path.into());
+        self.launch(call, overrides)
+    }
+
+    /// Runs `call` with both release bases at the fixture source and `overrides` added.
+    fn launch(&self, mut call: Invocation, overrides: &[(&str, &str)]) -> Observation {
         for base in ["WINTER_RELEASE_DOWNLOAD_URL", "WINTER_RELEASE_API_URL"] {
             call.env
                 .insert(base.into(), self.source.http_base.clone().into());
@@ -119,6 +139,47 @@ fn a_named_release_is_fetched_once_and_then_dispatched() {
 
     installer.write("cwd/.winterrc", "[versions]\nworkspace = \"0.1.0-rc.1\"\n");
     installer.expect(&["workspace", "hello"], 0, "stand-in workspace hello\n");
+}
+
+#[test]
+fn the_command_an_uncached_dispatch_names_makes_it_run() {
+    const VARIABLE: &str = "WINTER_WORKSPACE_RELEASE_REPO";
+    for value in [
+        None,
+        Some("example/workspace-fork"),
+        Some("not a repository"),
+    ] {
+        let installer = Installer::new();
+        installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
+        installer.write("cwd/.winterrc", "[versions]\nworkspace = \"1.0.0\"\n");
+        let overrides: Vec<(&str, &str)> = value.map(|v| (VARIABLE, v)).into_iter().collect();
+        let dispatch = ["workspace", "hello"];
+
+        let stderr = installer.expect_with(&overrides, &dispatch, 127, "");
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{stderr}");
+        let command = lines[1]
+            .strip_prefix("winter: run `")
+            .and_then(|line| line.strip_suffix("` to fetch it"))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        let unset = value.map_or_else(String::new, |_| format!("env -u {VARIABLE} "));
+        assert_eq!(command, format!("{unset}winter install workspace 1.0.0"));
+        assert!(installer.source.requests().is_empty());
+
+        let result = installer.shell(command, &overrides);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.termination, Termination::Code(0), "{stderr}");
+        assert_eq!(result.stdout, b"workspace 1.0.0 fetched\n", "{stderr}");
+        let requests = installer.source.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        for request in &requests {
+            assert!(request.path.contains(WORKSPACE), "{request:?}");
+        }
+        let rehearsals = installer.fixture.path().join("cache/winter/rehearsals");
+        assert!(!rehearsals.exists(), "{value:?}");
+
+        installer.expect_with(&overrides, &dispatch, 0, "stand-in workspace hello\n");
+    }
 }
 
 #[test]

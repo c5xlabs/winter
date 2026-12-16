@@ -186,7 +186,7 @@ fn modern(request: DispatchRequest, verbose: bool, host: Host) -> Outcome {
     match run_dispatch(request, &env, host.files, &mut process) {
         Ok(never) => match never {},
         Err(_) if process.failed => unwritten().into(),
-        Err(error) => dispatch_failure_reply(error).into(),
+        Err(error) => dispatch_failure_reply(error, &env.inherited).into(),
     }
 }
 
