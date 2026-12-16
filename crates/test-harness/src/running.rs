@@ -308,6 +308,14 @@ impl Running {
         self.pid
     }
 
+    /// Whether the program itself has exited, without reaping it.
+    pub fn has_exited(&self) -> io::Result<bool> {
+        if self.group.reaped {
+            return Ok(true);
+        }
+        self.group.exited()
+    }
+
     /// The live processes in the program's group, itself included while it runs.
     pub fn members(&self) -> io::Result<Vec<u32>> {
         if self.group.reaped {
@@ -355,6 +363,7 @@ impl Running {
         let number = match signal {
             TestSignal::Interrupt => libc::SIGINT,
             TestSignal::Terminate => libc::SIGTERM,
+            TestSignal::Kill => libc::SIGKILL,
         };
         let sent = self.group.id().and_then(|pid| {
             // SAFETY: kill takes no pointers, and the positive PID is the unreaped child's.
