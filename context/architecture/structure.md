@@ -5,12 +5,12 @@
 The workspace has exactly four members. `crates/test-harness/src/architecture.rs` enforces the allowed edges, and `cargo
 dev architecture` runs it.
 
-| Package               | Target                                                 | Responsibility                                                                                                                                                               | May depend on     |
-| --------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `winter-platform`     | library                                                | Commands, replies, version resolution, cached-component preparation, capture derivation, process, configuration-file, legacy-lookup and legacy-setup ports, launch contracts | nothing           |
-| `winter`              | binary `winter`                                        | Composition root: routing, host-input capture per route, the build-time target, streams and exit codes                                                                       | `winter-platform` |
-| `winter-test-harness` | library, `winter-dev` driver, `winter-process-fixture` | Shared fixtures, the architecture checker, the driver                                                                                                                        | `winter-platform` |
-| `winter-dev-sample`   | binary                                                 | Development-only sample executable                                                                                                                                           | nothing           |
+| Package               | Target                                                 | Responsibility                                                                                                                                                                                                             | May depend on     |
+| --------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `winter-platform`     | library                                                | Commands, replies, version resolution, cached-component preparation, component installation and its cache adapter, capture derivation, process, configuration-file, legacy-lookup and legacy-setup ports, launch contracts | nothing           |
+| `winter`              | binary `winter`                                        | Composition root: routing, host-input capture per route, the build-time target, streams and exit codes                                                                                                                     | `winter-platform` |
+| `winter-test-harness` | library, `winter-dev` driver, `winter-process-fixture` | Shared fixtures, the architecture checker, the driver                                                                                                                                                                      | `winter-platform` |
+| `winter-dev-sample`   | binary                                                 | Development-only sample executable                                                                                                                                                                                         | nothing           |
 
 Every declared edge counts, whatever its kind, `optional` flag, rename or target condition.
 
@@ -22,7 +22,10 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 - `capture.rs` derives the XDG directories from an environment snapshot the caller passes in and renders the reply for
   an input that cannot be captured. It reads nothing from the process.
 - `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
-  release source arrive as ports.
+  release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
+  version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement, the lock,
+  the staging sweep, the download, the extraction, the manifest rewrite and the publishing rename, and a private
+  durability seam for the staged sync, the rename and the parent sync.
 - `process.rs` also owns ending the launcher by a signal and the record of the standard streams closed at entry, which a
   replacement closes again. `main.rs` takes that record from a load-time initializer, before the Rust runtime reopens
   them, and fails its own writes to them.
@@ -42,6 +45,7 @@ Each step of a dispatch has one owner. A route's rules are the doc comments on t
 | Classification     | `cli.rs::classify`                                         | The `Route` (`Foundation`, `Modern` or `Legacy`) and `Classification.verbose`, from tokens alone                              |
 | Version selection  | `dispatch.rs::resolve`, reading through `selection.rs`     | The `Selection` of a `Role` and the `SelectionSource` file that supplied it; `selection.rs` reads every file that selects one |
 | Version cache      | `dispatch.rs::prepare`                                     | The cached release's directory, the validation of its `component.toml`, and `WINTER_INVOKED_AS`                               |
+| Install            | `install.rs::run_install` and `install/cache.rs`           | Which releases a request installs; the entry judgement, fetch, unpacking and publication of one release                       |
 | Legacy selection   | `legacy.rs::select`                                        | The `LegacySelection`: the target workspace, the selected source and the original working directory                           |
 | Legacy setup       | `legacy.rs::prepare_launch`, behind the `LegacySetup` port | The order of lease, synchronization and bootstrap write, and the legacy CLI's environment                                     |
 | Process descriptor | `process.rs::ExecRequest`                                  | The executable, arguments, working directory, whole environment and descriptors of a replacement                              |
@@ -66,16 +70,17 @@ A route's inputs and effects are injected through these seams. `crates/cli/src/m
 `Host` with the host adapters; a test fills the same seam with a double. `main.rs` captures the working directory and
 one environment snapshot only for a route that needs them, and only component dispatch derives XDG directories.
 
-| Seam                           | Port                                                                       | Host adapter                                    |
-| ------------------------------ | -------------------------------------------------------------------------- | ----------------------------------------------- |
-| Working directory, environment | `Host.cwd` and `Host.environment`, captured into `DispatchEnv`/`LegacyEnv` | `std::env`                                      |
-| Launch instant                 | The `launched` argument of `run`, rendered into `LegacyEnv.launch_time`    | `SystemTime::now()` at entry to `main`          |
-| Selection files and manifests  | `ConfigFiles`                                                              | `HostFiles`                                     |
-| Legacy source lookups          | `LegacyFiles`, private; extends `ConfigFiles` and changes nothing          | `HostFiles`                                     |
-| Dependency synchronizer        | `Synchronizer`, private                                                    | `legacy/uv.rs::UvSynchronizer`                  |
-| Legacy setup as a whole        | `LegacySetup`                                                              | `HostLegacySetup`, which composes the two above |
-| Process replacement            | `Process`                                                                  | `UnixProcess`, wrapped by `main.rs::Announcing` |
-| Launcher diagnostics           | `Host.diagnostics`                                                         | `main.rs::Inherited` over descriptor 2          |
+| Seam                           | Port                                                                                                | Host adapter                                    |
+| ------------------------------ | --------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| Working directory, environment | `Host.cwd` and `Host.environment`, captured into `DispatchEnv`/`LegacyEnv`                          | `std::env`                                      |
+| Launch instant                 | The `launched` argument of `run`, rendered into `LegacyEnv.launch_time`                             | `SystemTime::now()` at entry to `main`          |
+| Selection files and manifests  | `ConfigFiles`                                                                                       | `HostFiles`                                     |
+| Version cache                  | `VersionCache`; its adapter reads manifests through `ConfigFiles` and has a private durability port | `install/cache.rs::HostVersionCache`            |
+| Legacy source lookups          | `LegacyFiles`, private; extends `ConfigFiles` and changes nothing                                   | `HostFiles`                                     |
+| Dependency synchronizer        | `Synchronizer`, private                                                                             | `legacy/uv.rs::UvSynchronizer`                  |
+| Legacy setup as a whole        | `LegacySetup`                                                                                       | `HostLegacySetup`, which composes the two above |
+| Process replacement            | `Process`                                                                                           | `UnixProcess`, wrapped by `main.rs::Announcing` |
+| Launcher diagnostics           | `Host.diagnostics`                                                                                  | `main.rs::Inherited` over descriptor 2          |
 
 The private ports are injected inside the platform: `prepare_launch` takes them as parameters, and `HostLegacySetup`
 passes the host ones. `venv.rs` and `bootstrap.rs` have no port; tests run them against a temporary directory.
@@ -97,9 +102,14 @@ synchronizer's output at the launcher's stderr.
     the selected source's `uv.lock`, uv's cache, and any managed Python installation or build environment it needs.
   - `bootstrap.rs` creates an empty `.winter/config.toml` and its directory under the working directory, for `init` only
     and only when absent.
+- **Install.** `HostVersionCache` alone writes a cached release, and only under the cache home it is given. A release is
+  fetched under `<target>.lock`, which stays, into a `.staging-<target>-<pid>` directory that only a lock holder creates
+  and that the next lock holder removes. The one rename of the staged entry publishes it, and an entry judged anything
+  but absent is never rewritten or removed. The adapter reads an existing entry only through `ConfigFiles`, as dispatch
+  does, and never runs a component.
 
-No route writes a `.winterrc`, a cached release or a user default. The one file the launcher creates that selection also
-reads is `init`'s empty `.winter/config.toml`. For the paths a run of the checkout CLI touches, see
+No dispatch route writes a `.winterrc`, a cached release or a user default. The one file the launcher creates that
+selection also reads is `init`'s empty `.winter/config.toml`. For the paths a run of the checkout CLI touches, see
 [the route table](../tooling/development.md#checkout-cli).
 
 ## Errors and replies

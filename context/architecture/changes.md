@@ -37,6 +37,11 @@ tests that pin each owner, and the focused run of each, are in [Dispatch tests](
 | A failure                                 | The variant of the module's error enum, and its arm and exit code in the `cli.rs` or `capture.rs` renderer  |
 | What the replacement receives             | The builder of that route's `ExecRequest`, and `UnixProcess` when the replacement itself changes            |
 
+The install adapter's write of a cached release is decided under `decision:component-install/cache-write-boundary`: it
+belongs to `install/cache.rs::HostVersionCache`, the only writer of a cached release. A change to what it writes, where,
+or how it publishes touches that file and the [Install write boundary](./structure.md#write-boundaries). It reuses
+`dispatch.rs::validate` and `selection.rs::read_table` for the manifest and never copies them.
+
 A new effect outside legacy setup is a port in `winter-platform`, a host adapter beside it, a field of `Host` and its
 wiring in `main`; the platform function takes the port as a parameter and never constructs the adapter. A legacy setup
 effect adds no `Host` field. It is a private port that `prepare_launch` takes and `HostLegacySetup` composes, as

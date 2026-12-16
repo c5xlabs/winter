@@ -213,7 +213,7 @@ pub(crate) fn entry_dir(cache_home: &Path, role: Role, version: &Version, target
 
 /// Why a `component.toml` cannot be used.
 #[derive(Debug, PartialEq, Eq)]
-enum Fault {
+pub(crate) enum Fault {
     Invalid(String),
     Handoff(u32),
 }
@@ -221,7 +221,7 @@ enum Fault {
 /// The executable, relative to the version directory, of a manifest that declares this
 /// component. Identity is judged first, then the handoff, then the executable. Unknown keys are
 /// ignored.
-fn validate(
+pub(crate) fn validate(
     manifest: &toml::Table,
     role: &str,
     version: &str,

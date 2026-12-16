@@ -1,7 +1,8 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
@@ -201,6 +202,41 @@ impl ConfigFiles for MemoryFiles {
             None => Err(io::ErrorKind::NotFound.into()),
         }
     }
+}
+
+/// Keeps the tests that start processes apart from the tests that take a lock in this process,
+/// since a child holds a copy of every lock descriptor until its `execve` has closed them. A
+/// test that spawns holds the write side; a test that takes a lock here holds the read side.
+static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn locking() -> std::sync::RwLockReadGuard<'static, ()> {
+    GATE.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn spawning() -> std::sync::RwLockWriteGuard<'static, ()> {
+    GATE.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Every entry under `dir`, with the content of each file and the target of each link.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut entries = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = fs::symlink_metadata(&path).unwrap().file_type();
+        if kind.is_symlink() {
+            let target = fs::read_link(&path).unwrap();
+            entries.insert(path, Some(target.into_os_string().into_vec()));
+        } else if kind.is_dir() {
+            entries.extend(snapshot(&path));
+            entries.insert(path, None);
+        } else {
+            let content = fs::read(&path).unwrap();
+            entries.insert(path, Some(content));
+        }
+    }
+    entries
 }
 
 mod selection {
@@ -535,8 +571,6 @@ mod selection {
 
 mod dispatch {
     use super::*;
-    use std::collections::BTreeMap;
-    use std::fs;
     use winter_platform::{HostFiles, dispatch_failure_reply, run_dispatch};
 
     const CACHE: &str = "/cache/winter/versions";
@@ -728,22 +762,6 @@ mod dispatch {
                 Err(io::ErrorKind::NotFound.into())
             }
         }
-    }
-
-    /// Every entry under `dir`, with the content of each file.
-    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-        let mut entries = BTreeMap::new();
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                entries.extend(snapshot(&path));
-                entries.insert(path, None);
-            } else {
-                let content = fs::read(&path).unwrap();
-                entries.insert(path, Some(content));
-            }
-        }
-        entries
     }
 
     fn write(path: &Path, content: &str) {
@@ -1294,6 +1312,7 @@ mod legacy_launch {
 
     #[test]
     fn a_stale_workspace_is_synchronized_once_and_handed_to_the_process_port() {
+        let _gate = spawning();
         let tree = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tree.path()).unwrap();
         let ws = root.join("ws");
@@ -1364,6 +1383,697 @@ mod legacy_launch {
         // The second launch found the venv warm.
         assert_eq!(fs::read_to_string(runs).unwrap(), "run\n");
         assert!(!marker.exists());
+    }
+}
+
+mod version_cache {
+    use std::cell::RefCell;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::time::{Duration, Instant};
+
+    use sha2::{Digest, Sha256};
+    use winter_platform::{
+        HostFiles, HostVersionCache, InstallError, InstallOutcome, Limits, Release, ReleaseSource,
+        SourceError, Version, VersionCache, prepare,
+    };
+    use winter_test_harness::{
+        ArchiveVariant, FixtureArchive, HOST_TARGET, ReplyStream, RuntimeFixture, StandIn,
+        Termination, build_fixture_archive, start, write_cached_component,
+    };
+
+    use super::*;
+
+    const HOLD_LOCK: &str = "WINTER_TEST_HOLD_LOCK";
+    const HOLD_GATE: &str = "WINTER_TEST_HOLD_GATE";
+    const FORK_URL: &str =
+        "https://example.invalid/fork-owner/fork-repo/releases/download/v1.2.3/a.tar.xz";
+
+    /// Serves one archive and records its calls.
+    struct Double {
+        bytes: Vec<u8>,
+        sum: [u8; 32],
+        url: String,
+        unknown: bool,
+        size_fault: bool,
+        calls: RefCell<Vec<&'static str>>,
+    }
+
+    impl Double {
+        fn of(archive: &FixtureArchive) -> Self {
+            Self::serving(archive.archive.clone())
+        }
+
+        fn serving(bytes: Vec<u8>) -> Self {
+            Self {
+                sum: Sha256::digest(&bytes).into(),
+                bytes,
+                url: FORK_URL.to_owned(),
+                unknown: false,
+                size_fault: false,
+                calls: RefCell::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl ReleaseSource for Double {
+        fn checksum(&self, _: &Release) -> Result<[u8; 32], SourceError> {
+            self.calls.borrow_mut().push("checksum");
+            if self.unknown {
+                return Err(SourceError::UnknownVersion {
+                    repository: "fork-owner/fork-repo".to_owned(),
+                });
+            }
+            Ok(self.sum)
+        }
+
+        fn download(&self, _: &Release, into: &mut dyn io::Write) -> Result<String, SourceError> {
+            self.calls.borrow_mut().push("download");
+            let network = |detail: String, bound| SourceError::Network {
+                url: self.url.clone(),
+                detail,
+                bound,
+            };
+            if self.size_fault {
+                return Err(network(
+                    "too large".to_owned(),
+                    Some(winter_platform::Bound::Size),
+                ));
+            }
+            into.write_all(&self.bytes)
+                .map_err(|error| network(error.to_string(), None))?;
+            Ok(self.url.clone())
+        }
+    }
+
+    fn archive(variant: ArchiveVariant) -> FixtureArchive {
+        let body = format!("#!/bin/sh\n: > '{}'\n", marker().display());
+        build_fixture_archive("winter-hub", HOST_TARGET, body.as_bytes(), variant).unwrap()
+    }
+
+    /// Never created: the archived executable would create it by running.
+    fn marker() -> PathBuf {
+        PathBuf::from("/nonexistent-winter-fixture/archived-executable-ran")
+    }
+
+    fn release(role: Role, version: &str) -> Release {
+        Release {
+            role,
+            version: Version::parse(version).unwrap(),
+            target: HOST_TARGET,
+        }
+    }
+
+    fn hub() -> Release {
+        release(Role::Hub, "1.2.3")
+    }
+
+    fn quick() -> Limits {
+        Limits {
+            lock_wait: Duration::from_millis(300),
+            lock_poll: Duration::from_millis(20),
+            ..Limits::DEFAULT
+        }
+    }
+
+    struct Tree {
+        _dir: tempfile::TempDir,
+        cache: PathBuf,
+    }
+
+    impl Tree {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = fs::canonicalize(dir.path()).unwrap().join("cache");
+            fs::create_dir_all(&cache).unwrap();
+            Self { _dir: dir, cache }
+        }
+
+        fn versions(&self) -> PathBuf {
+            self.cache.join("winter/versions")
+        }
+
+        fn version_dir(&self, role: &str, version: &str) -> PathBuf {
+            self.versions().join(role).join(version)
+        }
+
+        fn entry(&self) -> PathBuf {
+            self.version_dir("hub", "1.2.3").join(HOST_TARGET)
+        }
+
+        fn lock(&self) -> PathBuf {
+            self.version_dir("hub", "1.2.3")
+                .join(format!("{HOST_TARGET}.lock"))
+        }
+
+        fn install(
+            &self,
+            limits: Limits,
+            release: &Release,
+            source: &dyn ReleaseSource,
+        ) -> Result<InstallOutcome, InstallError> {
+            HostVersionCache::new(&HostFiles, limits).install(release, &self.cache, source)
+        }
+
+        /// Everything in the tree except the hub release's own version directory.
+        fn elsewhere(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+            let own = self.version_dir("hub", "1.2.3");
+            snapshot(&self.cache)
+                .into_iter()
+                .filter(|(path, _)| !path.starts_with(&own) && *path != own)
+                .collect()
+        }
+
+        /// Paths under the hub release's version directory.
+        fn own(&self) -> Vec<PathBuf> {
+            let own = self.version_dir("hub", "1.2.3");
+            if !own.exists() {
+                return Vec::new();
+            }
+            snapshot(&own).into_keys().collect()
+        }
+
+        /// Seeds entries of other roles, versions and targets.
+        fn seed_others(&self) {
+            write_cached_component(&self.cache, "runner", "1.2.3", StandIn::Script("")).unwrap();
+            write_cached_component(&self.cache, "hub", "1.2.4", StandIn::Script("")).unwrap();
+            let other = self.version_dir("hub", "1.2.3").join("other-target");
+            fs::create_dir_all(&other).unwrap();
+            fs::write(other.join("component.toml"), "other").unwrap();
+        }
+    }
+
+    fn selection() -> Selection {
+        Selection {
+            role: Role::Hub,
+            version: Version::parse("1.2.3").unwrap(),
+            source: SelectionSource::Pin {
+                file: "/pin".into(),
+            },
+        }
+    }
+
+    fn dispatch_env(tree: &Tree) -> DispatchEnv {
+        DispatchEnv {
+            cwd: "/work".into(),
+            config_home: "/xdg".into(),
+            cache_home: tree.cache.clone(),
+            target: HOST_TARGET,
+            inherited: vec![],
+        }
+    }
+
+    fn assert_left_nothing(tree: &Tree) {
+        let own: Vec<_> = tree
+            .own()
+            .into_iter()
+            .filter(|path| {
+                !path
+                    .components()
+                    .any(|part| part.as_os_str() == "other-target")
+            })
+            .collect();
+        assert_eq!(own, [tree.lock()], "only the persistent lock stays");
+    }
+
+    #[test]
+    fn a_fixture_release_installs_as_an_entry_dispatch_accepts() {
+        let _gate = locking();
+        let tree = Tree::new();
+        tree.seed_others();
+        let before = tree.elsewhere();
+        for variant in [
+            ArchiveVariant::Valid,
+            ArchiveVariant::PaxUser,
+            ArchiveVariant::PaxQuarantine,
+        ] {
+            let tree = Tree::new();
+            let source = Double::of(&archive(variant));
+            let outcome = tree.install(Limits::DEFAULT, &hub(), &source).unwrap();
+            assert!(matches!(
+                outcome,
+                InstallOutcome::Fetched { sync_warning: None }
+            ));
+            assert_eq!(source.calls(), ["checksum", "download"]);
+
+            let request = DispatchRequest {
+                role: Role::Hub,
+                args: vec![],
+            };
+            let prepared =
+                prepare(&selection(), request, &dispatch_env(&tree), &HostFiles).unwrap();
+            let executable = tree.entry().join("winter-hub");
+            assert_eq!(prepared.executable, executable);
+            let meta = fs::symlink_metadata(&executable).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o755);
+            assert!(!marker().exists());
+            assert_eq!(
+                fs::read_to_string(tree.entry().join("component.toml")).unwrap(),
+                format!(
+                    "role = \"hub\"\nversion = \"1.2.3\"\ntarget = \"{HOST_TARGET}\"\n\
+                     handoff = 1\nexecutable = \"winter-hub\"\n"
+                )
+            );
+            for name in ["LICENSE", "THIRD-PARTY-NOTICES.md"] {
+                let meta = fs::metadata(tree.entry().join(name)).unwrap();
+                assert_eq!(meta.permissions().mode() & 0o7777, 0o644);
+                assert!(
+                    meta.mtime() > 86_400 * 365,
+                    "the archive's time was applied"
+                );
+            }
+            assert_no_attributes(&executable);
+            assert_eq!(tree.own(), {
+                let mut own = vec![tree.lock(), tree.entry()];
+                own.extend(
+                    [
+                        "LICENSE",
+                        "THIRD-PARTY-NOTICES.md",
+                        "component.toml",
+                        "winter-hub",
+                    ]
+                    .map(|name| tree.entry().join(name)),
+                );
+                own.sort();
+                own
+            });
+            assert_eq!(fs::metadata(tree.lock()).unwrap().len(), 0);
+        }
+        // Other entries were never part of these trees; seeding one tree shows they are untouched.
+        let source = Double::of(&archive(ArchiveVariant::Valid));
+        tree.install(Limits::DEFAULT, &hub(), &source).unwrap();
+        assert_eq!(tree.elsewhere(), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_no_attributes(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut names = [0u8; 4096];
+        // SAFETY: `name` is a NUL-terminated path and `names` is writable for its length.
+        let size =
+            unsafe { libc::llistxattr(name.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+        assert!(size >= 0, "{}", io::Error::last_os_error());
+        // The kernel may label a file itself, in `security.`; the archive's PAX records name
+        // `user.` and the quarantine.
+        for attribute in names[..size as usize].split(|byte| *byte == 0) {
+            let attribute = String::from_utf8_lossy(attribute);
+            assert!(
+                !attribute.starts_with("user.") && !attribute.contains("quarantine"),
+                "the archive's attribute {attribute} was applied"
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn assert_no_attributes(_: &Path) {}
+
+    #[test]
+    fn a_present_release_is_already_present_with_no_source_call() {
+        let _gate = locking();
+        let tree = Tree::new();
+        tree.seed_others();
+        write_cached_component(&tree.cache, "hub", "1.2.3", StandIn::Script("")).unwrap();
+        let before = snapshot(&tree.cache);
+        let source = Double::of(&archive(ArchiveVariant::Valid));
+        let outcome = tree.install(Limits::DEFAULT, &hub(), &source).unwrap();
+        assert!(matches!(outcome, InstallOutcome::AlreadyPresent));
+        assert!(source.calls().is_empty());
+        assert_eq!(snapshot(&tree.cache), before);
+
+        // The same release reached through a symbolic link.
+        let linked = Tree::new();
+        let real = Tree::new();
+        write_cached_component(&real.cache, "hub", "1.2.3", StandIn::Script("")).unwrap();
+        fs::create_dir_all(linked.version_dir("hub", "1.2.3")).unwrap();
+        symlink(real.entry(), linked.entry()).unwrap();
+        let outcome = linked.install(Limits::DEFAULT, &hub(), &source).unwrap();
+        assert!(matches!(outcome, InstallOutcome::AlreadyPresent));
+        assert!(source.calls().is_empty());
+    }
+
+    #[test]
+    fn an_existing_entry_dispatch_would_refuse_fails_naming_it_and_is_left_alone() {
+        let _gate = locking();
+        let manifest = |handoff: &str| {
+            format!(
+                "role = \"hub\"\nversion = \"1.2.3\"\ntarget = \"{HOST_TARGET}\"\n\
+                 handoff = {handoff}\nexecutable = \"winter-hub\"\n"
+            )
+        };
+        for case in [
+            "no manifest",
+            "invalid manifest",
+            "non-directory",
+            "newer handoff",
+        ] {
+            let tree = Tree::new();
+            tree.seed_others();
+            let entry = tree.entry();
+            match case {
+                "no manifest" => fs::create_dir_all(entry.join("bin")).unwrap(),
+                "invalid manifest" => {
+                    fs::create_dir_all(&entry).unwrap();
+                    fs::write(entry.join("component.toml"), "role = [").unwrap();
+                }
+                "non-directory" => {
+                    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+                    fs::write(&entry, "a file").unwrap();
+                }
+                _ => {
+                    fs::create_dir_all(&entry).unwrap();
+                    fs::write(entry.join("component.toml"), manifest("2")).unwrap();
+                }
+            }
+            let before = snapshot(&tree.cache);
+            let source = Double::of(&archive(ArchiveVariant::Valid));
+            let error = tree.install(Limits::DEFAULT, &hub(), &source).unwrap_err();
+            match (case, &error) {
+                (
+                    "newer handoff",
+                    InstallError::NeedsNewerWinter {
+                        entry: named,
+                        declared: 2,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(named.as_deref(), Some(entry.as_path()));
+                }
+                ("newer handoff", other) => panic!("{other:?}"),
+                (_, InstallError::InvalidEntry { dir, .. }) => assert_eq!(*dir, entry),
+                (_, other) => panic!("{case}: {other:?}"),
+            }
+            assert!(error.to_string().contains(entry.to_str().unwrap()));
+            assert!(source.calls().is_empty(), "{case}");
+            assert_eq!(snapshot(&tree.cache), before, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_defective_release_fails_as_the_flow_names_and_leaves_nothing_but_the_lock() {
+        let _gate = locking();
+        let small = |limits: Limits| limits;
+        type Check = fn(&InstallError) -> bool;
+        let unusable: Check = |error| matches!(error, InstallError::Unusable { .. });
+        let cases: Vec<(&str, ArchiveVariant, Limits, Check)> = vec![
+            (
+                "absolute path",
+                ArchiveVariant::AbsolutePath,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "parent path",
+                ArchiveVariant::ParentPath,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "symlink",
+                ArchiveVariant::Symlink,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "hardlink",
+                ArchiveVariant::Hardlink,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            ("device", ArchiveVariant::Device, Limits::DEFAULT, unusable),
+            ("fifo", ArchiveVariant::Fifo, Limits::DEFAULT, unusable),
+            (
+                "second root",
+                ArchiveVariant::SecondRoot,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "missing declaration",
+                ArchiveVariant::MissingDeclaration,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "malformed declaration",
+                ArchiveVariant::MalformedDeclaration,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "handoff zero",
+                ArchiveVariant::HandoffZero,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "outside executable",
+                ArchiveVariant::OutsideExecutable,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "missing executable",
+                ArchiveVariant::MissingExecutable,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "mode 0644",
+                ArchiveVariant::Mode0644,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "mode 0655",
+                ArchiveVariant::Mode0655,
+                Limits::DEFAULT,
+                unusable,
+            ),
+            (
+                "newer handoff",
+                ArchiveVariant::UnsupportedHandoff,
+                Limits::DEFAULT,
+                |error| {
+                    matches!(
+                        error,
+                        InstallError::NeedsNewerWinter {
+                            entry: None,
+                            declared: 2,
+                            supported: 1,
+                            ..
+                        }
+                    )
+                },
+            ),
+            (
+                "download bound",
+                ArchiveVariant::DownloadedOver(8192),
+                small(Limits {
+                    archive: 4096,
+                    ..Limits::DEFAULT
+                }),
+                unusable,
+            ),
+            (
+                "extracted bound",
+                ArchiveVariant::ExtractedOver(1 << 20),
+                small(Limits {
+                    extracted: 64 << 10,
+                    ..Limits::DEFAULT
+                }),
+                unusable,
+            ),
+            (
+                "decoder memory",
+                ArchiveVariant::DictionarySize(1 << 30),
+                small(Limits {
+                    decoder_memory: 1 << 20,
+                    ..Limits::DEFAULT
+                }),
+                unusable,
+            ),
+        ];
+        for (name, variant, limits, check) in cases {
+            let tree = Tree::new();
+            tree.seed_others();
+            let before = tree.elsewhere();
+            let source = Double::of(&archive(variant));
+            let error = tree.install(limits, &hub(), &source).unwrap_err();
+            assert!(check(&error), "{name}: {error:?}");
+            assert_left_nothing(&tree);
+            assert_eq!(tree.elsewhere(), before, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_corrupt_or_truncated_download_fails_and_leaves_nothing_but_the_lock() {
+        let _gate = locking();
+        let valid = archive(ArchiveVariant::Valid);
+
+        let tree = Tree::new();
+        let mut corrupt = Double::of(&valid);
+        corrupt.sum = [7; 32];
+        let error = tree.install(Limits::DEFAULT, &hub(), &corrupt).unwrap_err();
+        // The URL is the one the source returned, whatever repository that names.
+        assert!(
+            matches!(&error, InstallError::ChecksumMismatch { url, .. } if url == FORK_URL),
+            "{error:?}"
+        );
+        assert_left_nothing(&tree);
+
+        let tree = Tree::new();
+        let cut = valid.archive[..valid.archive.len() / 2].to_vec();
+        let error = tree
+            .install(Limits::DEFAULT, &hub(), &Double::serving(cut))
+            .unwrap_err();
+        assert!(matches!(error, InstallError::Unusable { .. }), "{error:?}");
+        assert_left_nothing(&tree);
+
+        // A source that reports its own size bound is not a network fault.
+        let tree = Tree::new();
+        let mut oversized = Double::of(&valid);
+        oversized.size_fault = true;
+        let error = tree
+            .install(Limits::DEFAULT, &hub(), &oversized)
+            .unwrap_err();
+        assert!(matches!(error, InstallError::Unusable { .. }), "{error:?}");
+        assert_left_nothing(&tree);
+    }
+
+    #[test]
+    fn an_unknown_version_creates_no_directory() {
+        let _gate = locking();
+        let tree = Tree::new();
+        let mut source = Double::of(&archive(ArchiveVariant::Valid));
+        source.unknown = true;
+        let error = tree.install(Limits::DEFAULT, &hub(), &source).unwrap_err();
+        assert!(matches!(
+            error,
+            InstallError::Source {
+                cause: SourceError::UnknownVersion { .. },
+                ..
+            }
+        ));
+        assert_eq!(source.calls(), ["checksum"]);
+        assert!(snapshot(&tree.cache).is_empty());
+    }
+
+    #[test]
+    fn an_owner_executable_keeps_its_mode() {
+        let _gate = locking();
+        let tree = Tree::new();
+        let source = Double::of(&archive(ArchiveVariant::Mode0700));
+        tree.install(Limits::DEFAULT, &hub(), &source).unwrap();
+        let mode = fs::metadata(tree.entry().join("winter-hub"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o700);
+    }
+
+    /// Runs only as the child of the test below, which owns the lock it takes and the file that
+    /// releases it.
+    #[test]
+    fn lock_holder_child() {
+        let (Some(lock), Some(gate)) = (std::env::var_os(HOLD_LOCK), std::env::var_os(HOLD_GATE))
+        else {
+            return;
+        };
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)
+            .unwrap();
+        // SAFETY: flock takes no pointers, and `file` is open.
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        println!("holding the lock");
+        // Ends by its own deadline when nobody releases it.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !Path::new(&gate).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_held_lock_times_out_and_dead_staging_is_swept() {
+        let _gate = spawning();
+        let tree = Tree::new();
+        let own = tree.version_dir("hub", "1.2.3");
+        fs::create_dir_all(&own).unwrap();
+        let dead = own.join(format!(".staging-{HOST_TARGET}-4242"));
+        let alien = own.join(".staging-other-target-4242");
+        for dir in [&dead, &alien] {
+            fs::create_dir_all(dir.join("entry")).unwrap();
+            fs::write(dir.join("archive.tar.xz"), "dead").unwrap();
+        }
+        let runtime = RuntimeFixture::new().unwrap();
+        let release_file = runtime.path().join("release-the-lock");
+        let mut call = runtime.invocation(std::env::current_exe().unwrap());
+        call.args = [
+            "--exact",
+            "version_cache::lock_holder_child",
+            "--nocapture",
+            "--test-threads=1",
+        ]
+        .map(Into::into)
+        .to_vec();
+        call.env
+            .insert(HOLD_LOCK.into(), tree.lock().into_os_string());
+        call.env
+            .insert(HOLD_GATE.into(), release_file.clone().into_os_string());
+        call.timeout = Duration::from_secs(30);
+        let mut holder = start(call).unwrap();
+        holder
+            .wait_for(ReplyStream::Stdout, b"holding the lock")
+            .unwrap();
+
+        let source = Double::of(&archive(ArchiveVariant::Valid));
+        let error = tree.install(quick(), &hub(), &source).unwrap_err();
+        assert!(
+            matches!(&error, InstallError::LockTimeout { lock, .. } if *lock == tree.lock()),
+            "{error:?}"
+        );
+        assert_eq!(source.calls(), ["checksum"]);
+        assert!(dead.exists(), "only a lock holder sweeps");
+
+        fs::write(&release_file, "").unwrap();
+        let observation = holder.finish().unwrap();
+        assert_eq!(observation.termination, Termination::Code(0));
+
+        // A fetch removes this target's dead staging and no other's.
+        tree.install(quick(), &hub(), &source).unwrap();
+        assert!(!dead.exists());
+        assert!(alien.exists());
+
+        // An install of the present release does too, when the lock is free.
+        fs::create_dir_all(dead.join("entry")).unwrap();
+        let source = Double::of(&archive(ArchiveVariant::Valid));
+        let outcome = tree.install(quick(), &hub(), &source).unwrap();
+        assert!(matches!(outcome, InstallOutcome::AlreadyPresent));
+        assert!(source.calls().is_empty());
+        assert!(!dead.exists());
+        assert!(alien.exists());
+    }
+
+    #[test]
+    fn a_present_release_without_a_lock_file_is_not_swept_and_gains_none() {
+        let _gate = locking();
+        let tree = Tree::new();
+        write_cached_component(&tree.cache, "hub", "1.2.3", StandIn::Script("")).unwrap();
+        let dead = tree
+            .version_dir("hub", "1.2.3")
+            .join(format!(".staging-{HOST_TARGET}-1"));
+        fs::create_dir_all(&dead).unwrap();
+        let source = Double::of(&archive(ArchiveVariant::Valid));
+        tree.install(Limits::DEFAULT, &hub(), &source).unwrap();
+        assert!(dead.exists());
+        assert!(!tree.lock().exists());
     }
 }
 

@@ -721,7 +721,7 @@ mod tests {
 
     #[test]
     fn switching_sources_and_back_requires_a_refresh_each_time() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let a = Tree::warm();
         let b_cli = a.root.join("other/tools/winter-cli");
         write_at(&b_cli.join("uv.lock"), b"input", INPUT_TIME);
@@ -746,7 +746,7 @@ mod tests {
 
     #[test]
     fn observation_failures_are_setup_errors() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         fs::remove_file(destination.stamp()).unwrap();
@@ -810,7 +810,7 @@ mod tests {
 
     #[test]
     fn symlink_aliases_share_one_physical_lease() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::new();
         fs::create_dir(tree.root.join("real")).unwrap();
         symlink(tree.root.join("real"), tree.root.join("alias")).unwrap();
@@ -864,7 +864,7 @@ mod tests {
 
     #[test]
     fn opening_creates_parents_and_never_truncates_or_unlinks_the_lease_file() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::new();
         let destination = tree.resolve(tree.root.join("a/b/venv")).unwrap();
         drop(unlocked(&destination));
@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn lease_open_failures_are_setup_errors() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::new();
         let destination = tree.destination();
         fs::create_dir(&destination.lease_file).unwrap();
@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn warm_readers_coexist_and_exclude_a_writer_without_changing_anything() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let stamp = fs::read(destination.stamp()).unwrap();
@@ -920,7 +920,7 @@ mod tests {
 
     #[test]
     fn a_writer_excludes_readers_and_writers_until_it_lets_go() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let writer = exclusive_lease(&destination);
@@ -935,7 +935,7 @@ mod tests {
 
     #[test]
     fn an_upgrade_is_busy_while_another_reader_holds_shared() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::new();
         let destination = tree.destination();
         let first = stale_lease(&destination);
@@ -948,7 +948,7 @@ mod tests {
 
     #[test]
     fn the_lease_survives_replacement_of_the_venv() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let held = exclusive_lease(&destination);
@@ -961,7 +961,7 @@ mod tests {
 
     #[test]
     fn exclusive_acquisition_reports_a_synchronization_made_while_unlocked() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::new();
         let destination = tree.destination();
         let upgrading = stale_lease(&destination).release().unwrap();
@@ -972,7 +972,7 @@ mod tests {
 
     #[test]
     fn reacquiring_shared_detects_each_intervening_change() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let changes: [fn(&Destination); 3] = [
             |destination| set_modified(&destination.selected_cli.join("uv.lock"), LATER),
             |destination| fs::write(destination.stamp(), encode_stamp(b"/other")).unwrap(),
@@ -989,7 +989,7 @@ mod tests {
 
     #[test]
     fn reacquiring_shared_against_a_new_writer_is_busy() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let downgrading = exclusive_lease(&destination).release().unwrap();
@@ -999,7 +999,7 @@ mod tests {
 
     #[test]
     fn invalidation_removes_the_stamp_and_publication_restores_it() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let invalidated = exclusive_lease(&destination).invalidate().unwrap();
@@ -1032,7 +1032,7 @@ mod tests {
 
     #[test]
     fn an_absent_stamp_or_venv_is_already_invalid() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::new();
         let destination = tree.destination();
         drop(exclusive_lease(&destination).invalidate().unwrap());
@@ -1041,7 +1041,7 @@ mod tests {
 
     #[test]
     fn failed_invalidation_is_a_setup_error_that_leaves_the_venv_untouched() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let exclusive = exclusive_lease(&destination);
@@ -1058,7 +1058,7 @@ mod tests {
 
     #[test]
     fn failed_publication_leaves_no_stamp_and_no_temporary_file() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let invalidated = exclusive_lease(&destination).invalidate().unwrap();
@@ -1116,14 +1116,14 @@ mod tests {
 
     #[test]
     fn lease_descriptors_stay_private_through_every_state() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::warm();
         assert_eq!(private_through_every_state(&tree.destination()), Ok(()));
     }
 
     #[test]
     fn the_descriptor_from_a_warm_lease_still_holds_it() {
-        let _gate = super::super::test_gate::leasing();
+        let _gate = crate::test_gate::leasing();
         let tree = Tree::warm();
         let destination = tree.destination();
         let fd = warm_lease(&destination).into_fd();
@@ -1187,7 +1187,7 @@ mod tests {
 
     #[test]
     fn closed_standard_streams_stay_closed() {
-        let _gate = super::super::test_gate::spawning();
+        let _gate = crate::test_gate::spawning();
         let tree = Tree::warm();
         let module = module_path!().split_once("::").unwrap().1;
         let mut command = Command::new(std::env::current_exe().unwrap());
