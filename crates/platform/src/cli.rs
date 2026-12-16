@@ -1631,7 +1631,7 @@ mod tests {
     }
 
     #[test]
-    fn an_uncached_selection_names_the_command_that_installs_it() {
+    fn uncached_failures_render_the_command_that_installs_them() {
         let reply = |role, inherited: &[(OsString, OsString)]| {
             let error = DispatchError::NotCached {
                 selection: Selection {
