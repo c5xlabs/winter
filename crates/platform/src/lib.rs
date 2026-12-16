@@ -58,6 +58,7 @@ mod sample;
 mod selection;
 #[cfg(test)]
 mod test_gate;
+mod versions;
 
 pub use capture::{
     CaptureError, XdgHomes, capture_failure_reply, install_capture_failure_reply, xdg_homes,
@@ -86,3 +87,8 @@ pub use process::{
 #[cfg(feature = "dev-sample")]
 pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
 pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, ViewFiles};
+pub use versions::{
+    Access, CacheError, CacheView, CatalogError, CatalogFault, DefaultError, DiscoveryError, Entry,
+    EntryFault, HeldEntry, LockedDefaults, Publication, Published, ReleaseCatalog, Removal,
+    Removed, Retirement, UserDefaults, Wanted, compare_versions, latest_stable, sort_published,
+};

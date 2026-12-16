@@ -17,10 +17,12 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 ## `winter-platform` modules
 
 - `lib.rs` is the facade. It re-exports each public item explicitly; it has no glob exports.
-- `capture.rs`, `cli.rs`, `process.rs`, `dispatch.rs`, `selection.rs`, `install.rs`, `legacy.rs`, `exec_image.rs` and
-  `sample.rs` are private modules. Only `sample.rs` is limited to the `dev-sample` feature.
+- The implementation modules are private. Only `sample.rs` is limited to the `dev-sample` feature.
 - `capture.rs` derives the XDG directories from an environment snapshot the caller passes in and renders the reply for
   an input that cannot be captured. It reads nothing from the process.
+- `versions.rs` owns release ordering and discovery, and the separate catalog, cache observation, retirement and user
+  defaults ports. Entry, removal and defaults guards encapsulate adapter-owned handles; publication distinguishes a
+  committed warning from a rejected write. These contracts have no host adapters or command routes yet.
 - `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
   version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement, the lock,

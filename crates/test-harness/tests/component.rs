@@ -15,6 +15,8 @@ use winter_platform::{
 
 #[path = "component/release_source.rs"]
 mod release_source;
+#[path = "component/versions.rs"]
+mod versions;
 
 const ID: CliIdentity = CliIdentity {
     version: "7.6.5-component",
