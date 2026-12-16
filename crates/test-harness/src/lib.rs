@@ -197,6 +197,12 @@ impl RuntimeFixture {
         ] {
             env.insert(OsString::from(key), self.path().join(name).into_os_string());
         }
+        // A launcher that links CoreFoundation, as the root loading of the release source does on
+        // macOS, adds this variable to its own environment at startup unless it is already
+        // there. Supplying it keeps the environment a test expects the one the program hands on.
+        if cfg!(target_os = "macos") {
+            env.insert("__CF_USER_TEXT_ENCODING".into(), "0x0:0x0:0x0".into());
+        }
         Invocation {
             executable: executable.into(),
             args: Vec::new(),
