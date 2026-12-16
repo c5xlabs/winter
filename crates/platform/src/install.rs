@@ -1,12 +1,16 @@
 //! Installing component releases: contracts, the version-cache and release-source ports, the
 //! rehearsal binding of one request to a fork, and the walk over the selected roles.
 
+mod cache;
+
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::dispatch::{DispatchEnv, DispatchError, Role, resolve};
+pub use cache::HostVersionCache;
+
 use crate::selection::{ConfigFiles, Version};
 
 /// One component release to install.

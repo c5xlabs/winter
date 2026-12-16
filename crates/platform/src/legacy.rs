@@ -15,9 +15,6 @@ mod bootstrap;
 mod uv;
 mod venv;
 
-#[cfg(test)]
-mod test_gate;
-
 use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -1466,7 +1463,7 @@ mod tests {
 
         #[test]
         fn a_refused_selection_changes_nothing_and_never_locates_the_synchronizer() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             type Case = (fn(&Path), fn(&LegacyError) -> bool);
             let cases: [Case; 3] = [
                 (
@@ -1497,7 +1494,7 @@ mod tests {
 
         #[test]
         fn an_init_index_that_names_no_init_argument_is_refused_before_any_effect() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let before = snapshot(&root);
             for index in [0, 1, usize::MAX] {
@@ -1519,7 +1516,7 @@ mod tests {
 
         #[test]
         fn a_stale_venv_is_synchronized_once_and_a_warm_one_never_locates() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             warm(&ws);
@@ -1531,7 +1528,7 @@ mod tests {
 
         #[test]
         fn the_stale_step_rereads_freshness_under_the_exclusive_lease() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             for warmed_meanwhile in [true, false] {
                 let (_tree, root) = host_workspace();
                 let ws = root.join("ws");
@@ -1578,7 +1575,7 @@ mod tests {
 
         #[test]
         fn contention_is_busy_without_touching_the_synchronizer() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             let Shared::Stale(reader) = destination(&ws).open().unwrap().shared().unwrap() else {
@@ -1604,7 +1601,7 @@ mod tests {
 
         #[test]
         fn a_failed_synchronization_leaves_no_stamp_and_releases_the_lease() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, ws) = outdated();
             let result = launch(ordinary(None), &ws, &mut FakeSync::new(fail));
             assert!(
@@ -1617,7 +1614,7 @@ mod tests {
 
         #[test]
         fn a_missing_synchronizer_leaves_the_stamp_as_it_was() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, ws) = outdated();
             let before = fs::read(stamp(&ws)).unwrap();
             let mut synchronizer = FakeSync::new(install);
@@ -1633,7 +1630,7 @@ mod tests {
 
         #[test]
         fn an_entry_point_that_was_never_installed_is_handed_over_to_fail_as_missing() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             for _ in 0..2 {
@@ -1652,7 +1649,7 @@ mod tests {
 
         #[test]
         fn bootstrap_writes_nothing_unless_the_venv_is_ready() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             fs::remove_dir_all(ws.join(".winter")).unwrap();
@@ -1678,7 +1675,7 @@ mod tests {
 
         #[test]
         fn a_failed_invalidation_never_runs_the_synchronizer() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, ws) = outdated();
             let venv = venv_of(&ws);
             let before = fs::read(stamp(&ws)).unwrap();
@@ -1700,7 +1697,7 @@ mod tests {
 
         #[test]
         fn a_failed_publication_produces_no_request_and_no_stamp() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, ws) = outdated();
             // A directory where the stamp goes cannot be renamed over.
             let mut synchronizer = FakeSync::new(|run, venv| {
@@ -1717,7 +1714,7 @@ mod tests {
 
         #[test]
         fn a_venv_that_is_not_warm_at_reacquisition_is_busy() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             // An input newer than the stamp about to be published.
@@ -1738,7 +1735,7 @@ mod tests {
 
         #[test]
         fn the_request_hands_over_to_the_venv_with_the_shared_lease_held() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             let implementation = root.join("impl");
@@ -1771,7 +1768,7 @@ mod tests {
 
         #[test]
         fn bootstrap_creates_an_empty_config_only_when_absent() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             for existing in [None, Some("kept = 1\n")] {
                 let (_tree, root) = host_workspace();
                 let ws = root.join("ws");
@@ -1797,7 +1794,7 @@ mod tests {
 
         #[test]
         fn a_failed_bootstrap_launch_deletes_nothing() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             write(&ws.join(CONFIG_FILE), "kept = 1\n");
@@ -1834,7 +1831,7 @@ mod tests {
 
         #[test]
         fn a_bootstrap_write_failure_is_a_setup_error() {
-            let _gate = super::super::test_gate::leasing();
+            let _gate = crate::test_gate::leasing();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             fs::remove_dir_all(ws.join(".winter")).unwrap();
@@ -1854,7 +1851,7 @@ chmod 700 "$UV_PROJECT_ENVIRONMENT/bin/winter""#;
 
         #[test]
         fn a_stub_uv_writes_only_its_source_lockfile_and_cache() {
-            let _gate = super::super::test_gate::spawning();
+            let _gate = crate::test_gate::spawning();
             let (_tree, root) = host_workspace();
             let ws = root.join("ws");
             let implementation = root.join("impl");
@@ -1929,7 +1926,7 @@ mkdir -p "$UV_CACHE_DIR" && echo cached > "$UV_CACHE_DIR/entry"
 
         #[test]
         fn host_setup_sends_both_synchronizer_streams_to_standard_error() {
-            let _gate = super::super::test_gate::spawning();
+            let _gate = crate::test_gate::spawning();
             let (_tree, root) = host_workspace();
             stub::write(
                 &root.join("bin"),

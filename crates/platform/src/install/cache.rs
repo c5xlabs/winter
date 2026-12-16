@@ -1,0 +1,1046 @@
+//! The host adapter of the version cache: judges an entry, fetches a release under a lock, unpacks
+//! it into staging and publishes it by one rename.
+
+use std::cell::Cell;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::thread;
+use std::time::Instant;
+
+use lzma_rust2::XzReader;
+use sha2::{Digest, Sha256};
+
+use super::{
+    InstallError, InstallOutcome, Limits, Release, ReleaseSource, SourceError, VersionCache,
+};
+use crate::dispatch::{Fault, HANDOFF, entry_dir, validate};
+use crate::selection::{ConfigFiles, read_table};
+
+/// The adapter of [`VersionCache`] over the host filesystem.
+///
+/// An entry is judged as dispatch would judge it and is never rewritten or removed once it is
+/// anything but absent. A release is fetched under `<target>.lock` into a staging directory that
+/// only a holder of that lock creates, and becomes an entry by one rename.
+pub struct HostVersionCache<'a> {
+    files: &'a dyn ConfigFiles,
+    limits: Limits,
+    durability: Box<dyn Durability + 'a>,
+}
+
+impl<'a> HostVersionCache<'a> {
+    /// A cache that judges entries through `files` and fetches within `limits`.
+    pub fn new(files: &'a dyn ConfigFiles, limits: Limits) -> Self {
+        Self::with_durability(files, limits, Box::new(HostDurability))
+    }
+
+    fn with_durability(
+        files: &'a dyn ConfigFiles,
+        limits: Limits,
+        durability: Box<dyn Durability + 'a>,
+    ) -> Self {
+        Self {
+            files,
+            limits,
+            durability,
+        }
+    }
+}
+
+/// The steps that make a staged tree durable and visible, apart so a test can fail each.
+trait Durability {
+    /// Flushes every file and directory under `dir`, `dir` included.
+    fn sync_tree(&self, dir: &Path) -> io::Result<()>;
+    /// Moves the staged entry to its final path by one rename.
+    fn publish(&self, staged: &Path, entry: &Path) -> io::Result<()>;
+    /// Flushes the directory that now holds the published entry.
+    fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+}
+
+struct HostDurability;
+
+impl Durability for HostDurability {
+    fn sync_tree(&self, dir: &Path) -> io::Result<()> {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if item.file_type()?.is_dir() {
+                self.sync_tree(&item.path())?;
+            } else {
+                File::open(item.path())?.sync_all()?;
+            }
+        }
+        File::open(dir)?.sync_all()
+    }
+
+    fn publish(&self, staged: &Path, entry: &Path) -> io::Result<()> {
+        fs::rename(staged, entry)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        File::open(dir)?.sync_all()
+    }
+}
+
+/// What judging an entry found.
+enum Judgement {
+    Absent,
+    Present,
+}
+
+/// Where one release lives and what it is called there.
+struct Place<'r> {
+    release: &'r Release,
+    /// The version directory.
+    root: PathBuf,
+    entry: PathBuf,
+    lock: PathBuf,
+}
+
+impl<'r> Place<'r> {
+    fn new(release: &'r Release, cache_home: &Path) -> Self {
+        let entry = entry_dir(cache_home, release.role, &release.version, release.target);
+        let root = entry
+            .parent()
+            .expect("an entry directory has a parent")
+            .to_owned();
+        let lock = root.join(format!("{}.lock", release.target));
+        Self {
+            release,
+            root,
+            entry,
+            lock,
+        }
+    }
+
+    fn cache_error(&self, path: &Path, cause: io::Error) -> InstallError {
+        InstallError::Cache {
+            release: self.release.clone(),
+            path: path.to_owned(),
+            cause,
+        }
+    }
+
+    fn unusable(&self, reason: impl Into<String>) -> InstallError {
+        InstallError::Unusable {
+            release: self.release.clone(),
+            reason: reason.into(),
+        }
+    }
+
+    fn staging_prefix(&self) -> String {
+        format!(".staging-{}-", self.release.target)
+    }
+
+    fn staging(&self) -> PathBuf {
+        self.root
+            .join(format!("{}{}", self.staging_prefix(), std::process::id()))
+    }
+}
+
+impl VersionCache for HostVersionCache<'_> {
+    fn install(
+        &self,
+        release: &Release,
+        cache_home: &Path,
+        source: &dyn ReleaseSource,
+    ) -> Result<InstallOutcome, InstallError> {
+        let place = Place::new(release, cache_home);
+        if let Judgement::Present = self.judge(&place)? {
+            sweep_if_free(&place);
+            return Ok(InstallOutcome::AlreadyPresent);
+        }
+        // Before any write, so an unknown version leaves nothing behind.
+        let sum = source
+            .checksum(release)
+            .map_err(|cause| source_failure(&place, cause))?;
+        fs::create_dir_all(&place.root).map_err(|error| place.cache_error(&place.root, error))?;
+        let lock = self.take_lock(&place)?;
+        let fetched = match self.judge(&place) {
+            Ok(Judgement::Present) => {
+                sweep(&place).ok();
+                Ok(InstallOutcome::AlreadyPresent)
+            }
+            Ok(Judgement::Absent) => self.fetch(&place, source, sum),
+            Err(error) => Err(error),
+        };
+        drop(lock);
+        fetched
+    }
+}
+
+impl HostVersionCache<'_> {
+    /// Judges the entry through the reads and validation dispatch uses.
+    fn judge(&self, place: &Place) -> Result<Judgement, InstallError> {
+        let entry = &place.entry;
+        match fs::symlink_metadata(entry) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Judgement::Absent),
+            Err(error) => return Err(place.cache_error(entry, error)),
+        }
+        let invalid = |reason: String| InstallError::InvalidEntry {
+            release: place.release.clone(),
+            dir: entry.clone(),
+            reason,
+        };
+        match fs::metadata(entry) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(invalid("not a directory".to_owned())),
+            Err(error) => return Err(invalid(error.to_string())),
+        }
+        let file = entry.join("component.toml");
+        let Some(manifest) = read_table(self.files, &file).map_err(invalid)? else {
+            return Err(invalid("component.toml is missing".to_owned()));
+        };
+        let release = place.release;
+        match validate(
+            &manifest,
+            release.role.name(),
+            release.version.as_str(),
+            release.target,
+        ) {
+            Ok(_) => Ok(Judgement::Present),
+            Err(Fault::Handoff(declared)) if declared > HANDOFF => {
+                Err(InstallError::NeedsNewerWinter {
+                    release: release.clone(),
+                    entry: Some(entry.clone()),
+                    declared,
+                    supported: HANDOFF,
+                })
+            }
+            Err(Fault::Handoff(declared)) => Err(invalid(format!(
+                "handoff {declared} is not supported; expected {HANDOFF}"
+            ))),
+            Err(Fault::Invalid(reason)) => Err(invalid(reason)),
+        }
+    }
+
+    /// Takes the exclusive lock, polling until `lock_wait` has passed.
+    fn take_lock(&self, place: &Place) -> Result<LockHeld, InstallError> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o644)
+            .open(&place.lock)
+            .map_err(|error| place.cache_error(&place.lock, error))?;
+        let started = Instant::now();
+        loop {
+            match try_flock(&file) {
+                Ok(true) => return Ok(LockHeld(file)),
+                Ok(false) => {}
+                Err(error) => return Err(place.cache_error(&place.lock, error)),
+            }
+            if started.elapsed() >= self.limits.lock_wait {
+                return Err(InstallError::LockTimeout {
+                    release: place.release.clone(),
+                    lock: place.lock.clone(),
+                });
+            }
+            thread::sleep(self.limits.lock_poll);
+        }
+    }
+
+    /// Fetches the release into staging and publishes it, holding the lock.
+    fn fetch(
+        &self,
+        place: &Place,
+        source: &dyn ReleaseSource,
+        sum: [u8; 32],
+    ) -> Result<InstallOutcome, InstallError> {
+        sweep(place).map_err(|(path, error)| place.cache_error(&path, error))?;
+        let staging = place.staging();
+        fs::create_dir(&staging).map_err(|error| place.cache_error(&staging, error))?;
+        let published = self.stage_and_publish(place, source, sum, &staging);
+        // The outcome is settled; leftovers are removed by the next sweep when this fails.
+        fs::remove_dir_all(&staging).ok();
+        published
+    }
+
+    fn stage_and_publish(
+        &self,
+        place: &Place,
+        source: &dyn ReleaseSource,
+        sum: [u8; 32],
+        staging: &Path,
+    ) -> Result<InstallOutcome, InstallError> {
+        let archive = staging.join("archive.tar.xz");
+        self.download(place, source, sum, &archive)?;
+        let staged = staging.join("entry");
+        self.extract(place, &archive, &staged)?;
+        fs::remove_file(&archive).map_err(|error| place.cache_error(&archive, error))?;
+        self.write_manifest(place, &staged)?;
+        self.durability
+            .sync_tree(&staged)
+            .map_err(|error| place.cache_error(&staged, error))?;
+        self.durability
+            .publish(&staged, &place.entry)
+            .map_err(|error| place.cache_error(&place.entry, error))?;
+        // Committed: nothing below rolls back or fails the install.
+        let sync_warning = self.durability.sync_dir(&place.root).err();
+        Ok(InstallOutcome::Fetched { sync_warning })
+    }
+
+    fn download(
+        &self,
+        place: &Place,
+        source: &dyn ReleaseSource,
+        sum: [u8; 32],
+        archive: &Path,
+    ) -> Result<(), InstallError> {
+        let file = File::create(archive).map_err(|error| place.cache_error(archive, error))?;
+        let mut sink = HashingSink {
+            file,
+            hash: Sha256::new(),
+            written: 0,
+            limit: self.limits.archive,
+            fault: None,
+        };
+        let result = source.download(place.release, &mut sink);
+        match sink.fault.take() {
+            Some(SinkFault::Over) => {
+                return Err(place.unusable(format!(
+                    "the archive is larger than {} bytes",
+                    self.limits.archive
+                )));
+            }
+            Some(SinkFault::Write(error)) => return Err(place.cache_error(archive, error)),
+            None => {}
+        }
+        let url = result.map_err(|cause| source_failure(place, cause))?;
+        sink.file
+            .flush()
+            .map_err(|error| place.cache_error(archive, error))?;
+        if sink.hash.finalize().as_slice() != sum {
+            return Err(InstallError::ChecksumMismatch {
+                release: place.release.clone(),
+                url,
+            });
+        }
+        Ok(())
+    }
+
+    /// Unpacks `archive` into `staged`, which is the entry's own tree.
+    fn extract(&self, place: &Place, archive: &Path, staged: &Path) -> Result<(), InstallError> {
+        let file = File::open(archive).map_err(|error| place.cache_error(archive, error))?;
+        let memory_kb = u32::try_from(self.limits.decoder_memory / 1024).unwrap_or(u32::MAX);
+        let exceeded = Rc::new(Cell::new(false));
+        let decoded = CountingReader {
+            inner: XzReader::new_mem_limit(file, false, memory_kb),
+            count: 0,
+            limit: self.limits.extracted,
+            exceeded: Rc::clone(&exceeded),
+        };
+        let unreadable = |error: io::Error| {
+            if exceeded.get() {
+                place.unusable(format!(
+                    "the archive unpacks to more than {} bytes",
+                    self.limits.extracted
+                ))
+            } else {
+                place.unusable(format!("the archive cannot be read: {error}"))
+            }
+        };
+        make_dir(staged).map_err(|error| place.cache_error(staged, error))?;
+        let root = format!(
+            "winter-{}-{}",
+            place.release.role.name(),
+            place.release.target
+        );
+        let mut tar = tar::Archive::new(decoded);
+        let entries = tar.entries().map_err(unreadable)?;
+        for item in entries {
+            let mut item = item.map_err(unreadable)?;
+            let path = item.path_bytes().into_owned();
+            let admitted = admit(item.header().entry_type(), &path, &root)
+                .map_err(|reason| place.unusable(reason))?;
+            let target = staged.join(&admitted.relative);
+            match admitted.kind {
+                Admitted::Directory => {
+                    make_dir(&target).map_err(|error| place.cache_error(&target, error))?;
+                }
+                Admitted::File => {
+                    let mode = item.header().mode().map_err(unreadable)?;
+                    let parent = target.parent().expect("a file is inside the entry");
+                    make_dir(parent).map_err(|error| place.cache_error(parent, error))?;
+                    match write_file(&target, mode, &mut item) {
+                        Ok(()) => {}
+                        Err(CopyError::Read(error)) => return Err(unreadable(error)),
+                        Err(CopyError::Write(error)) => {
+                            return Err(place.cache_error(&target, error));
+                        }
+                    }
+                }
+            }
+        }
+        // Reading to the end checks the stream's own integrity and counts what follows the
+        // last entry.
+        let mut rest = tar.into_inner();
+        io::copy(&mut rest, &mut io::sink()).map_err(unreadable)?;
+        Ok(())
+    }
+
+    /// Replaces the declaration with the manifest dispatch reads and checks the executable.
+    fn write_manifest(&self, place: &Place, staged: &Path) -> Result<(), InstallError> {
+        let declaration_path = staged.join("component.toml");
+        let declaration = match read_table(self.files, &declaration_path) {
+            Ok(Some(table)) => table,
+            Ok(None) => return Err(place.unusable("component.toml is missing")),
+            Err(reason) => {
+                return Err(place.unusable(format!("component.toml is unusable: {reason}")));
+            }
+        };
+        let (Some(handoff), Some(executable)) =
+            (declaration.get("handoff"), declaration.get("executable"))
+        else {
+            return Err(place.unusable("component.toml must declare `handoff` and `executable`"));
+        };
+        let release = place.release;
+        let (role, version) = (release.role.name(), release.version.as_str());
+        let mut manifest = toml::Table::new();
+        for (key, value) in [
+            ("role", role),
+            ("version", version),
+            ("target", release.target),
+        ] {
+            manifest.insert(key.to_owned(), toml::Value::String(value.to_owned()));
+        }
+        manifest.insert("handoff".to_owned(), handoff.clone());
+        manifest.insert("executable".to_owned(), executable.clone());
+        let relative = match validate(&manifest, role, version, release.target) {
+            Ok(relative) => relative,
+            Err(Fault::Handoff(declared)) if declared > HANDOFF => {
+                return Err(InstallError::NeedsNewerWinter {
+                    release: release.clone(),
+                    entry: None,
+                    declared,
+                    supported: HANDOFF,
+                });
+            }
+            Err(Fault::Handoff(declared)) => {
+                return Err(place.unusable(format!(
+                    "handoff {declared} is not supported; expected {HANDOFF}"
+                )));
+            }
+            Err(Fault::Invalid(reason)) => return Err(place.unusable(reason)),
+        };
+        let text = manifest_text(role, version, release.target, handoff, executable)
+            .ok_or_else(|| place.unusable("`handoff` and `executable` are not plain values"))?;
+        let temporary = staged.join("component.toml.tmp");
+        write_manifest_file(&temporary, &text)
+            .map_err(|error| place.cache_error(&temporary, error))?;
+        fs::rename(&temporary, &declaration_path)
+            .map_err(|error| place.cache_error(&declaration_path, error))?;
+
+        let executable = staged.join(&relative);
+        let meta = match fs::symlink_metadata(&executable) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(place.unusable(format!(
+                    "the executable {} is not in the archive",
+                    relative.display()
+                )));
+            }
+            Err(error) => return Err(place.cache_error(&executable, error)),
+        };
+        if !meta.is_file() || meta.permissions().mode() & 0o100 == 0 {
+            return Err(place.unusable(format!(
+                "the executable {} is not a regular file the owner can execute",
+                relative.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The manifest as TOML text, or `None` when `handoff` or `executable` is not the plain integer
+/// or string a manifest holds.
+fn manifest_text(
+    role: &str,
+    version: &str,
+    target: &str,
+    handoff: &toml::Value,
+    executable: &toml::Value,
+) -> Option<String> {
+    let (toml::Value::Integer(handoff), toml::Value::String(executable)) = (handoff, executable)
+    else {
+        return None;
+    };
+    Some(format!(
+        "role = {}\nversion = {}\ntarget = {}\nhandoff = {handoff}\nexecutable = {}\n",
+        toml_string(role),
+        toml_string(version),
+        toml_string(target),
+        toml_string(executable),
+    ))
+}
+
+/// `text` as a TOML basic string.
+fn toml_string(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            character if character.is_control() => {
+                quoted.push_str(&format!("\\u{:04X}", u32::from(character)));
+            }
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn write_manifest_file(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    file.sync_all()
+}
+
+/// A failure of the source, as the install reports it. An oversized archive is not a network
+/// fault.
+fn source_failure(place: &Place, cause: SourceError) -> InstallError {
+    if let SourceError::Network {
+        bound: Some(super::Bound::Size),
+        url,
+        ..
+    } = &cause
+    {
+        return place.unusable(format!("the archive at {url} is over the size limit"));
+    }
+    InstallError::Source {
+        release: place.release.clone(),
+        cause,
+    }
+}
+
+/// The exclusive lock; closing the descriptor releases it.
+struct LockHeld(
+    #[allow(dead_code, reason = "held for its descriptor, which closing releases")] File,
+);
+
+/// `flock(LOCK_EX | LOCK_NB)`: whether the lock was taken.
+fn try_flock(file: &File) -> io::Result<bool> {
+    loop {
+        // SAFETY: flock takes no pointers, and `file` is open.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EWOULDBLOCK) => return Ok(false),
+            Some(libc::EINTR) => {}
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Clears dead staging when the lock file is there and free at once. It never creates the lock
+/// file and never fails the install.
+fn sweep_if_free(place: &Place) {
+    let Ok(file) = OpenOptions::new().read(true).open(&place.lock) else {
+        return;
+    };
+    if matches!(try_flock(&file), Ok(true)) {
+        sweep(place).ok();
+    }
+}
+
+/// Removes every `.staging-<target>-<pid>` directory of the release. Only a lock holder creates
+/// one, so any found is dead.
+fn sweep(place: &Place) -> Result<(), (PathBuf, io::Error)> {
+    let prefix = place.staging_prefix();
+    let items = match fs::read_dir(&place.root) {
+        Ok(items) => items,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err((place.root.clone(), error)),
+    };
+    for item in items {
+        let item = item.map_err(|error| (place.root.clone(), error))?;
+        let name = item.file_name();
+        let is_staging = name
+            .as_bytes()
+            .strip_prefix(prefix.as_bytes())
+            .is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit));
+        if !is_staging {
+            continue;
+        }
+        let path = item.path();
+        let removed = match item.file_type() {
+            Ok(kind) if kind.is_dir() => fs::remove_dir_all(&path),
+            Ok(_) => fs::remove_file(&path),
+            Err(error) => Err(error),
+        };
+        removed.map_err(|error| (path, error))?;
+    }
+    Ok(())
+}
+
+/// Writes what a source streams, hashing it and refusing more than `limit` bytes.
+struct HashingSink {
+    file: File,
+    hash: Sha256,
+    written: u64,
+    limit: u64,
+    fault: Option<SinkFault>,
+}
+
+enum SinkFault {
+    Over,
+    Write(io::Error),
+}
+
+impl Write for HashingSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let total = self.written.saturating_add(buf.len() as u64);
+        if total > self.limit {
+            self.fault = Some(SinkFault::Over);
+            return Err(io::Error::other("the archive is over the size limit"));
+        }
+        match self.file.write(buf) {
+            Ok(count) => {
+                self.hash.update(&buf[..count]);
+                self.written += count as u64;
+                Ok(count)
+            }
+            Err(error) => {
+                self.fault = Some(SinkFault::Write(io::Error::new(
+                    error.kind(),
+                    error.to_string(),
+                )));
+                Err(error)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Counts what the decoder yields and refuses more than `limit` bytes.
+struct CountingReader<R> {
+    inner: R,
+    count: u64,
+    limit: u64,
+    exceeded: Rc<Cell<bool>>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.count += count as u64;
+        if self.count > self.limit {
+            self.exceeded.set(true);
+            return Err(io::Error::other("the archive unpacks past its size limit"));
+        }
+        Ok(count)
+    }
+}
+
+/// What an archive entry becomes.
+#[derive(Debug, PartialEq, Eq)]
+enum Admitted {
+    File,
+    Directory,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Admission {
+    kind: Admitted,
+    /// The path inside the entry; empty for the entry itself.
+    relative: PathBuf,
+}
+
+/// Decides whether an archive entry may be unpacked, and where. Only regular files and
+/// directories under the one top-level directory `root` are admitted.
+fn admit(kind: tar::EntryType, path: &[u8], root: &str) -> Result<Admission, String> {
+    let kind = match kind {
+        tar::EntryType::Regular => Admitted::File,
+        tar::EntryType::Directory => Admitted::Directory,
+        other => {
+            return Err(format!(
+                "the archive holds {} {:?}, which is neither a file nor a directory",
+                kind_name(other),
+                String::from_utf8_lossy(path)
+            ));
+        }
+    };
+    let relative = confine(path, root)?;
+    if kind == Admitted::File && relative.as_os_str().is_empty() {
+        return Err(format!("the archive's top-level entry {root} is a file"));
+    }
+    Ok(Admission { kind, relative })
+}
+
+fn kind_name(kind: tar::EntryType) -> &'static str {
+    match kind {
+        tar::EntryType::Symlink => "a symbolic link",
+        tar::EntryType::Link => "a hard link",
+        tar::EntryType::Char => "a character device",
+        tar::EntryType::Block => "a block device",
+        tar::EntryType::Fifo => "a fifo",
+        _ => "an entry of an unsupported kind",
+    }
+}
+
+/// `path` relative to the top-level directory `root`, or why it lies outside it.
+fn confine(path: &[u8], root: &str) -> Result<PathBuf, String> {
+    let outside = || {
+        format!(
+            "the archive path {:?} is not inside {root}/",
+            String::from_utf8_lossy(path)
+        )
+    };
+    let mut components = Path::new(OsStr::from_bytes(path)).components();
+    if components.next() != Some(Component::Normal(OsStr::new(root))) {
+        return Err(outside());
+    }
+    let mut relative = PathBuf::new();
+    for component in components {
+        match component {
+            Component::Normal(part) => relative.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(outside());
+            }
+        }
+    }
+    Ok(relative)
+}
+
+/// An unpacked file's mode: setuid, setgid, sticky and group and world write are cleared.
+fn masked(mode: u32) -> u32 {
+    mode & 0o755
+}
+
+/// Creates `dir` and any missing ancestor below the staged tree with mode `0o755`.
+fn make_dir(dir: &Path) -> io::Result<()> {
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                make_dir(parent)?;
+            }
+            fs::create_dir(dir)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
+}
+
+enum CopyError {
+    Read(io::Error),
+    Write(io::Error),
+}
+
+/// Writes a new file at `path` with the masked `mode` and the bytes of `from`, applying no
+/// owner, time or extended attribute.
+fn write_file(path: &Path, mode: u32, from: &mut dyn Read) -> Result<(), CopyError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(CopyError::Write)?;
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        let count = from.read(&mut buffer).map_err(CopyError::Read)?;
+        if count == 0 {
+            break;
+        }
+        file.write_all(&buffer[..count]).map_err(CopyError::Write)?;
+    }
+    file.set_permissions(fs::Permissions::from_mode(masked(mode)))
+        .map_err(CopyError::Write)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    use lzma_rust2::{XzOptions, XzWriter};
+
+    use super::*;
+    use crate::dispatch::Role;
+    use crate::selection::{HostFiles, Version};
+    use crate::test_gate::leasing;
+
+    const TARGET: &str = "test-target";
+
+    /// Fails the named steps and otherwise behaves as the host does.
+    #[derive(Default)]
+    struct Failing {
+        sync_tree: bool,
+        publish: bool,
+        sync_dir: bool,
+        steps: RefCell<Vec<&'static str>>,
+    }
+
+    impl Durability for &Failing {
+        fn sync_tree(&self, dir: &Path) -> io::Result<()> {
+            self.steps.borrow_mut().push("sync_tree");
+            if self.sync_tree {
+                return Err(io::Error::other("staged sync failed"));
+            }
+            HostDurability.sync_tree(dir)
+        }
+
+        fn publish(&self, staged: &Path, entry: &Path) -> io::Result<()> {
+            self.steps.borrow_mut().push("publish");
+            if self.publish {
+                return Err(io::Error::other("rename failed"));
+            }
+            HostDurability.publish(staged, entry)
+        }
+
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.steps.borrow_mut().push("sync_dir");
+            if self.sync_dir {
+                return Err(io::Error::other("parent sync failed"));
+            }
+            HostDurability.sync_dir(dir)
+        }
+    }
+
+    /// A release archive: the top-level directory, an executable and the declaration.
+    fn archive() -> Vec<u8> {
+        let root = format!("winter-hub-{TARGET}");
+        let mut tar =
+            tar::Builder::new(XzWriter::new(Vec::new(), XzOptions::with_preset(0)).unwrap());
+        let mut add = |path: &str, kind: tar::EntryType, mode: u32, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_path(path).unwrap();
+            header.set_entry_type(kind);
+            header.set_mode(mode);
+            header.set_size(data.len() as u64);
+            header.set_cksum();
+            tar.append(&header, data).unwrap();
+        };
+        add(&format!("{root}/"), tar::EntryType::Directory, 0o755, b"");
+        add(
+            &format!("{root}/winter-hub"),
+            tar::EntryType::Regular,
+            0o755,
+            b"bin",
+        );
+        add(
+            &format!("{root}/component.toml"),
+            tar::EntryType::Regular,
+            0o644,
+            b"handoff = 1\nexecutable = \"winter-hub\"\n",
+        );
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    struct Source {
+        bytes: Vec<u8>,
+        calls: RefCell<u32>,
+    }
+
+    impl ReleaseSource for Source {
+        fn checksum(&self, _: &Release) -> Result<[u8; 32], SourceError> {
+            *self.calls.borrow_mut() += 1;
+            Ok(Sha256::digest(&self.bytes).into())
+        }
+
+        fn download(&self, _: &Release, into: &mut dyn Write) -> Result<String, SourceError> {
+            *self.calls.borrow_mut() += 1;
+            into.write_all(&self.bytes).unwrap();
+            Ok("https://example.invalid/a".to_owned())
+        }
+    }
+
+    fn release() -> Release {
+        Release {
+            role: Role::Hub,
+            version: Version::parse("1.2.3").unwrap(),
+            target: TARGET,
+        }
+    }
+
+    fn install(
+        home: &Path,
+        failing: &Failing,
+        source: &Source,
+    ) -> Result<InstallOutcome, InstallError> {
+        HostVersionCache::with_durability(&HostFiles, Limits::DEFAULT, Box::new(failing)).install(
+            &release(),
+            home,
+            source,
+        )
+    }
+
+    fn versions_dir(home: &Path) -> PathBuf {
+        home.join("winter/versions/hub/1.2.3")
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn source() -> Source {
+        Source {
+            bytes: archive(),
+            calls: RefCell::new(0),
+        }
+    }
+
+    #[test]
+    fn a_staged_sync_or_rename_failure_publishes_nothing_and_leaves_no_staging() {
+        let _gate = leasing();
+        for failing in [
+            Failing {
+                sync_tree: true,
+                ..Failing::default()
+            },
+            Failing {
+                publish: true,
+                ..Failing::default()
+            },
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let error = install(home.path(), &failing, &source()).unwrap_err();
+            assert!(matches!(error, InstallError::Cache { .. }), "{error:?}");
+            assert_eq!(
+                listing(&versions_dir(home.path())),
+                [format!("{TARGET}.lock")]
+            );
+            // Nothing past the failed step ran.
+            assert!(!failing.steps.borrow().contains(&"sync_dir"));
+        }
+    }
+
+    #[test]
+    fn a_parent_sync_failure_commits_with_a_warning_and_a_retry_is_present() {
+        let _gate = leasing();
+        let home = tempfile::tempdir().unwrap();
+        let failing = Failing {
+            sync_dir: true,
+            ..Failing::default()
+        };
+        let first = source();
+        let outcome = install(home.path(), &failing, &first).unwrap();
+        let InstallOutcome::Fetched { sync_warning } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(sync_warning.unwrap().to_string(), "parent sync failed");
+        let manifest = fs::read_to_string(
+            versions_dir(home.path())
+                .join(TARGET)
+                .join("component.toml"),
+        )
+        .unwrap();
+        let table = manifest.parse::<toml::Table>().unwrap();
+        assert!(crate::dispatch::validate(&table, "hub", "1.2.3", TARGET).is_ok());
+        assert_eq!(
+            listing(&versions_dir(home.path())),
+            [TARGET.to_owned(), format!("{TARGET}.lock")]
+        );
+
+        let retry = source();
+        let outcome = install(home.path(), &Failing::default(), &retry).unwrap();
+        assert!(matches!(outcome, InstallOutcome::AlreadyPresent));
+        assert_eq!(*retry.calls.borrow(), 0);
+    }
+
+    fn header(kind: tar::EntryType, path: &[u8]) -> tar::Header {
+        let mut header = tar::Header::new_gnu();
+        // Raw names admit absolute paths and parent components, which `set_path` refuses.
+        header.as_mut_bytes()[..path.len()].copy_from_slice(path);
+        header.set_entry_type(kind);
+        header.set_cksum();
+        header
+    }
+
+    fn admitted(kind: tar::EntryType, path: &str) -> Result<Admission, String> {
+        let header = header(kind, path.as_bytes());
+        admit(header.entry_type(), &header.path_bytes(), "winter-hub-t")
+    }
+
+    #[test]
+    fn confinement_admits_only_files_and_directories_under_the_one_top_level_directory() {
+        use tar::EntryType as T;
+        let file = |relative: &str| Admission {
+            kind: Admitted::File,
+            relative: relative.into(),
+        };
+        assert_eq!(
+            admitted(T::Directory, "winter-hub-t/").unwrap(),
+            Admission {
+                kind: Admitted::Directory,
+                relative: PathBuf::new()
+            }
+        );
+        assert_eq!(
+            admitted(T::Regular, "winter-hub-t/a/b").unwrap(),
+            file("a/b")
+        );
+        assert_eq!(admitted(T::Regular, "winter-hub-t/./a").unwrap(), file("a"));
+        for (kind, path) in [
+            (T::Regular, "/winter-hub-t/a"),
+            (T::Regular, "/outside"),
+            (T::Regular, "winter-hub-t/../outside"),
+            (T::Regular, "winter-hub-t/a/../../outside"),
+            (T::Regular, "other/a"),
+            (T::Regular, "winter-hub-t-other/a"),
+            (T::Regular, "winter-hub-t"),
+            (T::Symlink, "winter-hub-t/link"),
+            (T::Link, "winter-hub-t/link"),
+            (T::Char, "winter-hub-t/device"),
+            (T::Block, "winter-hub-t/device"),
+            (T::Fifo, "winter-hub-t/fifo"),
+        ] {
+            assert!(admitted(kind, path).is_err(), "{kind:?} {path}");
+        }
+    }
+
+    #[test]
+    fn modes_lose_setuid_setgid_sticky_and_group_and_world_write() {
+        for (mode, expected) in [
+            (0o7777, 0o755),
+            (0o4755, 0o755),
+            (0o2755, 0o755),
+            (0o1755, 0o755),
+            (0o666, 0o644),
+            (0o775, 0o755),
+            (0o700, 0o700),
+            (0o655, 0o655 & 0o755),
+            (0o644, 0o644),
+        ] {
+            assert_eq!(masked(mode), expected, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_value_round_trips_through_toml() {
+        for text in ["winter-hub", "a\"b\\c", "tab\t\u{7f}é"] {
+            let value = toml::Value::String(text.to_owned());
+            let written =
+                manifest_text("hub", "1.2.3", TARGET, &toml::Value::Integer(1), &value).unwrap();
+            let table = written.parse::<toml::Table>().unwrap();
+            assert_eq!(table["executable"], value);
+            assert_eq!(table["handoff"].as_integer(), Some(1));
+        }
+    }
+}

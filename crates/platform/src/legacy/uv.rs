@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn the_child_sees_the_exact_native_argv_directory_and_environment() {
-        let _gate = super::super::test_gate::spawning();
+        let _gate = crate::test_gate::spawning();
         let scratch = Scratch::new();
         let executable = stub::write(
             &scratch.root.join("bin"),
@@ -368,7 +368,7 @@ env > "$OUT/env""#,
 
     #[test]
     fn both_output_streams_land_in_the_passed_descriptor() {
-        let _gate = super::super::test_gate::spawning();
+        let _gate = crate::test_gate::spawning();
         let (result, log) = Scratch::new().sync(
             &mut UvSynchronizer::default(),
             "echo to-stdout\necho to-stderr >&2",
@@ -379,7 +379,7 @@ env > "$OUT/env""#,
 
     #[test]
     fn a_failed_child_comes_back_with_its_exact_status() {
-        let _gate = super::super::test_gate::spawning();
+        let _gate = crate::test_gate::spawning();
         let mut adapter = UvSynchronizer::default();
         let status = status_of(Scratch::new().sync(&mut adapter, "exit 3").0);
         assert_eq!(status.code(), Some(3));
@@ -389,7 +389,7 @@ env > "$OUT/env""#,
 
     #[test]
     fn a_file_the_kernel_cannot_run_is_never_handed_to_a_shell() {
-        let _gate = super::super::test_gate::spawning();
+        let _gate = crate::test_gate::spawning();
         let scratch = Scratch::new();
         let executable = scratch.root.join("uv");
         let marker = scratch.root.join("ran");
@@ -412,7 +412,7 @@ env > "$OUT/env""#,
 
     #[test]
     fn lookup_takes_the_first_executable_file_in_an_absolute_entry() {
-        let _gate = super::super::test_gate::spawning();
+        let _gate = crate::test_gate::spawning();
         let scratch = Scratch::new();
         let plain = scratch.root.join("plain");
         fs::create_dir(&plain).unwrap();
@@ -592,7 +592,7 @@ while [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done"#;
     }
 
     fn run_in_child(case: &str) {
-        let _gate = super::super::test_gate::spawning();
+        let _gate = crate::test_gate::spawning();
         let scratch = Scratch::new();
         let log = scratch.root.join("child-log");
         let output = File::create(&log).unwrap();

@@ -4,9 +4,10 @@
 //!
 //! The platform's effects are [`UnixProcess`] process replacement, [`terminate_by_signal`], the
 //! [`HostFiles`] adapter, which reads configuration files, component manifests and legacy
-//! sources, and three private legacy adapters: the venv adapter, which holds the lease and sync
-//! stamp of the legacy CLI's environment, the uv synchronizer, and the bootstrap write of an
-//! absent workspace configuration. [`HostLegacySetup`] composes the legacy ones. Everything else
+//! sources, [`HostVersionCache`], which fetches, unpacks and publishes cached component releases,
+//! and three private legacy adapters: the venv adapter, which holds the lease and sync stamp of
+//! the legacy CLI's environment, the uv synchronizer, and the bootstrap write of an absent
+//! workspace configuration. [`HostLegacySetup`] composes the legacy ones. Everything else
 //! performs no I/O and reads nothing from the process: callers pass argument vectors, an
 //! executable identity and captured inputs. [`classify`] routes a command line to a [`Route`],
 //! whose foundation [`Request`] is answered with a [`Reply`]. [`xdg_homes`] derives the
@@ -15,8 +16,8 @@
 //! over closed the standard streams the executable inherited closed.
 //!
 //! [`run_install`] installs a named or every selected release through the [`VersionCache`] and
-//! [`ReleaseSource`] ports, which have no host adapter; [`ReleaseFork`] binds one named request
-//! to the repository it is rehearsed from.
+//! [`ReleaseSource`] ports, and [`HostVersionCache`] is the host adapter of the first;
+//! [`ReleaseFork`] binds one named request to the repository it is rehearsed from.
 //!
 //! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
 //! ports, [`resolve`], [`prepare`], [`run_dispatch`], [`dispatch_failure_reply`],
@@ -26,7 +27,7 @@
 //! ```
 //! use winter_platform::{
 //!     Bound, CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
-//!     HostFiles, HostLegacySetup, InstallError, InstallFailure, InstallOutcome, InstallReport,
+//!     HostFiles, HostLegacySetup, HostVersionCache, InstallError, InstallFailure, InstallOutcome, InstallReport,
 //!     InstallRequest, InstallScope, InvalidReleaseRepo, LegacyEnv, LegacyError, LegacyRequest,
 //!     LegacySetup, Limits, Process, Release, ReleaseFork, ReleaseSource, Role, RoleResult,
 //!     Selection, SelectionSource, SourceError, UnixProcess, Version, VersionCache, VersionError,
@@ -50,6 +51,8 @@ mod process;
 #[cfg(feature = "dev-sample")]
 mod sample;
 mod selection;
+#[cfg(test)]
+mod test_gate;
 
 pub use capture::{CaptureError, XdgHomes, capture_failure_reply, xdg_homes};
 #[cfg(feature = "dev-sample")]
@@ -63,9 +66,9 @@ pub use dispatch::{
     resolve, run_dispatch,
 };
 pub use install::{
-    Bound, InstallError, InstallFailure, InstallOutcome, InstallReport, InstallRequest,
-    InstallScope, InvalidReleaseRepo, Limits, Release, ReleaseFork, ReleaseSource, RoleResult,
-    SourceError, VersionCache, run_install,
+    Bound, HostVersionCache, InstallError, InstallFailure, InstallOutcome, InstallReport,
+    InstallRequest, InstallScope, InvalidReleaseRepo, Limits, Release, ReleaseFork, ReleaseSource,
+    RoleResult, SourceError, VersionCache, run_install,
 };
 pub use legacy::{HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, run_legacy};
 pub use process::{

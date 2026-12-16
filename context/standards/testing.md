@@ -12,6 +12,8 @@ process fixtures, see `winter-context:/standards/testing/process-fixtures.md`.
 - Shared fixtures live in the `winter-test-harness` library and are never copied between suites.
 - Overlapping or held launches use the harness's `start` handle, and a venv lease is held only by a launched process: a
   lock taken in the test process is copied into other tests' forks.
+- The component suite's gate keeps a test that takes a lock in the test process, the version-cache tests, apart from a
+  test that spawns, the lock holder and `legacy_launch`. The platform's unit tests share one gate in `test_gate.rs`.
 - Production code never depends on the harness.
 - Focus a run with `--filter TEXT`, for example `cargo dev test service --configuration development --filter
   executable_help_and_version`. `TEXT` matches any test whose path contains it, in every package the tier runs. A filter
@@ -22,16 +24,17 @@ process fixtures, see `winter-context:/standards/testing/process-fixtures.md`.
 A dispatch test never runs an installed `winter`, the Python workspace CLI, a released component or a real `uv`, and
 never reads a selection, pin or cache outside its own fixture tree. Stand-ins take their place:
 
-| Stands in for                     | Fixture                                                                                              |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| The host directories of a launch  | `RuntimeFixture::invocation`: `cwd`, `HOME`, the XDG directories, `TMPDIR` and `PATH` in one tree    |
-| A cached component release        | `write_cached_component`, with a `StandIn`                                                           |
-| A legacy workspace or source tree | `write_legacy_source` and `enable_legacy`                                                            |
-| Release archives and checksums    | `build_fixture_archive`, `FixtureArchive` and `ArchiveVariant`                                       |
-| Release HTTP and HTTPS source     | `FixtureReleaseSource`, `SourceResponse`, `Hold`, `RecordedRequest` and `FIXTURE_CA`                 |
-| CONNECT proxy                     | `FixtureConnectProxy`, confined to configured loopback upstreams                                     |
-| `uv`                              | `write_stub_uv` (a script ending as `UvEnd` says) or `write_linked_uv` (the process fixture)         |
-| The launched component or Python  | `winter-process-fixture` linked under the program's name, steered by `Control`, reporting a `Record` |
+| Stands in for                     | Fixture                                                                                                                                                             |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The host directories of a launch  | `RuntimeFixture::invocation`: `cwd`, `HOME`, the XDG directories, `TMPDIR` and `PATH` in one tree                                                                   |
+| A cached component release        | `write_cached_component`, with a `StandIn`                                                                                                                          |
+| A legacy workspace or source tree | `write_legacy_source` and `enable_legacy`                                                                                                                           |
+| Release archives and checksums    | `build_fixture_archive`, `FixtureArchive` and `ArchiveVariant`                                                                                                      |
+| A lock held by another install    | `version_cache::lock_holder_child`, the component test binary re-executed through `start`, ready on stdout, released by a gate file and bounded by its own deadline |
+| Release HTTP and HTTPS source     | `FixtureReleaseSource`, `SourceResponse`, `Hold`, `RecordedRequest` and `FIXTURE_CA`                                                                                |
+| CONNECT proxy                     | `FixtureConnectProxy`, confined to configured loopback upstreams                                                                                                    |
+| `uv`                              | `write_stub_uv` (a script ending as `UvEnd` says) or `write_linked_uv` (the process fixture)                                                                        |
+| The launched component or Python  | `winter-process-fixture` linked under the program's name, steered by `Control`, reporting a `Record`                                                                |
 
 - Call `assert_no_ancestor_selection` on a fixture tree before dispatching from it; the service suite's `isolated()`
   does. It fails when a `.winterrc` or `.winter/config.toml` above the tree would be read.
@@ -53,12 +56,14 @@ The dispatch cases by subject, each focused by running its tier with its filter,
 | The argument and environment image of an `execve`                                    | Unit                     | `exec_image.rs`                                                    | `exec_image::tests::`                    | Both          |
 | `UnixProcess` refusing a request before any effect, and the working directory        | Unit                     | `process.rs`                                                       | `process::tests::`                       | Both          |
 | Install contract: rehearsal binding, default limits, error causes                    | Unit                     | `install.rs`                                                       | `install::tests::`                       | Both          |
+| Version-cache durability seam, mode masking and path confinement                     | Unit                     | `install/cache.rs`                                                 | `install::cache::tests::`                | Both          |
 | Legacy selection and the order of setup effects                                      | Unit                     | `legacy.rs`, `tests` and `tests::preparation`                      | `legacy::tests::`                        | Both          |
 | Venv freshness, stamp and lease states                                               | Unit                     | `legacy/venv.rs`                                                   | `legacy::venv::`                         | Both          |
 | Synchronizer lookup, signal forwarding and reaping                                   | Unit                     | `legacy/uv.rs`                                                     | `legacy::uv::`                           | Both          |
 | Version selection across pin, `.winterrc` and user default                           | Component                | `component.rs`, `selection`                                        | `selection::`                            | Both          |
 | Cached release, manifest faults, no fallback and no write                            | Component                | `component.rs`, `dispatch`                                         | `dispatch::`                             | Both          |
 | Install selection walk and the named form                                            | Component                | `component.rs`, `install`                                          | `install::`                              | Both          |
+| The version-cache adapter against a fixture `ReleaseSource`, in a temporary tree     | Component                | `component.rs`, `version_cache`                                    | `version_cache::`                        | Both          |
 | Legacy setup through `HostLegacySetup` to the process port                           | Component                | `component.rs`, `legacy_launch`                                    | `legacy_launch::`                        | Both          |
 | XDG derivation and capture failures                                                  | Component                | `component.rs`, `capture`                                          | `capture::`                              | Both          |
 | The built launcher on each route, closed streams, timeouts, a signalled synchronizer | Service                  | `tests/service/dispatch.rs`                                        | `dispatch::`                             | Both          |

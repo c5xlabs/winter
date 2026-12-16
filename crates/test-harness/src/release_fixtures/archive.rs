@@ -23,6 +23,8 @@ pub enum ArchiveVariant {
     MissingExecutable,
     Mode0644,
     Mode0655,
+    Mode0700,
+    HandoffZero,
     DownloadedOver(usize),
     ExtractedOver(usize),
     DictionarySize(u32),
@@ -63,6 +65,7 @@ pub fn build_fixture_archive(
         let mode = match variant {
             ArchiveVariant::Mode0644 => 0o644,
             ArchiveVariant::Mode0655 => 0o655,
+            ArchiveVariant::Mode0700 => 0o700,
             _ => 0o755,
         };
         if !matches!(variant, ArchiveVariant::MissingExecutable) {
@@ -105,6 +108,9 @@ pub fn build_fixture_archive(
         if !matches!(variant, ArchiveVariant::MissingDeclaration) {
             let declaration = match variant {
                 ArchiveVariant::MalformedDeclaration => "not = [valid".to_string(),
+                ArchiveVariant::HandoffZero => {
+                    format!("handoff = 0\nexecutable = \"{executable}\"\n")
+                }
                 ArchiveVariant::UnsupportedHandoff => {
                     format!("handoff = 2\nexecutable = \"{executable}\"\n")
                 }
@@ -395,7 +401,19 @@ mod tests {
                 .iter()
                 .any(|e| e.0.ends_with("/winter-hub"))
         );
-        for (v, mode) in [(V::Mode0644, 0o644), (V::Mode0655, 0o655)] {
+        assert_eq!(
+            entries(V::HandoffZero)
+                .iter()
+                .find(|e| e.0.ends_with("component.toml"))
+                .unwrap()
+                .3,
+            b"handoff = 0\nexecutable = \"winter-hub\"\n"
+        );
+        for (v, mode) in [
+            (V::Mode0644, 0o644),
+            (V::Mode0655, 0o655),
+            (V::Mode0700, 0o700),
+        ] {
             assert_eq!(entries(v)[1].2, mode);
         }
     }
