@@ -44,19 +44,33 @@ impl Installer {
         );
     }
 
-    fn run(&self, arguments: &[&str]) -> Observation {
+    fn run(&self, arguments: &[&str], overrides: &[(&str, &str)]) -> Observation {
         let mut call = self.fixture.invocation(&self.input.cli);
         call.args = args(arguments);
         for base in ["WINTER_RELEASE_DOWNLOAD_URL", "WINTER_RELEASE_API_URL"] {
             call.env
                 .insert(base.into(), self.source.http_base.clone().into());
         }
+        for (name, value) in overrides {
+            call.env.insert((*name).into(), (*value).into());
+        }
         invoke(call).unwrap()
     }
 
     /// Runs the launcher and checks its whole stdout and exit code; returns its stderr.
     fn expect(&self, arguments: &[&str], code: i32, stdout: &str) -> String {
-        let result = self.run(arguments);
+        self.expect_with(&[], arguments, code, stdout)
+    }
+
+    /// [`expect`](Self::expect) with `overrides` added to the launcher's environment.
+    fn expect_with(
+        &self,
+        overrides: &[(&str, &str)],
+        arguments: &[&str],
+        code: i32,
+        stdout: &str,
+    ) -> String {
+        let result = self.run(arguments, overrides);
         let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
         assert_eq!(
             result.termination,
@@ -105,6 +119,24 @@ fn a_named_release_is_fetched_once_and_then_dispatched() {
 
     installer.write("cwd/.winterrc", "[versions]\nworkspace = \"0.1.0-rc.1\"\n");
     installer.expect(&["workspace", "hello"], 0, "stand-in workspace hello\n");
+}
+
+#[test]
+fn a_rehearsed_release_is_fetched_from_the_fork() {
+    let installer = Installer::new();
+    installer.publish("example/workspace-fork", "1.0.0", "winter-workspace");
+
+    let stderr = installer.expect_with(
+        &[("WINTER_WORKSPACE_RELEASE_REPO", "example/workspace-fork")],
+        &["install", "workspace", "1.0.0"],
+        0,
+        "workspace 1.0.0 fetched\n",
+    );
+
+    assert!(
+        stderr.starts_with("winter: workspace rehearsal from example/workspace-fork; "),
+        "{stderr}"
+    );
 }
 
 #[test]

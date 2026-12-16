@@ -13,8 +13,9 @@
 //! executable identity and captured inputs. [`classify`] routes a command line to a [`Route`],
 //! whose foundation [`Request`] is answered with a [`Reply`]. [`xdg_homes`] derives the
 //! directories dispatch and install read from a captured environment, and
-//! [`capture_failure_reply`] and [`install_capture_failure_reply`] render a [`CaptureError`]. [`note_closed_standard_streams`], run at load, lets a replacement hand
-//! over closed the standard streams the executable inherited closed.
+//! [`capture_failure_reply`] and [`install_capture_failure_reply`] render a [`CaptureError`].
+//! [`note_closed_standard_streams`], run at load, lets a replacement hand over closed the standard
+//! streams the executable inherited closed.
 //!
 //! [`run_install`] installs a named or every selected release through the [`VersionCache`] and
 //! [`ReleaseSource`] ports, and [`HostVersionCache`] and [`GitHubReleases`] are their host

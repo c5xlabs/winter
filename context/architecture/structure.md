@@ -116,9 +116,9 @@ snapshot.
   but absent is never rewritten or removed. The adapter reads an existing entry only through `ConfigFiles`, as dispatch
   does, and never runs a component.
 
-No dispatch route writes a `.winterrc`, a cached release or a user default. The one file the launcher creates that
-selection also reads is `init`'s empty `.winter/config.toml`. For the paths a run of the checkout CLI touches, see
-[the route table](../tooling/development.md#checkout-cli).
+No route writes a `.winterrc` or a user default, and no modern or legacy route writes a cached release. The one file the
+launcher creates that selection also reads is `init`'s empty `.winter/config.toml`. For the paths a run of the checkout
+CLI touches, see [the route table](../tooling/development.md#checkout-cli).
 
 ## Errors and replies
 

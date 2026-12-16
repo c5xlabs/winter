@@ -905,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn install_route_capture_failures_exit_126_and_reach_no_adapter() {
+    fn install_route_capture_failures_exit_126_before_any_cache_call() {
         for args in [&["install"][..], &["install", "hub", "2.0.0"]] {
             let scenario = Scenario {
                 env: vec![],
