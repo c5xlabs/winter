@@ -355,6 +355,7 @@ impl Running {
         let number = match signal {
             TestSignal::Interrupt => libc::SIGINT,
             TestSignal::Terminate => libc::SIGTERM,
+            TestSignal::Kill => libc::SIGKILL,
         };
         let sent = self.group.id().and_then(|pid| {
             // SAFETY: kill takes no pointers, and the positive PID is the unreaped child's.

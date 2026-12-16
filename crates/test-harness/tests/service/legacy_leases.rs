@@ -406,6 +406,7 @@ fn the_shared_lease_lasts_as_long_as_python() {
                 let number = match signal {
                     TestSignal::Interrupt => libc::SIGINT,
                     TestSignal::Terminate => libc::SIGTERM,
+                    TestSignal::Kill => libc::SIGKILL,
                 };
                 (held.running.finish().unwrap(), Termination::Signal(number))
             }

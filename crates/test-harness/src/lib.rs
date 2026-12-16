@@ -108,6 +108,7 @@ pub enum Termination {
 pub enum TestSignal {
     Interrupt,
     Terminate,
+    Kill,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyStream {
@@ -419,6 +420,7 @@ mod tests {
         for (signal, expected) in [
             (TestSignal::Interrupt, libc::SIGINT),
             (TestSignal::Terminate, libc::SIGTERM),
+            (TestSignal::Kill, libc::SIGKILL),
         ] {
             let (_fixture, mut call) = shell("printf ready; exec /bin/sleep 10");
             call.completion = Completion::SignalAfterStdout {
