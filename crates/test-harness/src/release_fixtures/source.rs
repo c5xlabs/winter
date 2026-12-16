@@ -540,14 +540,14 @@ fn respond(stream: &mut (impl Read + Write), base: &str, state: &Mutex<State>, s
         .collect();
     let (mut response, normal) = {
         let mut s = state.lock().unwrap();
-        let (kind, repository, page) = classify(path);
-        let normal = lookup(&s, base, path, kind, repository.as_deref(), page);
+        let route = Route::parse(path);
+        let normal = lookup(&s, base, &route);
         s.requests.push(RecordedRequest {
             path: path.into(),
             headers,
-            kind,
-            repository,
-            page,
+            kind: route.kind(),
+            repository: route.repository().map(str::to_owned),
+            page: route.page(),
         });
         let response = s
             .overrides
@@ -716,98 +716,147 @@ fn header_lines(page: Vec<(String, String)>, added: Vec<(String, String)>) -> St
         .collect()
 }
 
-/// The kind of a request target, the repository it addresses and its collection page.
-fn classify(path: &str) -> (RequestKind, Option<String>, Option<u32>) {
-    let unmatched = (RequestKind::Unmatched, None, None);
-    let segments: Vec<&str> = path.split('/').collect();
-    let repository = |owner: &str, name: &str| Some(format!("{owner}/{name}"));
-    match segments[..] {
-        ["", "repos", owner, name, "releases", "tags", tag] if tag.starts_with('v') => {
-            (RequestKind::Tag, repository(owner, name), None)
+/// A request target read as a release route: what is recorded of it and what it is served from.
+enum Route<'a> {
+    Collection {
+        repository: String,
+        page: u32,
+    },
+    Tag {
+        repository: String,
+        version: &'a str,
+    },
+    /// An archive, or with `checksum` set its digest file.
+    Download {
+        repository: String,
+        version: &'a str,
+        archive: &'a str,
+        checksum: bool,
+    },
+    Unmatched,
+}
+
+impl<'a> Route<'a> {
+    fn parse(path: &'a str) -> Self {
+        let segments: Vec<&str> = path.split('/').collect();
+        let repository = |owner: &str, name: &str| format!("{owner}/{name}");
+        match segments[..] {
+            ["", "repos", owner, name, "releases", "tags", tag] => match tag.strip_prefix('v') {
+                Some(version) => Self::Tag {
+                    repository: repository(owner, name),
+                    version,
+                },
+                None => Self::Unmatched,
+            },
+            ["", "repos", owner, name, query] => query
+                .strip_prefix("releases?per_page=100&page=")
+                .and_then(|page| page.parse().ok())
+                .map_or(Self::Unmatched, |page| Self::Collection {
+                    repository: repository(owner, name),
+                    page,
+                }),
+            ["", owner, name, "releases", "download", tag, file] => {
+                let (archive, checksum) = match file.strip_suffix(".sha256") {
+                    Some(archive) => (archive, true),
+                    None => (file, false),
+                };
+                match tag.strip_prefix('v') {
+                    Some(version) if archive.ends_with(".tar.xz") => Self::Download {
+                        repository: repository(owner, name),
+                        version,
+                        archive,
+                        checksum,
+                    },
+                    _ => Self::Unmatched,
+                }
+            }
+            _ => Self::Unmatched,
         }
-        ["", "repos", owner, name, query] => query
-            .strip_prefix("releases?per_page=100&page=")
-            .and_then(|page| page.parse().ok())
-            .map_or(unmatched, |page| {
-                (RequestKind::Collection, repository(owner, name), Some(page))
-            }),
-        ["", owner, name, "releases", "download", tag, file] if tag.starts_with('v') => {
-            let kind = if file.ends_with(".tar.xz.sha256") {
-                RequestKind::Checksum
-            } else if file.ends_with(".tar.xz") {
-                RequestKind::Archive
-            } else {
-                return unmatched;
-            };
-            (kind, repository(owner, name), None)
+    }
+
+    fn kind(&self) -> RequestKind {
+        match self {
+            Self::Collection { .. } => RequestKind::Collection,
+            Self::Tag { .. } => RequestKind::Tag,
+            Self::Download { checksum: true, .. } => RequestKind::Checksum,
+            Self::Download { .. } => RequestKind::Archive,
+            Self::Unmatched => RequestKind::Unmatched,
         }
-        _ => unmatched,
+    }
+
+    fn repository(&self) -> Option<&str> {
+        match self {
+            Self::Collection { repository, .. }
+            | Self::Tag { repository, .. }
+            | Self::Download { repository, .. } => Some(repository),
+            Self::Unmatched => None,
+        }
+    }
+
+    fn page(&self) -> Option<u32> {
+        match self {
+            Self::Collection { page, .. } => Some(*page),
+            _ => None,
+        }
     }
 }
 
 /// The status, body and headers a request gets with no override.
 type Answer = (u16, Vec<u8>, Vec<(String, String)>);
 
-fn lookup(
-    s: &State,
-    base: &str,
-    path: &str,
-    kind: RequestKind,
-    repository: Option<&str>,
-    page: Option<u32>,
-) -> Answer {
-    if let (RequestKind::Collection, Some(repo), Some(number)) = (kind, repository, page) {
-        let pages = s.collections.get(repo);
-        let found = pages.and_then(|pages| {
-            let index = usize::try_from(number).ok()?.checked_sub(1)?;
-            Some((pages.get(index)?, index + 1 < pages.len()))
-        });
-        return match found {
-            Some((page, more)) => {
-                let headers = page.headers.clone().unwrap_or_else(|| {
-                    if !more {
-                        return Vec::new();
-                    }
-                    let next = FixtureReleaseSource::collection_path(repo, number + 1);
-                    vec![("Link".into(), format!("<{base}{next}>; rel=\"next\""))]
-                });
-                (200, page.body.clone(), headers)
+fn lookup(s: &State, base: &str, route: &Route) -> Answer {
+    let answer = |status, body| (status, body, Vec::new());
+    let missing = || answer(404, Vec::new());
+    let release = |repository: &str, version: &str| (repository.to_owned(), version.to_owned());
+    match *route {
+        Route::Collection {
+            ref repository,
+            page,
+        } => collection(s, base, repository, page).unwrap_or_else(missing),
+        Route::Tag {
+            ref repository,
+            version,
+        } => {
+            let key = release(repository, version);
+            match s.tag_status.get(&key) {
+                Some(&200) => answer(200, b"{}".to_vec()),
+                Some(&status) => answer(status, Vec::new()),
+                None if s.tags.contains_key(&key) => answer(200, b"{}".to_vec()),
+                None => missing(),
             }
-            None => (404, Vec::new(), Vec::new()),
-        };
+        }
+        Route::Download {
+            ref repository,
+            version,
+            archive,
+            checksum,
+        } => s
+            .tags
+            .get(&release(repository, version))
+            .and_then(|assets| {
+                assets.iter().find(|((executable, target), _)| {
+                    archive == format!("{executable}-{target}.tar.xz")
+                })
+            })
+            .map_or_else(missing, |(_, (bytes, sum))| {
+                answer(200, if checksum { sum } else { bytes }.clone())
+            }),
+        Route::Unmatched => missing(),
     }
-    let (status, body) = asset(s, path);
-    (status, body, Vec::new())
 }
 
-fn asset(s: &State, path: &str) -> (u16, Vec<u8>) {
-    for ((repo, version), status) in &s.tag_status {
-        if path == format!("/repos/{repo}/releases/tags/v{version}") {
-            return (
-                *status,
-                if *status == 200 {
-                    b"{}".to_vec()
-                } else {
-                    Vec::new()
-                },
-            );
+fn collection(s: &State, base: &str, repository: &str, number: u32) -> Option<Answer> {
+    let pages = s.collections.get(repository)?;
+    let index = usize::try_from(number).ok()?.checked_sub(1)?;
+    let page = pages.get(index)?;
+    let headers = page.headers.clone().unwrap_or_else(|| {
+        if index + 1 == pages.len() {
+            return Vec::new();
         }
-    }
-    for ((repo, version), assets) in &s.tags {
-        if path == format!("/repos/{repo}/releases/tags/v{version}") {
-            return (200, b"{}".to_vec());
-        }
-        for ((exe, target), (archive, checksum)) in assets {
-            let base = format!("/{repo}/releases/download/v{version}/{exe}-{target}.tar.xz");
-            if path == base {
-                return (200, archive.clone());
-            }
-            if path == format!("{base}.sha256") {
-                return (200, checksum.clone());
-            }
-        }
-    }
-    (404, Vec::new())
+        let next = FixtureReleaseSource::collection_path(repository, number + 1);
+        vec![("Link".into(), format!("<{base}{next}>; rel=\"next\""))]
+    });
+    Some((200, page.body.clone(), headers))
 }
 
 #[cfg(test)]
@@ -1013,63 +1062,69 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         let _ = client.join();
     }
+    #[derive(Debug)]
+    enum TlsFailure {
+        Handshake(std::io::Error),
+        Request(std::io::Error),
+        Read(std::io::Error, Vec<u8>),
+    }
+    fn tls_get(
+        source: &FixtureReleaseSource,
+        path: &str,
+        trusted: bool,
+    ) -> Result<Vec<u8>, TlsFailure> {
+        use rustls::pki_types::pem::PemObject;
+        let mut roots = rustls::RootCertStore::empty();
+        if trusted {
+            let cert = CertificateDer::from_pem_slice(FIXTURE_CA).unwrap();
+            assert_eq!(cert.as_ref(), include_bytes!("certs/ca.der"));
+            roots.add(cert).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let host = source
+            .https_base
+            .strip_prefix("https://")
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap();
+        let mut conn =
+            rustls::ClientConnection::new(Arc::new(config), host.to_owned().try_into().unwrap())
+                .unwrap();
+        let mut socket =
+            TcpStream::connect(source.https_base.strip_prefix("https://").unwrap()).unwrap();
+        socket.set_read_timeout(Some(IO_BOUND)).unwrap();
+        socket.set_write_timeout(Some(IO_BOUND)).unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut socket)
+                .map_err(TlsFailure::Handshake)?;
+        }
+        let mut stream = rustls::StreamOwned::new(conn, socket);
+        // Extra input exercises teardown with unread request bytes.
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\nextra input").as_bytes(),
+            )
+            .map_err(TlsFailure::Request)?;
+        let mut out = Vec::new();
+        if let Err(error) = stream.read_to_end(&mut out) {
+            return Err(TlsFailure::Read(error, out));
+        }
+        Ok(out)
+    }
+
     #[test]
     fn tls_trust_and_redirect_chain() {
         let source = FixtureReleaseSource::new().unwrap();
         source.add_tag("a/b", "1");
-        #[derive(Debug)]
-        enum TlsFailure {
-            Handshake(std::io::Error),
-            Request(std::io::Error),
-            Read(std::io::Error, Vec<u8>),
-        }
-        fn tls_get(source: &FixtureReleaseSource, trusted: bool) -> Result<Vec<u8>, TlsFailure> {
-            use rustls::pki_types::pem::PemObject;
-            let mut roots = rustls::RootCertStore::empty();
-            if trusted {
-                let cert = CertificateDer::from_pem_slice(FIXTURE_CA).unwrap();
-                assert_eq!(cert.as_ref(), include_bytes!("certs/ca.der"));
-                roots.add(cert).unwrap();
-            }
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let host = source
-                .https_base
-                .strip_prefix("https://")
-                .unwrap()
-                .split(':')
-                .next()
-                .unwrap();
-            let mut conn = rustls::ClientConnection::new(
-                Arc::new(config),
-                host.to_owned().try_into().unwrap(),
-            )
-            .unwrap();
-            let mut socket =
-                TcpStream::connect(source.https_base.strip_prefix("https://").unwrap()).unwrap();
-            socket.set_read_timeout(Some(IO_BOUND)).unwrap();
-            socket.set_write_timeout(Some(IO_BOUND)).unwrap();
-            while conn.is_handshaking() {
-                conn.complete_io(&mut socket)
-                    .map_err(TlsFailure::Handshake)?;
-            }
-            let mut stream = rustls::StreamOwned::new(conn, socket);
-            // Extra input exercises teardown with unread request bytes.
-            stream.write_all(
-                b"GET /repos/a/b/releases/tags/v1 HTTP/1.1\r\nHost: localhost\r\n\r\nextra input",
-            ).map_err(TlsFailure::Request)?;
-            let mut out = Vec::new();
-            if let Err(error) = stream.read_to_end(&mut out) {
-                return Err(TlsFailure::Read(error, out));
-            }
-            Ok(out)
-        }
-        let trusted = tls_get(&source, true).unwrap_or_else(|failure| match failure {
+        let tag = "/repos/a/b/releases/tags/v1";
+        let trusted = tls_get(&source, tag, true).unwrap_or_else(|failure| match failure {
             TlsFailure::Handshake(e) => panic!("trusted TLS handshake/certificate failed: {e:?}; server: {:?}", source.errors()),
             TlsFailure::Request(e) => panic!("trusted TLS request write failed: {e:?}; server: {:?}", source.errors()),
             TlsFailure::Read(e, partial) => {
@@ -1082,7 +1137,7 @@ mod tests {
             source.errors()
         );
         assert_eq!(body(&trusted), b"{}");
-        match tls_get(&source, false) {
+        match tls_get(&source, tag, false) {
             Err(TlsFailure::Handshake(error)) => {
                 let tls = error
                     .get_ref()
@@ -1643,6 +1698,34 @@ mod tests {
     }
 
     #[test]
+    fn a_page_served_over_tls_links_to_the_tls_endpoint() {
+        let source = FixtureReleaseSource::new().unwrap();
+        source.set_collection("a/b", vec![page("v1"), page("v2")]);
+        let first = FixtureReleaseSource::collection_path("a/b", 1);
+        let response = tls_get(&source, &first, true).unwrap();
+        assert!(head(&response).contains(&next_link(&source.https_base, "a/b", 2)));
+    }
+
+    #[test]
+    fn a_stalled_page_sends_its_headers_and_no_body() {
+        let source = FixtureReleaseSource::new().unwrap();
+        source.set_collection("a/b", vec![page("v1"), page("v2")]);
+        let first = FixtureReleaseSource::collection_path("a/b", 1);
+        source.set_responses(
+            &first,
+            vec![SourceResponse::Headers(
+                owned_headers(&[("X-Extra", "1")]),
+                Box::new(SourceResponse::Stall(Duration::from_millis(30))),
+            )],
+        );
+        let response = get(&source.http_base, &first);
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert!(head(&response).contains(&next_link(&source.http_base, "a/b", 2)));
+        assert!(head(&response).contains("X-Extra: 1\r\n"));
+        assert!(body(&response).is_empty());
+    }
+
+    #[test]
     fn page_headers_are_replaced_by_the_page_or_by_an_override() {
         let source = FixtureReleaseSource::new().unwrap();
         let path = |n| FixtureReleaseSource::collection_path("a/b", n);
@@ -1676,6 +1759,7 @@ mod tests {
     fn a_page_fails_once_per_override_and_then_serves_normally() {
         let source = FixtureReleaseSource::new().unwrap();
         let first = FixtureReleaseSource::collection_path("a/b", 1);
+        // Page 1 is nonterminal, so serving it sends a default `Link`.
         source.set_collection(
             "a/b",
             vec![page("v2"), CollectionPage::raw(&b"not json"[..])],
@@ -1685,13 +1769,19 @@ mod tests {
             vec![
                 SourceResponse::Status(503),
                 SourceResponse::RateLimit,
+                SourceResponse::Redirect("/elsewhere".into()),
                 SourceResponse::Corrupt,
             ],
         );
         let status = get(&source.http_base, &first);
         assert!(status.starts_with(b"HTTP/1.1 503"));
         assert!(!head(&status).contains("Link:"));
-        assert!(head(&get(&source.http_base, &first)).contains("x-ratelimit-remaining: 0"));
+        let limited = get(&source.http_base, &first);
+        assert!(head(&limited).contains("x-ratelimit-remaining: 0"));
+        assert!(!head(&limited).contains("Link:"));
+        let redirect = get(&source.http_base, &first);
+        assert!(redirect.starts_with(b"HTTP/1.1 302"));
+        assert!(!head(&redirect).contains("Link:"));
         let corrupt = get(&source.http_base, &first);
         assert!(serde_json::from_slice::<serde_json::Value>(body(&corrupt)).is_err());
         assert_eq!(versions(&get(&source.http_base, &first)), ["v2"]);

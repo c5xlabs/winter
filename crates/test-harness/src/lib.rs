@@ -36,8 +36,9 @@
 //! component under the [`HOST_TARGET`]; [`write_legacy_source`], [`enable_legacy`] and
 //! [`write_stub_uv`] make a legacy workspace or source tree whose synchronizer installs a
 //! [`StandIn`] and ends as a [`UvEnd`] says. A valid cache entry takes [`StandIn::Copy`], a
-//! regular file; [`StandIn::Link`] is for legacy entrypoints and refusal cases. Call [`assert_no_ancestor_selection`] before
-//! dispatching from a fixture tree.
+//! regular file; [`StandIn::Link`] is for legacy entrypoints, refusal cases and an entry whose
+//! program is a system binary such as `/bin/sh`, which macOS does not run when copied. Call
+//! [`assert_no_ancestor_selection`] before dispatching from a fixture tree.
 //!
 //! `winter-process-fixture` under a program's name stands in for it, steered by the
 //! [`Control`] variables: a recording program whose report decodes to a [`Record`] and which

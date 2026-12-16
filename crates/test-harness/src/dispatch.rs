@@ -23,10 +23,11 @@ pub enum StandIn<'a> {
     /// The program at this path, symlinked in under the stand-in's name. Linking the
     /// `winter-process-fixture` binary gives a stand-in that reports a [`Record`] and, unlike a
     /// shell, leaves the environment as it is. A link is what a refusal case and a legacy
-    /// entrypoint take.
+    /// entrypoint take, and an entry whose program is a system binary such as `/bin/sh`,
+    /// which macOS does not run when copied.
     Link(&'a Path),
     /// The program at this path, copied in as an executable regular file, as a valid cache
-    /// entry holds its program.
+    /// entry holds its program. [`write_stub_uv`] refuses it.
     Copy(&'a Path),
     /// A `/bin/sh` script with this body.
     Script(&'a str),
@@ -119,11 +120,11 @@ pub fn write_stub_uv(bin: &Path, entrypoint: StandIn, end: UvEnd) -> io::Result<
     };
     let install = match entrypoint {
         StandIn::Link(recorder) => format!("/bin/ln -sf {}", quoted(recorder)?),
-        // The stub's own child writes the file, and no earlier link is written through.
-        StandIn::Copy(program) => format!(
-            "/bin/rm -f \"$UV_PROJECT_ENVIRONMENT/bin/winter\"\n/bin/cp -p {}",
-            quoted(program)?
-        ),
+        StandIn::Copy(_) => {
+            return Err(io::Error::other(
+                "a legacy entrypoint is linked or scripted, never copied",
+            ));
+        }
         StandIn::Script(body) => {
             let template = bin.join("entrypoint-template");
             fs::write(&template, format!("#!/bin/sh\n{body}\n"))?;
@@ -397,27 +398,12 @@ mod tests {
     }
 
     #[test]
-    fn a_stub_uv_installs_a_copy_over_an_earlier_link() {
+    fn a_stub_uv_refuses_a_copied_entrypoint() {
         let tree = tempfile::tempdir().unwrap();
-        let program = tree.path().join("program");
-        write_script(&program, "echo ran").unwrap();
-        let venv = tree.path().join("venv");
-        fs::create_dir_all(venv.join("bin")).unwrap();
-        let other = tree.path().join("other");
-        fs::write(&other, "kept").unwrap();
-        symlink(&other, venv.join("bin/winter")).unwrap();
         let bin = tree.path().join("bin");
-        write_stub_uv(&bin, StandIn::Copy(&program), UvEnd::Success).unwrap();
-
-        let status = Command::new(bin.join("uv"))
-            .env("UV_PROJECT_ENVIRONMENT", &venv)
-            .status()
-            .unwrap();
-
-        assert!(status.success());
-        let installed = venv.join("bin/winter");
-        assert!(fs::symlink_metadata(installed).unwrap().is_file());
-        assert_eq!(fs::read_to_string(other).unwrap(), "kept");
+        let entrypoint = StandIn::Copy(Path::new("/bin/sh"));
+        assert!(write_stub_uv(&bin, entrypoint, UvEnd::Success).is_err());
+        assert!(!bin.join("uv").exists());
     }
 
     #[test]
