@@ -30,27 +30,37 @@ pub trait ReleaseCatalog {
     fn releases(&self, role: Role, target: &'static str) -> Result<Vec<Published>, CatalogError>;
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("catalog {repository}, page {page}: {cause}")]
 pub struct CatalogError {
     pub repository: &'static str,
     pub page: u32,
+    #[source]
     pub cause: CatalogFault,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CatalogFault {
-    Source(SourceError),
+    #[error("release source: {0}")]
+    Source(#[source] SourceError),
+    #[error("repository unavailable")]
     RepositoryUnavailable,
+    #[error("invalid catalog page")]
     InvalidPage,
+    #[error("catalog limit exceeded")]
     Limit,
+    #[error("conflicting classification for {}", .0.as_str())]
     ConflictingTag(Version),
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DiscoveryError {
+    #[error("release discovery requires online access")]
     OfflineCatalog,
+    #[error("no stable release found")]
     NoStable,
-    Catalog(CatalogError),
+    #[error("release discovery failed: {0}")]
+    Catalog(#[source] CatalogError),
 }
 
 /// Compare exact versions without converting arbitrarily wide numeric identifiers to integers.
@@ -137,21 +147,30 @@ pub enum Entry {
     Invalid(EntryFault),
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum EntryFault {
+    #[error("invalid manifest: {0}")]
     Manifest(String),
+    #[error("unsupported handoff {0}")]
     Handoff(u32),
+    #[error("unusable executable {}", .0.display())]
     Executable(PathBuf),
+    #[error("unsafe entry path {}", .0.display())]
     UnsafePath(PathBuf),
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CacheError {
+    #[error("cache entry is missing")]
     Missing,
-    Invalid(EntryFault),
+    #[error("invalid cache entry: {0}")]
+    Invalid(#[source] EntryFault),
+    #[error("cache entry changed")]
     Changed,
+    #[error("cache entry busy: {}", .0.display())]
     Busy(PathBuf),
-    Io(PathBuf, io::Error),
+    #[error("cache I/O at {path}: {error}", path = .0.display(), error = .1)]
+    Io(PathBuf, #[source] io::Error),
 }
 
 pub trait CacheView {
@@ -169,6 +188,8 @@ pub trait CacheView {
 pub trait HeldEntry {
     fn release(&self) -> &Release;
     fn executable(&self) -> &Path;
+    /// Read only this entry's manifest, using the checked bytes under this guard. Other paths
+    /// must not be readable through this view.
     fn manifest(&self) -> &dyn ConfigFiles;
 }
 
@@ -177,7 +198,10 @@ pub trait Retirement {
 }
 
 pub trait Removal {
+    /// Detach at the rename commit point. Unchanged means the entry was absent. A sync failure
+    /// after rename is CommittedWithWarning, never an error that suggests removal was rejected.
     fn detach(&mut self) -> Result<Publication, CacheError>;
+    /// Finish cleanup under the guard; a failed cleanup is reported as CleanupPending.
     fn finish(self: Box<Self>) -> Result<Removed, CacheError>;
 }
 
@@ -193,6 +217,8 @@ pub trait UserDefaults {
 }
 
 pub trait LockedDefaults {
+    /// Reread relative to the locked directory; reject unsafe or invalid targets and preserve
+    /// the original bytes. Return None only when the user configuration is absent.
     fn read(&self) -> Result<Option<Vec<u8>>, DefaultError>;
     /// Errors are pre-commit failures; a post-commit sync failure is a publication warning.
     fn store(
@@ -203,13 +229,18 @@ pub trait LockedDefaults {
     ) -> Result<Publication, DefaultError>;
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DefaultError {
-    Invalid(DispatchError),
+    #[error("invalid defaults: {0}")]
+    Invalid(#[source] DispatchError),
+    #[error("unsafe defaults path {}", .0.display())]
     UnsafePath(PathBuf),
+    #[error("defaults changed")]
     Stale,
+    #[error("defaults busy: {}", .0.display())]
     Busy(PathBuf),
-    Io(PathBuf, io::Error),
+    #[error("defaults I/O at {path}: {error}", path = .0.display(), error = .1)]
+    Io(PathBuf, #[source] io::Error),
 }
 
 #[derive(Debug)]
@@ -240,10 +271,12 @@ mod tests {
             "1.10.0-1",
             "1.10.0-02",
             "1.10.0-2",
+            "1.10.0-Z",
             "1.10.0-a",
             "1.10.0-a.1",
             "1.10.0",
             "184467440737095516160.0.0",
+            "1000000000000000000000.0.0",
         ];
         let mut rows: Vec<_> = ascending.iter().rev().map(|s| row(s, false)).collect();
         sort_published(&mut rows);
@@ -306,13 +339,36 @@ mod tests {
             latest_stable(Some(&empty), role, "target"),
             Err(DiscoveryError::NoStable)
         ));
-        let catalog = Catalog(Ok(vec![
+        let mut rows = vec![
             row("1.9.0", false),
             row("2.0.0", true),
             row("1.10.0", false),
-        ]));
-        let latest = latest_stable(Some(&catalog), role, "target").unwrap();
-        assert_eq!(latest, version("1.10.0"));
-        assert!(compare_versions(&version("1.11.0-rc.1"), &latest).is_gt());
+        ];
+        for _ in 0..rows.len() {
+            let latest = latest_stable(Some(&Catalog(Ok(rows.clone()))), role, "target").unwrap();
+            assert_eq!(latest, version("1.10.0"));
+            assert!(compare_versions(&version("1.11.0-rc.1"), &latest).is_gt());
+            rows.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn facade_errors_preserve_context_and_sources() {
+        use std::error::Error;
+        let error = DiscoveryError::Catalog(CatalogError {
+            repository: "winter-repo",
+            page: 7,
+            cause: CatalogFault::Source(SourceError::MalformedChecksum { url: "url".into() }),
+        });
+        assert!(error.to_string().contains("winter-repo, page 7"));
+        let catalog = error.source().unwrap();
+        let fault = catalog.source().unwrap();
+        assert!(fault.source().unwrap().to_string().contains("url"));
+        let io = CacheError::Io("/cache".into(), io::Error::other("disk"));
+        assert!(io.to_string().contains("/cache"));
+        assert_eq!(io.source().unwrap().to_string(), "disk");
+        let default = DefaultError::Io("/config".into(), io::Error::other("disk"));
+        assert!(default.to_string().contains("/config"));
+        assert_eq!(default.source().unwrap().to_string(), "disk");
     }
 }
