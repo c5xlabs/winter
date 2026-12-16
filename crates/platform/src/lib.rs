@@ -27,11 +27,11 @@
 //! ```
 //! use winter_platform::{
 //!     Bound, CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
-//!     HostFiles, HostLegacySetup, HostVersionCache, InstallError, InstallFailure, InstallOutcome, InstallReport,
-//!     InstallRequest, InstallScope, InvalidReleaseRepo, LegacyEnv, LegacyError, LegacyRequest,
-//!     LegacySetup, Limits, Process, Release, ReleaseFork, ReleaseSource, Role, RoleResult,
-//!     Selection, SelectionSource, SourceError, UnixProcess, Version, VersionCache, VersionError,
-//!     XdgHomes, capture_failure_reply, dispatch_failure_reply, legacy_failure_reply,
+//!     HostFiles, HostLegacySetup, HostVersionCache, InstallError, InstallFailure, InstallOutcome,
+//!     InstallReport, InstallRequest, InstallScope, InvalidReleaseRepo, LegacyEnv, LegacyError,
+//!     LegacyRequest, LegacySetup, Limits, Process, Release, ReleaseFork, ReleaseSource, Role,
+//!     RoleResult, Selection, SelectionSource, SourceError, UnixProcess, Version, VersionCache,
+//!     VersionError, XdgHomes, capture_failure_reply, dispatch_failure_reply, legacy_failure_reply,
 //!     note_closed_standard_streams, prepare, resolve, run_dispatch, run_install, run_legacy,
 //!     standard_stream_was_closed, terminate_by_signal, xdg_homes,
 //! };

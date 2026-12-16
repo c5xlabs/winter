@@ -54,8 +54,9 @@ impl<'a> HostVersionCache<'a> {
 
 /// The steps that make a staged tree durable and visible, apart so a test can fail each.
 trait Durability {
-    /// Flushes every file and directory under `dir`, `dir` included.
-    fn sync_tree(&self, dir: &Path) -> io::Result<()>;
+    /// Flushes every directory under `dir`, `dir` included. Files are flushed as they are
+    /// written, since a file's mode may leave it unopenable afterwards.
+    fn sync_dirs(&self, dir: &Path) -> io::Result<()>;
     /// Moves the staged entry to its final path by one rename.
     fn publish(&self, staged: &Path, entry: &Path) -> io::Result<()>;
     /// Flushes the directory that now holds the published entry.
@@ -65,13 +66,11 @@ trait Durability {
 struct HostDurability;
 
 impl Durability for HostDurability {
-    fn sync_tree(&self, dir: &Path) -> io::Result<()> {
+    fn sync_dirs(&self, dir: &Path) -> io::Result<()> {
         for item in fs::read_dir(dir)? {
             let item = item?;
             if item.file_type()?.is_dir() {
-                self.sync_tree(&item.path())?;
-            } else {
-                File::open(item.path())?.sync_all()?;
+                self.sync_dirs(&item.path())?;
             }
         }
         File::open(dir)?.sync_all()
@@ -275,7 +274,7 @@ impl HostVersionCache<'_> {
         fs::remove_file(&archive).map_err(|error| place.cache_error(&archive, error))?;
         self.write_manifest(place, &staged)?;
         self.durability
-            .sync_tree(&staged)
+            .sync_dirs(&staged)
             .map_err(|error| place.cache_error(&staged, error))?;
         self.durability
             .publish(&staged, &place.entry)
@@ -766,7 +765,9 @@ fn write_file(path: &Path, mode: u32, from: &mut dyn Read) -> Result<(), CopyErr
         file.write_all(&buffer[..count]).map_err(CopyError::Write)?;
     }
     file.set_permissions(fs::Permissions::from_mode(masked(mode)))
-        .map_err(CopyError::Write)
+        .map_err(CopyError::Write)?;
+    // Through the descriptor, which stays usable whatever mode the file now has.
+    file.sync_all().map_err(CopyError::Write)
 }
 
 #[cfg(test)]
@@ -786,19 +787,19 @@ mod tests {
     /// Fails the named steps and otherwise behaves as the host does.
     #[derive(Default)]
     struct Failing {
-        sync_tree: bool,
+        sync_dirs: bool,
         publish: bool,
         sync_dir: bool,
         steps: RefCell<Vec<&'static str>>,
     }
 
     impl Durability for &Failing {
-        fn sync_tree(&self, dir: &Path) -> io::Result<()> {
-            self.steps.borrow_mut().push("sync_tree");
-            if self.sync_tree {
+        fn sync_dirs(&self, dir: &Path) -> io::Result<()> {
+            self.steps.borrow_mut().push("sync_dirs");
+            if self.sync_dirs {
                 return Err(io::Error::other("staged sync failed"));
             }
-            HostDurability.sync_tree(dir)
+            HostDurability.sync_dirs(dir)
         }
 
         fn publish(&self, staged: &Path, entry: &Path) -> io::Result<()> {
@@ -820,6 +821,10 @@ mod tests {
 
     /// A release archive: the top-level directory, an executable and the declaration.
     fn archive() -> Vec<u8> {
+        archive_with(&[])
+    }
+
+    fn archive_with(extra: &[(&str, u32)]) -> Vec<u8> {
         let root = format!("winter-hub-{TARGET}");
         let mut tar =
             tar::Builder::new(XzWriter::new(Vec::new(), XzOptions::with_preset(0)).unwrap());
@@ -845,6 +850,14 @@ mod tests {
             0o644,
             b"handoff = 1\nexecutable = \"winter-hub\"\n",
         );
+        for (name, mode) in extra {
+            add(
+                &format!("{root}/{name}"),
+                tar::EntryType::Regular,
+                *mode,
+                b"data",
+            );
+        }
         tar.into_inner().unwrap().finish().unwrap()
     }
 
@@ -911,7 +924,7 @@ mod tests {
         let _gate = leasing();
         for failing in [
             Failing {
-                sync_tree: true,
+                sync_dirs: true,
                 ..Failing::default()
             },
             Failing {
@@ -929,6 +942,22 @@ mod tests {
             // Nothing past the failed step ran.
             assert!(!failing.steps.borrow().contains(&"sync_dir"));
         }
+    }
+
+    #[test]
+    fn a_file_with_no_read_or_write_mode_still_installs() {
+        let _gate = leasing();
+        let home = tempfile::tempdir().unwrap();
+        let source = Source {
+            bytes: archive_with(&[("write-only", 0o200), ("closed", 0o000)]),
+            calls: RefCell::new(0),
+        };
+        let outcome = install(home.path(), &Failing::default(), &source).unwrap();
+        assert!(matches!(outcome, InstallOutcome::Fetched { .. }));
+        let entry = versions_dir(home.path()).join(TARGET);
+        let mode =
+            |name: &str| fs::metadata(entry.join(name)).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode("write-only"), mode("closed")), (0o200, 0o000));
     }
 
     #[test]

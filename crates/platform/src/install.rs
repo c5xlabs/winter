@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::dispatch::{DispatchEnv, DispatchError, Role, resolve};
-pub use cache::HostVersionCache;
-
 use crate::selection::{ConfigFiles, Version};
+
+pub use cache::HostVersionCache;
 
 /// One component release to install.
 #[derive(Clone, Debug, PartialEq, Eq)]
