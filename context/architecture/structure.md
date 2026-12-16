@@ -33,7 +33,9 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
   version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement, the lock,
   the staging sweep, the download, the extraction, the manifest rewrite and the publishing rename, and a private
-  durability seam for the staged sync, the rename and the parent sync. The release source's host adapter is
+  durability seam for the staged sync, the rename and the parent sync. Its child `install/cache/view.rs` implements
+  `CacheView` on the same adapter: enumeration, inspection and a shared-locked hold, read by directory descriptor
+  without following links or creating anything. The release source's host adapter is
   `install/github.rs::GitHubReleases`: HTTPS fetching from release hosts, the role table, redirects, proxy and the
   release lookup. It is the only code that names `ureq`, `rustls` or `rustls-native-certs`. `install.rs::OfflineSource`
   is the source of an offline install: it refuses every request with `SourceError::Offline` before any connection.

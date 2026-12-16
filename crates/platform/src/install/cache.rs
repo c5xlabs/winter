@@ -22,6 +22,8 @@ use super::{
 use crate::dispatch::{Fault, HANDOFF, entry_dir, validate};
 use crate::selection::{ConfigFiles, read_table};
 
+mod view;
+
 /// The adapter of [`VersionCache`] over the host filesystem.
 ///
 /// An entry is judged as dispatch would judge it and is never rewritten or removed once it is
