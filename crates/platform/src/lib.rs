@@ -85,4 +85,4 @@ pub use process::{
 };
 #[cfg(feature = "dev-sample")]
 pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
-pub use selection::{ConfigFiles, HostFiles, Version, VersionError};
+pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, ViewFiles};

@@ -245,10 +245,144 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 
 mod selection {
     use super::*;
+    use winter_platform::ViewFiles;
 
     const ROLES: [Role; 3] = [Role::Workspace, Role::Hub, Role::Runner];
     const CWD: &str = "/srv/deployment/app";
     const USER: &str = "/xdg/winter/config.toml";
+
+    #[test]
+    fn observation_shares_reads_and_keeps_independent_defaults() {
+        let files = MemoryFiles::default()
+            .with(PINS[0], one("workspace", "4.0.0"))
+            .with(RCS[0], all("1.0.0"))
+            .with(RCS[3], all("2.0.0"))
+            .with(USER, all("3.0.0"));
+        let view = ViewFiles::new(&files);
+        for role in ROLES {
+            let result = view.role(role, &env(CWD));
+            let effective = result.effective.unwrap().unwrap();
+            assert_eq!(
+                effective.version.as_str(),
+                if role == Role::Workspace {
+                    "4.0.0"
+                } else {
+                    "2.0.0"
+                }
+            );
+            assert_eq!(
+                effective.source,
+                if role == Role::Workspace {
+                    pin(PINS[0])
+                } else {
+                    directory(RCS[3])
+                }
+            );
+            assert_eq!(result.default.unwrap().unwrap().as_str(), "3.0.0");
+        }
+        let reads = files.reads();
+        for path in &reads {
+            assert_eq!(reads.iter().filter(|other| *other == path).count(), 1);
+        }
+        assert!(reads.contains(&PathBuf::from(RCS[1])));
+    }
+
+    #[test]
+    fn observation_seeds_user_and_new_view_reads_changes() {
+        struct Changing(RefCell<usize>);
+        impl ConfigFiles for Changing {
+            fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+                if path != Path::new(USER) {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                let mut count = self.0.borrow_mut();
+                *count += 1;
+                Ok(all(if *count == 1 { "1.0.0" } else { "2.0.0" }).into_bytes())
+            }
+        }
+        let files = Changing(RefCell::new(0));
+        let seeded =
+            ViewFiles::with_user_file(&files, Path::new("/xdg"), Some(all("9.0.0").into_bytes()));
+        assert_eq!(
+            seeded
+                .role(Role::Hub, &env(CWD))
+                .default
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "9.0.0"
+        );
+        assert_eq!(*files.0.borrow(), 0);
+        let first = ViewFiles::new(&files);
+        assert_eq!(
+            first
+                .role(Role::Hub, &env(CWD))
+                .default
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "1.0.0"
+        );
+        assert_eq!(
+            first
+                .role(Role::Runner, &env(CWD))
+                .default
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "1.0.0"
+        );
+        let next = ViewFiles::new(&files);
+        assert_eq!(
+            next.role(Role::Hub, &env(CWD))
+                .default
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "2.0.0"
+        );
+    }
+
+    #[test]
+    fn observation_retains_errors_and_effective_short_circuit() {
+        let files = MemoryFiles::default()
+            .with(PINS[0], one("workspace", "4.0.0"))
+            .with(USER, "bad [");
+        let view = ViewFiles::new(&files);
+        assert!(
+            view.effective(Role::Workspace, &env(CWD))
+                .unwrap()
+                .is_some()
+        );
+        assert!(!files.reads().contains(&USER.into()));
+        let result = view.role(Role::Workspace, &env(CWD));
+        assert!(result.effective.unwrap().is_some());
+        assert!(
+            matches!(result.default, Err(DispatchError::InvalidConfig { file, .. }) if file == Path::new(USER))
+        );
+        let files = MemoryFiles::default().failing(RCS[0], io::ErrorKind::PermissionDenied);
+        let view = ViewFiles::new(&files);
+        for role in ROLES {
+            assert!(
+                matches!(view.role(role, &env(CWD)).effective, Err(DispatchError::InvalidConfig { file, .. }) if file == Path::new(RCS[0]))
+            );
+        }
+        assert_eq!(
+            files
+                .reads()
+                .iter()
+                .filter(|path| *path == Path::new(RCS[0]))
+                .count(),
+            1
+        );
+        let empty = MemoryFiles::default();
+        let view = ViewFiles::new(&empty);
+        for role in ROLES {
+            let result = view.role(role, &env(CWD));
+            assert!(result.effective.unwrap().is_none());
+            assert!(result.default.unwrap().is_none());
+        }
+    }
 
     fn env(cwd: &str) -> DispatchEnv {
         DispatchEnv {
