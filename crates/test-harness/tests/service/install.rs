@@ -17,20 +17,25 @@ use winter_test_harness::{
     build_fixture_archive, invoke, start,
 };
 
+use winter_platform::Limits;
+
 use super::{Inputs, args, inputs, isolated};
 
 const WORKSPACE: &str = "c5xlabs/winter-workspace";
 const FLEET: &str = "c5xlabs/winter-fleet";
 const SCRIPT: &[u8] = b"#!/bin/sh\necho \"stand-in workspace $*\"\n";
 const BASES: [&str; 2] = ["WINTER_RELEASE_DOWNLOAD_URL", "WINTER_RELEASE_API_URL"];
-/// Variables whose value is a URL the launcher could connect to.
-const ENDPOINTS: [&str; 6] = [
+/// The release bases and every proxy variable, in either case. Each one a launch sets must name a
+/// loopback fixture; the bases are always set, so no request can reach a default host.
+const ENDPOINTS: [&str; 8] = [
     "WINTER_RELEASE_DOWNLOAD_URL",
     "WINTER_RELEASE_API_URL",
     "HTTPS_PROXY",
     "https_proxy",
     "HTTP_PROXY",
+    "http_proxy",
     "ALL_PROXY",
+    "all_proxy",
 ];
 /// A bound on every wait for another process, well inside the invocation timeout.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -444,8 +449,13 @@ fn concurrent_installs_of_one_missing_release_download_it_once() {
     wait_until("every install past its checksum", || {
         installer.source.count(&checksum) == 8
     });
-    // The others now poll the lock the downloading process holds.
     thread::sleep(Duration::from_millis(300));
+    // Every process is past its checksum and none has finished or begun another download, so the
+    // seven others are waiting on the lock the downloading process holds.
+    for process in &running {
+        assert!(!process.has_exited().unwrap(), "an install finished early");
+    }
+    assert_eq!(installer.source.count(&archive), 1);
     hold.release();
 
     let mut replies: Vec<String> = running
@@ -505,10 +515,14 @@ fn a_signal_during_a_stalled_download_leaves_no_entry_and_the_next_install_fetch
         );
         assert!(left.contains(&format!("{HOST_TARGET}.lock")), "{left:?}");
 
-        // The lock file the dead process left is free, so the next install does not wait.
+        // The lock file the dead process left is free. Were it held, the install would poll it
+        // for the whole lock wait and fail; it finishes far inside that wait instead.
         let started = Instant::now();
         installer.expect(&named, 0, "workspace 1.0.0 fetched\n");
-        assert!(started.elapsed() < Duration::from_secs(5), "{signal:?}");
+        assert!(
+            started.elapsed() < Limits::DEFAULT.lock_wait / 10,
+            "{signal:?}"
+        );
         assert_eq!(listing(&dir), one_entry(), "{signal:?}");
         assert_eq!(installer.source.count(&archive), 2, "{signal:?}");
     }
@@ -532,6 +546,9 @@ fn a_waiting_install_fetches_the_release_itself_when_the_held_download_arrives_c
         installer.source.count(&checksum) == 2
     });
     thread::sleep(Duration::from_millis(300));
+    // Past its checksum, still running and with no download of its own: it waits on the lock.
+    assert!(!second.has_exited().unwrap());
+    assert_eq!(installer.source.count(&archive), 1);
     hold.release();
 
     let stderr = observed(
@@ -925,7 +942,7 @@ fn a_failed_fork_install_never_falls_back_to_the_official_entry() {
             assert!(request.path.contains(fork), "{fork}: {request:?}");
         }
     }
-    assert!(installer.source.count(&corrupt) == 1);
+    assert_eq!(installer.source.count(&corrupt), 1);
     assert_eq!(listing(&official.join(HOST_TARGET)), before);
 
     // An unusable override fails before the cache is read, naming only the variable.
@@ -948,12 +965,24 @@ fn archive_attribute_records_are_not_applied() {
         (ArchiveVariant::PaxQuarantine, "com.apple.quarantine"),
     ] {
         let installer = Installer::new();
+        let release =
+            build_fixture_archive("winter-workspace", HOST_TARGET, SCRIPT, variant).unwrap();
+        assert!(
+            pax_keys(&release.archive).contains(&format!("SCHILY.xattr.{attribute}")),
+            "{variant:?}"
+        );
         installer.publish_as(WORKSPACE, "1.0.0", "winter-workspace", SCRIPT, variant);
         installer.expect(
             &["install", "workspace", "1.0.0"],
             0,
             "workspace 1.0.0 fetched\n",
         );
+        // The cache's file system keeps a `user.` attribute, so its absence below is the install's.
+        let control = installer.cache().join("attribute-control");
+        fs::write(&control, "").unwrap();
+        set_user_attribute(&control);
+        assert!(attributes(&control).contains(&"user.fixture".to_owned()));
+        fs::remove_file(&control).unwrap();
         let entry =
             Installer::version_dir(&installer.cache(), "workspace", "1.0.0").join(HOST_TARGET);
         let mut paths = vec![entry.clone()];
@@ -972,6 +1001,56 @@ fn archive_attribute_records_are_not_applied() {
             }
         }
     }
+}
+
+/// The PAX record keys of every entry in a `.tar.xz` archive.
+fn pax_keys(archive: &[u8]) -> Vec<String> {
+    use std::io::Read;
+    let mut tar = Vec::new();
+    lzma_rust2::XzReader::new(archive, false)
+        .read_to_end(&mut tar)
+        .unwrap();
+    let mut keys = Vec::new();
+    for entry in tar::Archive::new(tar.as_slice()).entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if let Some(extensions) = entry.pax_extensions().unwrap() {
+            for extension in extensions {
+                keys.push(extension.unwrap().key().unwrap().to_owned());
+            }
+        }
+    }
+    keys
+}
+
+/// Sets `user.fixture` on `path`, failing when the file system refuses it.
+fn set_user_attribute(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let value = b"fixture";
+    // SAFETY: `name` and the attribute name are NUL-terminated and `value` is readable.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::lsetxattr(
+            name.as_ptr(),
+            c"user.fixture".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::setxattr(
+            name.as_ptr(),
+            c"user.fixture".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    assert_eq!(result, 0, "{path:?}: {}", std::io::Error::last_os_error());
 }
 
 /// The extended attribute names of `path`, not following a link.

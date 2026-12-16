@@ -308,6 +308,14 @@ impl Running {
         self.pid
     }
 
+    /// Whether the program itself has exited, without reaping it.
+    pub fn has_exited(&self) -> io::Result<bool> {
+        if self.group.reaped {
+            return Ok(true);
+        }
+        self.group.exited()
+    }
+
     /// The live processes in the program's group, itself included while it runs.
     pub fn members(&self) -> io::Result<Vec<u32>> {
         if self.group.reaped {
