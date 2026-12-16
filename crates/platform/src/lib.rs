@@ -22,6 +22,10 @@
 //! adapters; [`ReleaseFork`] binds one named request to the repository it is rehearsed from.
 //! [`install_reply`], [`rehearsal_reply`] and [`invalid_release_repo_reply`] render the outcome.
 //!
+//! [`resolve_wanted`] turns a [`Wanted`] version into an exact one through the [`ReleaseCatalog`]
+//! port, and [`ensure_ready`] holds a validated entry of one release through the [`CacheView`],
+//! [`VersionCache`] and [`ReleaseSource`] ports.
+//!
 //! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
 //! ports, [`resolve`], [`prepare`], [`run_dispatch`], [`dispatch_failure_reply`],
 //! [`run_install`] and the capture, dispatch, install and legacy launch contracts exist in every
@@ -89,6 +93,7 @@ pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
 pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, ViewFiles};
 pub use versions::{
     Access, CacheError, CacheView, CatalogError, CatalogFault, DefaultError, DiscoveryError, Entry,
-    EntryFault, HeldEntry, LockedDefaults, Publication, Published, ReleaseCatalog, Removal,
-    Removed, Retirement, UserDefaults, Wanted, compare_versions, latest_stable, sort_published,
+    EntryFault, FetchWarning, HeldEntry, LockedDefaults, Publication, Published, Readiness,
+    ReadyError, ReleaseCatalog, Removal, Removed, Retirement, UserDefaults, Wanted,
+    compare_versions, ensure_ready, latest_stable, resolve_wanted, sort_published,
 };

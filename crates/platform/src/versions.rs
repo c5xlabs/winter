@@ -1,10 +1,13 @@
-//! Version discovery, ordering and narrow local coordination ports.
+//! Version discovery, ordering, guarded acquisition and narrow local coordination ports.
 
 use std::cmp::Ordering;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{ConfigFiles, DispatchError, Release, ReleaseSource, Role, SourceError, Version};
+use crate::{
+    ConfigFiles, DispatchError, InstallError, InstallOutcome, Release, ReleaseSource, Role,
+    SourceError, Version, VersionCache,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wanted {
@@ -138,6 +141,127 @@ pub fn latest_stable(
         .map(|p| p.version)
         .max_by(compare_versions)
         .ok_or(DiscoveryError::NoStable)
+}
+
+/// The exact version `wanted` asks of `role` on `target`.
+///
+/// An exact request passes through without reading `catalog`. The latest one reads it once and
+/// names the highest stable release, whether or not that release can then be acquired. A `None`
+/// catalog is offline access.
+pub fn resolve_wanted(
+    wanted: Wanted,
+    role: Role,
+    target: &'static str,
+    catalog: Option<&dyn ReleaseCatalog>,
+) -> Result<Version, DiscoveryError> {
+    match wanted {
+        Wanted::Exact(version) => Ok(version),
+        Wanted::Latest => latest_stable(catalog, role, target),
+    }
+}
+
+/// A fetched release whose published entry may not be durable yet.
+#[derive(Debug)]
+pub struct FetchWarning {
+    pub release: Release,
+    pub error: io::Error,
+}
+
+/// What [`ensure_ready`] came to.
+pub struct Readiness {
+    /// The guard over the validated entry, or why there is none.
+    pub entry: Result<Box<dyn HeldEntry>, ReadyError>,
+    /// The warning of a fetch this call committed, whether or not the entry was then held.
+    pub warning: Option<FetchWarning>,
+}
+
+/// Why [`ensure_ready`] holds no entry.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadyError {
+    /// The release is absent and there is no source to fetch it from.
+    #[error("{} {} is not cached", .release.role.name(), .release.version.as_str())]
+    Missing { release: Release },
+    /// The entry seen or fetched was not there, or was another, by the time it was held.
+    #[error(
+        "cache entry for {} {} changed; retry",
+        .release.role.name(),
+        .release.version.as_str()
+    )]
+    Changed { release: Release },
+    /// The entry is there and cannot be used.
+    #[error("{cause}")]
+    Cache {
+        release: Release,
+        #[source]
+        cause: CacheError,
+    },
+    #[error(transparent)]
+    Install(InstallError),
+}
+
+/// Holds a validated cache entry of exactly `release`, fetching it first only when it is absent.
+///
+/// The entry is inspected through `view` before anything else: one that is invalid or unreadable
+/// is refused without reaching `cache` or `source`. An absent one is installed through `cache`
+/// from `source`, and a `None` source is offline access. No other release is ever tried.
+pub fn ensure_ready(
+    release: &Release,
+    cache_home: &Path,
+    view: &dyn CacheView,
+    cache: &dyn VersionCache,
+    source: Option<&dyn ReleaseSource>,
+) -> Readiness {
+    let mut warning = None;
+    let entry = acquire(release, cache_home, view, cache, source, &mut warning);
+    Readiness { entry, warning }
+}
+
+fn acquire(
+    release: &Release,
+    cache_home: &Path,
+    view: &dyn CacheView,
+    cache: &dyn VersionCache,
+    source: Option<&dyn ReleaseSource>,
+    warning: &mut Option<FetchWarning>,
+) -> Result<Box<dyn HeldEntry>, ReadyError> {
+    let refused = |cause| ReadyError::Cache {
+        release: release.clone(),
+        cause,
+    };
+    let changed = || ReadyError::Changed {
+        release: release.clone(),
+    };
+    match view.inspect(cache_home, release).map_err(refused)? {
+        Entry::Ready(_) => {}
+        Entry::Invalid(fault) => return Err(refused(CacheError::Invalid(fault))),
+        Entry::Absent => {
+            let source = source.ok_or_else(|| ReadyError::Missing {
+                release: release.clone(),
+            })?;
+            let outcome = cache
+                .install(release, cache_home, source)
+                .map_err(ReadyError::Install)?;
+            if let InstallOutcome::Fetched {
+                sync_warning: Some(error),
+            } = outcome
+            {
+                *warning = Some(FetchWarning {
+                    release: release.clone(),
+                    error,
+                });
+            }
+        }
+    }
+    let held = view
+        .hold(cache_home, release)
+        .map_err(|cause| match cause {
+            CacheError::Missing | CacheError::Changed => changed(),
+            cause => refused(cause),
+        })?;
+    if held.release() != release {
+        return Err(changed());
+    }
+    Ok(held)
 }
 
 #[derive(Debug)]

@@ -22,7 +22,9 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   an input that cannot be captured. It reads nothing from the process.
 - `versions.rs` owns release ordering and discovery, and the separate catalog, cache observation, retirement and user
   defaults ports. Entry, removal and defaults guards encapsulate adapter-owned handles; publication distinguishes a
-  committed warning from a rejected write. These contracts have no host adapters or command routes yet.
+  committed warning from a rejected write. It also owns `resolve_wanted`, the exact version a request names, and
+  `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it. The catalog,
+  cache observation, retirement and user defaults ports have no host adapters yet, and no command route uses these.
 - `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
   version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement, the lock,
