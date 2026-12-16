@@ -824,7 +824,8 @@ mod dispatch {
             (Role::Workspace, "config/winter/config.toml"),
         ] {
             let mut process = RecordingProcess::default();
-            let reply = dispatch_failure_reply(dispatch(role, &env, &files, &mut process));
+            let error = dispatch(role, &env, &files, &mut process);
+            let reply = dispatch_failure_reply(error, &env.inherited);
             assert!(process.seen.is_empty());
             assert_eq!(reply.exit_code, 127);
             assert!(reply.stdout.is_empty());
@@ -851,7 +852,7 @@ mod dispatch {
                 request.executable,
                 versions.join("runner/1.1.0/x/bin/winter-runner")
             );
-            let reply = dispatch_failure_reply(error);
+            let reply = dispatch_failure_reply(error, &env.inherited);
             assert_eq!(reply.exit_code, 126);
             assert!(reply.stdout.is_empty());
             let text = String::from_utf8(reply.stderr).unwrap();

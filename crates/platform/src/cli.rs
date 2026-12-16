@@ -11,6 +11,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use crate::dispatch::{DispatchError, DispatchRequest, HANDOFF, Role, Selection};
 use crate::install::{
     InstallFailure, InstallOutcome, InstallReport, InstallRequest, InvalidReleaseRepo, ReleaseFork,
+    repo_variable,
 };
 use crate::legacy::{LegacyError, LegacyRequest};
 #[cfg(feature = "dev-sample")]
@@ -412,7 +413,11 @@ pub fn launch_failure_reply(error: LaunchError) -> Reply {
 
 /// Renders the reply for a failed component dispatch: exit 127 when nothing is selected or
 /// cached, 126 otherwise.
-pub fn dispatch_failure_reply(error: DispatchError) -> Reply {
+///
+/// An uncached selection gains a second line naming the install command that fetches it. When
+/// `inherited` holds the role's release repository variable, whatever its value, the command
+/// unsets it so that it fetches into the cache dispatch searched.
+pub fn dispatch_failure_reply(error: DispatchError, inherited: &[(OsString, OsString)]) -> Reply {
     let selected = |selection: &Selection| {
         format!(
             "{} {} (from {})",
@@ -452,9 +457,23 @@ pub fn dispatch_failure_reply(error: DispatchError) -> Reply {
             126,
         ),
     };
+    let mut stderr = format!("winter: cannot run {subject}: {}\n", detail.trim_end());
+    if let DispatchError::NotCached { selection, .. } = &error {
+        let key = repo_variable(selection.role);
+        let unset = if inherited.iter().any(|(name, _)| name == key.as_str()) {
+            format!("env -u {key} ")
+        } else {
+            String::new()
+        };
+        stderr.push_str(&format!(
+            "winter: run `{unset}winter install {} {}` to fetch it\n",
+            selection.role.name(),
+            selection.version.as_str()
+        ));
+    }
     Reply {
         stdout: Vec::new(),
-        stderr: format!("winter: cannot run {subject}: {}\n", detail.trim_end()).into_bytes(),
+        stderr: stderr.into_bytes(),
         exit_code,
     }
 }
@@ -1599,7 +1618,7 @@ mod tests {
             ),
         ];
         for (error, exit_code, prefix, body) in cases {
-            let reply = dispatch_failure_reply(error);
+            let reply = dispatch_failure_reply(error, &[]);
             let text = String::from_utf8(reply.stderr).unwrap();
             assert!(reply.stdout.is_empty());
             assert_eq!(reply.exit_code, exit_code, "{text}");
@@ -1607,6 +1626,52 @@ mod tests {
             assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
             for part in body {
                 assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_uncached_selection_names_the_command_that_installs_it() {
+        let reply = |role, inherited: &[(OsString, OsString)]| {
+            let error = DispatchError::NotCached {
+                selection: Selection {
+                    role,
+                    version: Version::parse("1.9.2").unwrap(),
+                    source: SelectionSource::Pin {
+                        file: "/src/pin.toml".into(),
+                    },
+                },
+                dir: "/cache/dir".into(),
+            };
+            let reply = dispatch_failure_reply(error, inherited);
+            assert!(reply.stdout.is_empty());
+            assert_eq!(reply.exit_code, 127);
+            String::from_utf8(reply.stderr).unwrap()
+        };
+        let variables = [
+            (Role::Workspace, "WINTER_WORKSPACE_RELEASE_REPO"),
+            (Role::Hub, "WINTER_HUB_RELEASE_REPO"),
+            (Role::Runner, "WINTER_RUNNER_RELEASE_REPO"),
+        ];
+        for (role, own) in variables {
+            let name = role.name();
+            let lines = |unset: &str| {
+                format!(
+                    "winter: cannot run {name}: version 1.9.2 (from /src/pin.toml) is not \
+                     cached; expected /cache/dir\n\
+                     winter: run `{unset}winter install {name} 1.9.2` to fetch it\n"
+                )
+            };
+            assert_eq!(reply(role, &[]), lines(""));
+            let unrelated: Vec<(OsString, OsString)> = variables
+                .iter()
+                .filter(|(other, _)| *other != role)
+                .map(|(_, key)| (key.into(), "example/fork".into()))
+                .collect();
+            assert_eq!(reply(role, &unrelated), lines(""));
+            for value in ["example/fork", "", "https://user:secret@example.invalid"] {
+                let inherited = [(own.into(), value.into())];
+                assert_eq!(reply(role, &inherited), lines(&format!("env -u {own} ")));
             }
         }
     }
