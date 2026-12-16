@@ -14,11 +14,14 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use winter_platform::{
-    CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest, HostFiles,
-    HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Process, Reply, Request,
-    Route, UnixProcess, capture_failure_reply, classify, control_reply, dispatch_failure_reply,
-    legacy_failure_reply, note_closed_standard_streams, run_dispatch, run_legacy,
-    standard_stream_was_closed, terminate_by_signal, usage_reply, xdg_homes,
+    CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest,
+    GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallRequest, InstallScope,
+    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, Process, ReleaseFork,
+    ReleaseSource, Reply, Request, Route, UnixProcess, VersionCache, capture_failure_reply,
+    classify, control_reply, dispatch_failure_reply, install_capture_failure_reply, install_reply,
+    invalid_release_repo_reply, legacy_failure_reply, note_closed_standard_streams,
+    rehearsal_reply, run_dispatch, run_install, run_legacy, standard_stream_was_closed,
+    terminate_by_signal, usage_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};
@@ -73,6 +76,15 @@ fn main() -> ExitCode {
     let mut stderr = Inherited::stream(2);
     let mut cwd = std::env::current_dir;
     let mut environment = || std::env::vars_os().collect();
+    let mut releases = |inherited: &[(OsString, OsString)], fork: Option<&ReleaseFork>| {
+        let source = GitHubReleases::from_environment(inherited, identity.version, Limits::DEFAULT);
+        let source = match fork {
+            Some(fork) => source.with_release_fork(fork),
+            None => source,
+        };
+        Box::new(source) as Box<dyn ReleaseSource>
+    };
+    let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
     let host = Host {
         cwd: &mut cwd,
         environment: &mut environment,
@@ -80,6 +92,8 @@ fn main() -> ExitCode {
         legacy: &mut HostLegacySetup,
         process: &mut UnixProcess,
         diagnostics: &mut stderr,
+        releases: &mut releases,
+        cache: &cache,
     };
     let outcome = run(std::env::args_os().collect(), launched, identity, host);
     let code = write_reply(&outcome.reply, &mut stdout, &mut stderr);
@@ -102,7 +116,13 @@ struct Host<'a> {
     process: &'a mut dyn Process,
     /// Receives the launcher's verbose line.
     diagnostics: &'a mut dyn Write,
+    /// Builds the release source of one install from its snapshot and rehearsal fork.
+    releases: &'a mut ReleaseSources<'a>,
+    cache: &'a dyn VersionCache,
 }
+
+type ReleaseSources<'a> =
+    dyn FnMut(&[(OsString, OsString)], Option<&ReleaseFork>) -> Box<dyn ReleaseSource> + 'a;
 
 /// How the launcher ends when it was not replaced.
 struct Outcome {
@@ -129,6 +149,7 @@ fn run(argv: Vec<OsString>, launched: SystemTime, identity: CliIdentity, host: H
     let verbose = classification.verbose;
     match classification.route {
         Route::Foundation(Request::Control(control)) => control_reply(control, identity).into(),
+        Route::Foundation(Request::Install(request)) => install(request, host),
         #[cfg(feature = "dev-sample")]
         Route::Foundation(Request::Sample(request)) => {
             match run_sample(request, (host.environment)(), host.process) {
@@ -167,6 +188,53 @@ fn modern(request: DispatchRequest, verbose: bool, host: Host) -> Outcome {
         Err(_) if process.failed => unwritten().into(),
         Err(error) => dispatch_failure_reply(error).into(),
     }
+}
+
+/// Installs component releases into the version cache, or into a fork's own cache when the
+/// named release is rehearsed. Only the unnamed form reads the working directory.
+fn install(request: InstallRequest, host: Host) -> Outcome {
+    let refused = |error| Outcome::from(install_capture_failure_reply(error));
+    let inherited = (host.environment)();
+    let homes = match xdg_homes(&inherited) {
+        Ok(homes) => homes,
+        Err(error) => return refused(error),
+    };
+    let fork = match ReleaseFork::for_request(&request, &inherited) {
+        Ok(fork) => fork,
+        Err(error) => {
+            let (_, version) = request
+                .release
+                .expect("only a named release reads an override");
+            return invalid_release_repo_reply(error, &version).into();
+        }
+    };
+    let home = match &fork {
+        Some(fork) => fork.cache_home(&homes.cache_home),
+        None => homes.cache_home.clone(),
+    };
+    let source = (host.releases)(&inherited, fork.as_ref());
+    let scope = match request.release {
+        Some((role, version)) => InstallScope::Release(role, version),
+        None => {
+            let cwd = match (host.cwd)() {
+                Ok(cwd) => cwd,
+                Err(error) => return refused(CaptureError::WorkingDirectory(error)),
+            };
+            InstallScope::Selected(DispatchEnv {
+                cwd,
+                config_home: homes.config_home,
+                cache_home: homes.cache_home,
+                target: TARGET,
+                inherited,
+            })
+        }
+    };
+    let report = run_install(scope, TARGET, &home, host.files, host.cache, &*source);
+    match &fork {
+        Some(fork) => rehearsal_reply(fork, &home, report),
+        None => install_reply(report),
+    }
+    .into()
 }
 
 /// Hands a legacy command, or `init`, to the Python CLI. Needs no XDG directory and no `HOME`.
@@ -285,6 +353,8 @@ mod tests {
     use std::path::Path;
     use std::process::ExitStatus;
     use std::time::Duration;
+
+    use winter_platform::{InstallError, InstallOutcome, Release, SourceError};
 
     use super::*;
 
@@ -436,6 +506,39 @@ mod tests {
         }
     }
 
+    /// Records each release and cache home, and finds every release present.
+    struct Cache<'a>(&'a Log);
+
+    impl VersionCache for Cache<'_> {
+        fn install(
+            &self,
+            release: &Release,
+            cache_home: &Path,
+            _: &dyn ReleaseSource,
+        ) -> Result<InstallOutcome, InstallError> {
+            self.0.push(format!(
+                "cache {:?} {} in {}",
+                release.role,
+                release.version.as_str(),
+                cache_home.display()
+            ));
+            Ok(InstallOutcome::AlreadyPresent)
+        }
+    }
+
+    /// The cache double only takes the source along.
+    struct UnusedSource;
+
+    impl ReleaseSource for UnusedSource {
+        fn checksum(&self, _: &Release) -> Result<[u8; 32], SourceError> {
+            panic!("the source was called");
+        }
+
+        fn download(&self, _: &Release, _: &mut dyn Write) -> Result<String, SourceError> {
+            panic!("the source was called");
+        }
+    }
+
     struct Ran {
         outcome: Outcome,
         events: Vec<String>,
@@ -495,6 +598,16 @@ mod tests {
             };
             let mut written = Vec::new();
             let mut broken = FailWrite;
+            let mut releases = |_: &[(OsString, OsString)], fork: Option<&ReleaseFork>| {
+                log.push(match fork {
+                    Some(fork) => {
+                        format!("releases {:?} {}", fork.role(), fork.repository())
+                    }
+                    None => "releases".to_owned(),
+                });
+                Box::new(UnusedSource) as Box<dyn ReleaseSource>
+            };
+            let cache = Cache(&log);
             let host = Host {
                 cwd: &mut cwd,
                 environment: &mut environment,
@@ -506,6 +619,8 @@ mod tests {
                 } else {
                     &mut written
                 },
+                releases: &mut releases,
+                cache: &cache,
             };
             let argv = std::iter::once("winter")
                 .chain(args.iter().copied())
@@ -756,6 +871,145 @@ mod tests {
             assert_eq!(ran.outcome.reply.exit_code, code);
             assert!(ran.replaced.is_empty());
         }
+    }
+
+    #[test]
+    fn install_route_captures_the_working_directory_for_the_selected_form_only() {
+        for args in [
+            &["install", "hub", "2.0.0"][..],
+            &["-v", "install", "hub", "2.0.0"],
+        ] {
+            let ran = Scenario::default().run(args);
+            assert_eq!(
+                ran.events,
+                ["environment", "releases", "cache Hub 2.0.0 in /cache"],
+                "{args:?}"
+            );
+            assert_eq!(
+                ran.outcome.reply,
+                reply("hub 2.0.0 already-present\n", "", 0)
+            );
+            assert!(ran.diagnostics.is_empty() && ran.replaced.is_empty());
+        }
+
+        let ran = Scenario::default().run(&["install"]);
+        assert_eq!(count(&ran, "environment"), 1);
+        assert_eq!(count(&ran, "cwd"), 1);
+        assert_eq!(count(&ran, "releases"), 1);
+        assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1);
+        assert!(ran.events.contains(&"read /work/.winterrc".to_owned()));
+        assert_eq!(
+            ran.outcome.reply,
+            reply("hub 1.0.0 already-present\n", "", 0)
+        );
+    }
+
+    #[test]
+    fn install_route_capture_failures_exit_126_before_any_cache_call() {
+        for args in [&["install"][..], &["install", "hub", "2.0.0"]] {
+            let scenario = Scenario {
+                env: vec![],
+                ..Scenario::default()
+            };
+            let ran = scenario.run(args);
+            assert_eq!(ran.events, ["environment"], "{args:?}");
+            assert_eq!(ran.outcome.reply.exit_code, 126);
+            assert!(ran.outcome.reply.stdout.is_empty());
+            let text = stderr(&ran);
+            assert!(text.starts_with("winter: cannot install: HOME"), "{text}");
+        }
+
+        let scenario = Scenario {
+            cwd: None,
+            ..Scenario::default()
+        };
+        let ran = scenario.run(&["install"]);
+        assert_eq!(ran.events, ["environment", "releases", "cwd"]);
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        let text = stderr(&ran);
+        assert!(
+            text.starts_with("winter: cannot install: ") && text.contains("cwd-cause"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn install_route_refuses_an_invalid_override_before_either_adapter() {
+        let mut scenario = Scenario::default();
+        scenario.env.push((
+            "WINTER_HUB_RELEASE_REPO".into(),
+            "https://u:p@host/r".into(),
+        ));
+        let ran = scenario.run(&["install", "hub", "2.0.0"]);
+        assert_eq!(ran.events, ["environment"]);
+        assert_eq!(
+            ran.outcome.reply,
+            reply(
+                "hub 2.0.0 failed\n",
+                "winter: cannot install hub 2.0.0: WINTER_HUB_RELEASE_REPO must be owner/repo\n",
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn install_route_hands_over_only_the_named_roles_fork_and_cache_home() {
+        let forks = || {
+            let mut scenario = Scenario::default();
+            scenario.env.extend(entries(&[
+                ("WINTER_WORKSPACE_RELEASE_REPO", "a/workspace"),
+                ("WINTER_HUB_RELEASE_REPO", "a/hub"),
+                ("WINTER_RUNNER_RELEASE_REPO", "a/runner"),
+            ]));
+            scenario
+        };
+        for (role, name) in [
+            ("workspace", "Workspace"),
+            ("hub", "Hub"),
+            ("runner", "Runner"),
+        ] {
+            let ran = forks().run(&["install", role, "2.0.0"]);
+            let home = format!("/cache/winter/rehearsals/a/{role}");
+            assert_eq!(
+                ran.events,
+                [
+                    "environment".to_owned(),
+                    format!("releases {name} a/{role}"),
+                    format!("cache {name} 2.0.0 in {home}"),
+                ]
+            );
+            assert_eq!(
+                ran.outcome.reply,
+                reply(
+                    &format!("{role} 2.0.0 already-present\n"),
+                    &format!("winter: {role} rehearsal from a/{role}; XDG_CACHE_HOME={home}\n"),
+                    0
+                )
+            );
+        }
+
+        let ran = forks().run(&["install"]);
+        assert_eq!(count(&ran, "releases"), 1);
+        assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1);
+        assert!(ran.outcome.reply.stderr.is_empty());
+
+        let mut other = Scenario::default();
+        other
+            .env
+            .push(("WINTER_RUNNER_RELEASE_REPO".into(), "a/runner".into()));
+        let ran = other.run(&["install", "hub", "2.0.0"]);
+        assert_eq!(
+            ran.events,
+            ["environment", "releases", "cache Hub 2.0.0 in /cache"]
+        );
+
+        let mut unknown = Scenario::default();
+        unknown
+            .env
+            .push(("WINTER_FLEET_RELEASE_REPO".into(), "a/fleet".into()));
+        let ran = unknown.run(&["install", "fleet", "2.0.0"]);
+        assert_eq!(ran.outcome.reply.exit_code, 2);
+        assert!(ran.events.is_empty());
     }
 
     #[test]

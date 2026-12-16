@@ -38,6 +38,7 @@ fn foundation(args: Vec<OsString>) -> Result<Request, winter_platform::UsageErro
 fn reply(args: Vec<OsString>) -> Reply {
     match foundation(args) {
         Ok(Request::Control(control)) => control_reply(control, ID),
+        Ok(Request::Install(_)) => panic!("unexpected install request"),
         #[cfg(feature = "dev-sample")]
         Ok(Request::Sample(_)) => panic!("unexpected sample request"),
         Err(error) => usage_reply(error),
@@ -867,7 +868,7 @@ mod install {
     use super::*;
     use winter_platform::{
         InstallError, InstallFailure, InstallOutcome, InstallReport, InstallScope, Release,
-        ReleaseSource, RoleResult, SourceError, Version, VersionCache, run_install,
+        ReleaseSource, RoleResult, SourceError, Version, VersionCache, install_reply, run_install,
     };
 
     const CWD: &str = "/srv/app";
@@ -1171,6 +1172,34 @@ mod install {
         );
         assert_eq!(cache.installed(), expected(&[(Role::Hub, "2.0.0")]));
         assert_eq!(report.unselected, None);
+    }
+
+    #[test]
+    fn a_report_renders_in_role_order_with_its_exit_code() {
+        let files = MemoryFiles::default().with(
+            RC,
+            versions(&[
+                ("runner", "3.0.0"),
+                ("hub", "2.0.0"),
+                ("workspace", "1.0.0"),
+            ]),
+        );
+        let cache = RecordingCache::answering(&[
+            (Role::Hub, Answer::Present),
+            (Role::Runner, Answer::Refuse),
+        ]);
+
+        let reply = install_reply(run(selected(), &files, &cache));
+
+        assert_eq!(
+            String::from_utf8(reply.stdout).unwrap(),
+            "workspace 1.0.0 fetched\nhub 2.0.0 already-present\nrunner 3.0.0 failed\n"
+        );
+        assert_eq!(
+            String::from_utf8(reply.stderr).unwrap(),
+            "winter: cannot install runner 3.0.0: not a usable component: refused\n"
+        );
+        assert_eq!(reply.exit_code, 1);
     }
 
     #[test]

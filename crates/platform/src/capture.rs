@@ -9,14 +9,14 @@ use std::path::PathBuf;
 use crate::cli::Reply;
 use crate::dispatch::Role;
 
-/// The directories modern dispatch reads, both absolute.
+/// The directories modern dispatch and install read and write under, both absolute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XdgHomes {
     pub config_home: PathBuf,
     pub cache_home: PathBuf,
 }
 
-/// Why the inputs of a dispatch could not be captured.
+/// Why the inputs of a dispatch or an install could not be captured.
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
     #[error("cannot read the working directory: {0}")]
@@ -57,6 +57,15 @@ pub fn capture_failure_reply(role: Option<Role>, error: CaptureError) -> Reply {
     Reply {
         stdout: Vec::new(),
         stderr: format!("winter: cannot run {subject}: {error}\n").into_bytes(),
+        exit_code: 126,
+    }
+}
+
+/// Renders the reply for a failed capture of an install, exit 126.
+pub fn install_capture_failure_reply(error: CaptureError) -> Reply {
+    Reply {
+        stdout: Vec::new(),
+        stderr: format!("winter: cannot install: {error}\n").into_bytes(),
         exit_code: 126,
     }
 }
@@ -131,6 +140,19 @@ mod tests {
         let derived = xdg_homes(&[("HOME".into(), native.clone())]).unwrap();
         assert_eq!(derived.config_home, Path::new(&native).join(".config"));
         assert_eq!(derived.cache_home, Path::new(&native).join(".cache"));
+    }
+
+    #[test]
+    fn an_install_capture_failure_exits_126() {
+        let reply = install_capture_failure_reply(CaptureError::Home {
+            variable: "XDG_CACHE_HOME",
+        });
+        assert!(reply.stdout.is_empty() && reply.exit_code == 126);
+        assert_eq!(
+            String::from_utf8(reply.stderr).unwrap(),
+            "winter: cannot install: HOME must be set to an absolute path because XDG_CACHE_HOME \
+             does not name one\n"
+        );
     }
 
     #[test]

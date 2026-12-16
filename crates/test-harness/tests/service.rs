@@ -10,6 +10,8 @@ use winter_test_harness::{
 mod dispatch;
 #[path = "service/handoff.rs"]
 mod handoff;
+#[path = "service/install.rs"]
+mod install;
 #[path = "service/legacy_fixture.rs"]
 mod legacy_fixture;
 #[path = "service/legacy_leases.rs"]

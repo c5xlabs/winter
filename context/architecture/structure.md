@@ -51,7 +51,7 @@ Each step of a dispatch has one owner. A route's rules are the doc comments on t
 | Legacy selection   | `legacy.rs::select`                                        | The `LegacySelection`: the target workspace, the selected source and the original working directory                           |
 | Legacy setup       | `legacy.rs::prepare_launch`, behind the `LegacySetup` port | The order of lease, synchronization and bootstrap write, and the legacy CLI's environment                                     |
 | Process descriptor | `process.rs::ExecRequest`                                  | The executable, arguments, working directory, whole environment and descriptors of a replacement                              |
-| Composition root   | `crates/cli/src/main.rs`                                   | `Host`, the one bundle of host effects, and which of them each route's function (`modern`, `legacy`) uses                     |
+| Composition root   | `crates/cli/src/main.rs`                                   | `Host`, the one bundle of host effects, and which of them each route's function (`install`, `modern`, `legacy`) uses          |
 | Rendering and exit | `cli.rs` and `capture.rs` reply functions, `main.rs`       | See [Errors and replies](#errors-and-replies)                                                                                 |
 
 - **Target and selected source.** The target workspace and its permission come from the original working directory;
@@ -70,20 +70,21 @@ Each step of a dispatch has one owner. A route's rules are the doc comments on t
 
 A route's inputs and effects are injected through these seams. `crates/cli/src/main.rs` alone reads `std::env` and fills
 `Host` with the host adapters; a test fills the same seam with a double. `main.rs` captures the working directory and
-one environment snapshot only for a route that needs them, and only component dispatch derives XDG directories.
+one environment snapshot only for a route that needs them, and only component dispatch and install derive XDG
+directories. Install captures the working directory only when no release is named.
 
-| Seam                           | Port                                                                                                | Host adapter                                    |
-| ------------------------------ | --------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| Working directory, environment | `Host.cwd` and `Host.environment`, captured into `DispatchEnv`/`LegacyEnv`                          | `std::env`                                      |
-| Launch instant                 | The `launched` argument of `run`, rendered into `LegacyEnv.launch_time`                             | `SystemTime::now()` at entry to `main`          |
-| Selection files and manifests  | `ConfigFiles`                                                                                       | `HostFiles`                                     |
-| Version cache                  | `VersionCache`; its adapter reads manifests through `ConfigFiles` and has a private durability port | `install/cache.rs::HostVersionCache`            |
-| Legacy source lookups          | `LegacyFiles`, private; extends `ConfigFiles` and changes nothing                                   | `HostFiles`                                     |
-| Dependency synchronizer        | `Synchronizer`, private                                                                             | `legacy/uv.rs::UvSynchronizer`                  |
-| Legacy setup as a whole        | `LegacySetup`                                                                                       | `HostLegacySetup`, which composes the two above |
-| Release source                 | `ReleaseSource`                                                                                     | `install/github.rs::GitHubReleases`             |
-| Process replacement            | `Process`                                                                                           | `UnixProcess`, wrapped by `main.rs::Announcing` |
-| Launcher diagnostics           | `Host.diagnostics`                                                                                  | `main.rs::Inherited` over descriptor 2          |
+| Seam                           | Port                                                                                                                | Host adapter                                    |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| Working directory, environment | `Host.cwd` and `Host.environment`, captured into `DispatchEnv`/`LegacyEnv`                                          | `std::env`                                      |
+| Launch instant                 | The `launched` argument of `run`, rendered into `LegacyEnv.launch_time`                                             | `SystemTime::now()` at entry to `main`          |
+| Selection files and manifests  | `ConfigFiles`                                                                                                       | `HostFiles`                                     |
+| Version cache                  | `Host.cache`, a `VersionCache`; its adapter reads manifests through `ConfigFiles` and has a private durability port | `install/cache.rs::HostVersionCache`            |
+| Legacy source lookups          | `LegacyFiles`, private; extends `ConfigFiles` and changes nothing                                                   | `HostFiles`                                     |
+| Dependency synchronizer        | `Synchronizer`, private                                                                                             | `legacy/uv.rs::UvSynchronizer`                  |
+| Legacy setup as a whole        | `LegacySetup`                                                                                                       | `HostLegacySetup`, which composes the two above |
+| Release source                 | `Host.releases`, building a `ReleaseSource` from the snapshot and any `ReleaseFork`                                 | `install/github.rs::GitHubReleases`             |
+| Process replacement            | `Process`                                                                                                           | `UnixProcess`, wrapped by `main.rs::Announcing` |
+| Launcher diagnostics           | `Host.diagnostics`                                                                                                  | `main.rs::Inherited` over descriptor 2          |
 
 The private ports are injected inside the platform: `prepare_launch` takes them as parameters, and `HostLegacySetup`
 passes the host ones. `venv.rs` and `bootstrap.rs` have no port; tests run them against a temporary directory.
@@ -97,7 +98,8 @@ snapshot.
 ## Write boundaries
 
 - **Foundation.** A control or a usage error uses no member of `Host`. The sample handoff uses the environment snapshot
-  and the process port, and writes nothing.
+  and the process port, and writes nothing. The install request writes only through `Host.cache`, within the Install
+  boundary.
 - **Modern.** `resolve` and `prepare` hold only a `ConfigFiles`, whose one method reads. A modern dispatch writes
   nothing before the replacement.
 - **Legacy.** Selection holds only a `LegacyFiles`, so a refused selection has written nothing. Every write belongs to
@@ -114,9 +116,9 @@ snapshot.
   but absent is never rewritten or removed. The adapter reads an existing entry only through `ConfigFiles`, as dispatch
   does, and never runs a component.
 
-No dispatch route writes a `.winterrc`, a cached release or a user default. The one file the launcher creates that
-selection also reads is `init`'s empty `.winter/config.toml`. For the paths a run of the checkout CLI touches, see
-[the route table](../tooling/development.md#checkout-cli).
+No route writes a `.winterrc` or a user default, and no modern or legacy route writes a cached release. The one file the
+launcher creates that selection also reads is `init`'s empty `.winter/config.toml`. For the paths a run of the checkout
+CLI touches, see [the route table](../tooling/development.md#checkout-cli).
 
 ## Errors and replies
 
@@ -125,13 +127,16 @@ The platform never writes a stream. Each error a route returns is a `thiserror` 
 into `DispatchError::InvalidConfig`. `main.rs` chooses the renderer and alone writes stdout and stderr. The only text it
 formats itself is the verbose line and the diagnostic for a reply it could not write to stdout.
 
-| Error           | Raised in                          | Rendered by              | Stderr prefix                                                                            |
-| --------------- | ---------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------- |
-| `UsageError`    | `cli.rs`                           | `usage_reply`            | clap's own rendering                                                                     |
-| `CaptureError`  | `main.rs`, `capture.rs::xdg_homes` | `capture_failure_reply`  | `winter: cannot run <group>:` or `winter: cannot run legacy workspace:`                  |
-| `DispatchError` | `dispatch.rs`, `selection.rs`      | `dispatch_failure_reply` | `winter: cannot run <group>:`, with the version and its source file once one is selected |
-| `LegacyError`   | `legacy.rs` and its children       | `legacy_failure_reply`   | `winter: cannot run legacy workspace:`                                                   |
-| `LaunchError`   | `sample.rs`                        | `launch_failure_reply`   | `winter: development sample handoff failed:`                                             |
+| Error                                       | Raised in                                     | Rendered by                                                             | Stderr prefix                                                                                      |
+| ------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `UsageError`                                | `cli.rs`                                      | `usage_reply`                                                           | clap's own rendering                                                                               |
+| `CaptureError`                              | `main.rs`, `capture.rs::xdg_homes`            | `capture_failure_reply`                                                 | `winter: cannot run <group>:` or `winter: cannot run legacy workspace:`                            |
+| `DispatchError`                             | `dispatch.rs`, `selection.rs`                 | `dispatch_failure_reply`                                                | `winter: cannot run <group>:`, with the version and its source file once one is selected           |
+| `LegacyError`                               | `legacy.rs` and its children                  | `legacy_failure_reply`                                                  | `winter: cannot run legacy workspace:`                                                             |
+| `LaunchError`                               | `sample.rs`                                   | `launch_failure_reply`                                                  | `winter: development sample handoff failed:`                                                       |
+| `InstallError`, or `InstallFailure::Config` | `install.rs` and its children; `selection.rs` | `install_reply`, led by the source line of `rehearsal_reply` for a fork | `winter: cannot install <role> <version>:`, without the version when its selection file is invalid |
+| Install `CaptureError`                      | `main.rs`, `capture.rs::xdg_homes`            | `install_capture_failure_reply`                                         | `winter: cannot install:`                                                                          |
+| `InvalidReleaseRepo`                        | `install.rs`                                  | `invalid_release_repo_reply`                                            | `winter: cannot install <role> <version>:`                                                         |
 
 The exit code of each variant is in its renderer, and `main.rs` changes it in two cases. A stream failure exits 1: a
 reply it cannot write, or a verbose line it cannot write, which ends the launch with nothing more
@@ -147,8 +152,9 @@ launcher then ends by that signal, provided the reply was written.
 
 ## Conventions
 
-- `cli.rs::command` builds the clap `Command`. The component groups, legacy forwarding and `init` appear in it as help
-  text only: a registered subcommand would take precedence over a legacy command name.
+- `cli.rs::command` builds the clap `Command`. `install` is its one registered subcommand, a name no legacy command has.
+  The component groups, legacy forwarding and `init` appear in it as help text only: a registered subcommand would take
+  precedence over a legacy command name.
 - `cli.rs::classify` is the one parser. It discards argv[0] and leaves each route's tail unread; the raw `sample` tail
   never reaches clap.
 - `crates/cli/build.rs` exports the compile target, which `main.rs` injects into dispatch. It also adds the ad-hoc
