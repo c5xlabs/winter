@@ -26,6 +26,10 @@
 //! that blocks therefore ends itself by a deadline of its own, stand-ins, stub scripts and the
 //! development sample's `wait` alike; keep it so.
 //!
+//! [`online_invocation`] is that invocation with both release endpoints at loopback fixtures and
+//! only the [`OnlineInput`]s a test names; [`online_environment`] is the same network variables
+//! as pairs, for an in-process component.
+//!
 //! [`write_script`] writes an executable shell script that stands in for an external program.
 //!
 //! The dispatch fixtures build the trees a launcher reads: [`write_cached_component`] caches a
@@ -64,6 +68,7 @@
 
 pub mod architecture;
 mod dispatch;
+mod online;
 mod release_fixtures;
 mod running;
 mod script;
@@ -72,6 +77,7 @@ pub use dispatch::{
     Control, Descriptor, HOST_TARGET, Record, StandIn, UvEnd, assert_no_ancestor_selection,
     enable_legacy, write_cached_component, write_legacy_source, write_linked_uv, write_stub_uv,
 };
+pub use online::{OnlineInput, ProxyVariable, online_environment, online_invocation};
 pub use release_fixtures::{
     ArchiveVariant, CollectionPage, FIXTURE_CA, FixtureArchive, FixtureConnectProxy,
     FixtureReleaseSource, Hold, RecordedRequest, ReleaseRow, RequestKind, SourceResponse,
@@ -172,7 +178,14 @@ pub struct RuntimeFixture {
 }
 impl RuntimeFixture {
     pub fn new() -> io::Result<Self> {
-        let root = tempdir()?;
+        Self::within(tempdir()?)
+    }
+    /// A tree under `parent`, for a test of what is above it.
+    #[cfg(test)]
+    pub(crate) fn new_in(parent: &Path) -> io::Result<Self> {
+        Self::within(tempfile::tempdir_in(parent)?)
+    }
+    fn within(root: tempfile::TempDir) -> io::Result<Self> {
         // Children report the resolved path as their working directory (macOS temporary
         // directories sit behind a symlink), so expose the resolved path everywhere.
         let real = root.path().canonicalize()?;

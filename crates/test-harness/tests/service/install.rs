@@ -13,30 +13,22 @@ use std::time::{Duration, Instant};
 
 use winter_test_harness::{
     ArchiveVariant, FIXTURE_CA, FixtureConnectProxy, FixtureReleaseSource, HOST_TARGET, Hold,
-    Invocation, Observation, RuntimeFixture, SourceResponse, Termination, TestSignal,
-    build_fixture_archive, invoke, start,
+    Invocation, Observation, OnlineInput, ProxyVariable, RuntimeFixture, SourceResponse,
+    Termination, TestSignal, build_fixture_archive, invoke, online_invocation, start,
 };
 
-use winter_platform::Limits;
+use winter_platform::{Limits, Role};
 
 use super::{Inputs, args, inputs, isolated};
 
 const WORKSPACE: &str = "c5xlabs/winter-workspace";
 const FLEET: &str = "c5xlabs/winter-fleet";
 const SCRIPT: &[u8] = b"#!/bin/sh\necho \"stand-in workspace $*\"\n";
-const BASES: [&str; 2] = ["WINTER_RELEASE_DOWNLOAD_URL", "WINTER_RELEASE_API_URL"];
-/// The release bases and every proxy variable, in either case. Each one a launch sets must name a
-/// loopback fixture; the bases are always set, so no request can reach a default host.
-const ENDPOINTS: [&str; 8] = [
-    "WINTER_RELEASE_DOWNLOAD_URL",
-    "WINTER_RELEASE_API_URL",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "HTTP_PROXY",
-    "http_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-];
+/// The workspace role rehearsed from `repo`.
+fn rehearse(repo: &str) -> OnlineInput<'_> {
+    OnlineInput::ReleaseRepo(Role::Workspace, repo)
+}
+
 /// A bound on every wait for another process, well inside the invocation timeout.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -132,54 +124,36 @@ impl Installer {
         );
     }
 
-    /// A launch with both bases at the fixture source's loopback HTTP endpoint, then `overrides`.
-    fn call(&self, arguments: &[&str], overrides: &[(&str, &str)]) -> Invocation {
-        let mut call = self.fixture.invocation(&self.input.cli);
+    /// An online launch against the fixture source with `inputs`.
+    fn call(&self, arguments: &[&str], inputs: &[OnlineInput]) -> Invocation {
+        let mut call = self.online(&self.input.cli, inputs);
         call.args = args(arguments);
-        self.configure(call, overrides)
+        call
+    }
+
+    fn online(&self, executable: impl Into<PathBuf>, inputs: &[OnlineInput]) -> Invocation {
+        let mut call = online_invocation(&self.fixture, executable, &self.source, inputs);
+        call.timeout = PATIENCE + Duration::from_secs(10);
+        call
     }
 
     /// Runs `command` as a shell would, with the built launcher first on `PATH` as `winter`.
-    fn shell(&self, command: &str, overrides: &[(&str, &str)]) -> Observation {
+    fn shell(&self, command: &str, inputs: &[OnlineInput]) -> Observation {
         let bin = self.fixture.path().join("bin");
         let launcher = bin.join("winter");
         if !launcher.exists() {
             symlink(&self.input.cli, launcher).unwrap();
             *self.written.borrow_mut() = outside_cache(self.fixture.path());
         }
-        let mut call = self.fixture.invocation("/bin/sh");
+        let mut call = self.online("/bin/sh", inputs);
         call.args = args(&["-c", command]);
         let path = format!("{}:/usr/bin:/bin", bin.display());
         call.env.insert("PATH".into(), path.into());
-        invoke(self.configure(call, overrides)).unwrap()
+        invoke(call).unwrap()
     }
 
-    /// `call` with both release bases at the fixture source and `overrides` added.
-    fn configure(&self, mut call: Invocation, overrides: &[(&str, &str)]) -> Invocation {
-        call.timeout = PATIENCE + Duration::from_secs(10);
-        for base in BASES {
-            call.env
-                .insert(base.into(), self.source.http_base.clone().into());
-        }
-        for (name, value) in overrides {
-            call.env.insert((*name).into(), (*value).into());
-        }
-        for name in ENDPOINTS {
-            if let Some(value) = call.env.get(std::ffi::OsStr::new(name)) {
-                let value = value.to_str().unwrap();
-                assert!(
-                    ["http://127.0.0.1:", "https://127.0.0.1:"]
-                        .iter()
-                        .any(|loopback| value.starts_with(loopback)),
-                    "{name}={value} is not a loopback fixture"
-                );
-            }
-        }
-        call
-    }
-
-    fn run(&self, arguments: &[&str], overrides: &[(&str, &str)]) -> Observation {
-        invoke(self.call(arguments, overrides)).unwrap()
+    fn run(&self, arguments: &[&str], inputs: &[OnlineInput]) -> Observation {
+        invoke(self.call(arguments, inputs)).unwrap()
     }
 
     /// Runs the launcher and checks its whole stdout and exit code; returns its stderr.
@@ -187,15 +161,23 @@ impl Installer {
         self.expect_with(&[], arguments, code, stdout)
     }
 
-    /// [`expect`](Self::expect) with `overrides` added to the launcher's environment.
+    /// [`expect`](Self::expect) with `inputs` added to the launcher's environment.
     fn expect_with(
         &self,
-        overrides: &[(&str, &str)],
+        inputs: &[OnlineInput],
         arguments: &[&str],
         code: i32,
         stdout: &str,
     ) -> String {
-        observed(&self.run(arguments, overrides), arguments, code, stdout)
+        observed(&self.run(arguments, inputs), arguments, code, stdout)
+    }
+
+    /// [`expect`](Self::expect) with `home`, a cache home in the fixture tree, as `XDG_CACHE_HOME`.
+    fn expect_in(&self, home: &Path, arguments: &[&str], code: i32, stdout: &str) -> String {
+        assert!(home.starts_with(self.fixture.path()), "{}", home.display());
+        let mut call = self.call(arguments, &[]);
+        call.env.insert("XDG_CACHE_HOME".into(), home.into());
+        observed(&invoke(call).unwrap(), arguments, code, stdout)
     }
 
     /// Writes a file of the tree outside the cache, which the drop check then expects.
@@ -318,10 +300,13 @@ fn the_command_an_uncached_dispatch_names_makes_it_run() {
         let installer = Installer::new();
         installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
         installer.write("cwd/.winterrc", "[versions]\nworkspace = \"1.0.0\"\n");
-        let overrides: Vec<(&str, &str)> = value.map(|v| (VARIABLE, v)).into_iter().collect();
+        let inputs: Vec<OnlineInput> = value
+            .map(|v| OnlineInput::ReleaseRepo(Role::Workspace, v))
+            .into_iter()
+            .collect();
         let dispatch = ["workspace", "hello"];
 
-        let stderr = installer.expect_with(&overrides, &dispatch, 127, "");
+        let stderr = installer.expect_with(&inputs, &dispatch, 127, "");
         let lines: Vec<&str> = stderr.lines().collect();
         assert_eq!(lines.len(), 2, "{stderr}");
         let command = lines[1]
@@ -332,7 +317,7 @@ fn the_command_an_uncached_dispatch_names_makes_it_run() {
         assert_eq!(command, format!("{unset}winter install workspace 1.0.0"));
         assert!(installer.source.requests().is_empty());
 
-        let result = installer.shell(command, &overrides);
+        let result = installer.shell(command, &inputs);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.termination, Termination::Code(0), "{stderr}");
         assert_eq!(result.stdout, b"workspace 1.0.0 fetched\n", "{stderr}");
@@ -344,7 +329,7 @@ fn the_command_an_uncached_dispatch_names_makes_it_run() {
         let rehearsals = installer.fixture.path().join("cache/winter/rehearsals");
         assert!(!rehearsals.exists(), "{value:?}");
 
-        installer.expect_with(&overrides, &dispatch, 0, "stand-in workspace hello\n");
+        installer.expect_with(&inputs, &dispatch, 0, "stand-in workspace hello\n");
     }
 }
 
@@ -354,7 +339,10 @@ fn a_rehearsed_release_is_fetched_from_the_fork() {
     installer.publish("example/workspace-fork", "1.0.0", "winter-workspace");
 
     let stderr = installer.expect_with(
-        &[("WINTER_WORKSPACE_RELEASE_REPO", "example/workspace-fork")],
+        &[OnlineInput::ReleaseRepo(
+            Role::Workspace,
+            "example/workspace-fork",
+        )],
         &["install", "workspace", "1.0.0"],
         0,
         "workspace 1.0.0 fetched\n",
@@ -588,11 +576,7 @@ fn https_is_trusted_only_through_the_named_authority() {
     let https = installer.source.https_base.clone();
     let moved = SourceResponse::Redirect(format!("{https}{archive}"));
     installer.source.set_responses(&archive, vec![moved]);
-    let trusted = [
-        (BASES[0], https.as_str()),
-        (BASES[1], https.as_str()),
-        ("SSL_CERT_FILE", ca.to_str().unwrap()),
-    ];
+    let trusted = [OnlineInput::Base(&https), OnlineInput::SslCertFile(&ca)];
     let stderr = installer.expect_with(&trusted, &named, 0, "workspace 1.0.0 fetched\n");
     assert!(stderr.is_empty(), "{stderr}");
     assert_eq!(installer.source.count(&archive), 2);
@@ -601,7 +585,7 @@ fn https_is_trusted_only_through_the_named_authority() {
     let installer = Installer::new();
     installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
     let https = installer.source.https_base.clone();
-    let untrusted = [(BASES[0], https.as_str()), (BASES[1], https.as_str())];
+    let untrusted = [OnlineInput::Base(&https)];
     let stderr = installer.expect_with(&untrusted, &named, 1, failed);
     assert!(stderr.starts_with(network), "{stderr}");
     assert!(listing(&installer.cache()).is_empty());
@@ -611,15 +595,11 @@ fn https_is_trusted_only_through_the_named_authority() {
     installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
     installer.publish(WORKSPACE, "2.0.0", "winter-workspace");
     let empty = installer.write("trust/empty.pem", "");
-    let empty = ("SSL_CERT_FILE", empty.to_str().unwrap());
+    let empty = OnlineInput::SslCertFile(&empty);
     installer.expect_with(&[empty], &named, 0, "workspace 1.0.0 fetched\n");
     let https = installer.source.https_base.clone();
     let stderr = installer.expect_with(
-        &[
-            empty,
-            (BASES[0], https.as_str()),
-            (BASES[1], https.as_str()),
-        ],
+        &[empty, OnlineInput::Base(&https)],
         &["install", "workspace", "2.0.0"],
         1,
         "workspace 2.0.0 failed\n",
@@ -660,11 +640,7 @@ fn a_trusted_https_redirect_to_loopback_http_is_refused() {
     let https = installer.source.https_base.clone();
 
     let stderr = installer.expect_with(
-        &[
-            (BASES[0], https.as_str()),
-            (BASES[1], https.as_str()),
-            ("SSL_CERT_FILE", ca.to_str().unwrap()),
-        ],
+        &[OnlineInput::Base(&https), OnlineInput::SslCertFile(&ca)],
         &["install", "workspace", "1.0.0"],
         1,
         "workspace 1.0.0 failed\n",
@@ -684,11 +660,12 @@ fn a_trusted_https_redirect_to_loopback_http_is_refused() {
 
 #[test]
 fn only_https_proxy_tunnels_and_no_proxy_bypasses_it() {
-    for (case, tunnelled) in [
-        (&[("HTTPS_PROXY", "")][..], true),
-        (&[("HTTPS_PROXY", ""), ("NO_PROXY", "127.0.0.1")][..], false),
-        (&[("ALL_PROXY", "")][..], false),
-        (&[("HTTP_PROXY", "")][..], false),
+    use ProxyVariable::{All, Http, Https};
+    for (variable, no_proxy, tunnelled) in [
+        (Https, None, true),
+        (Https, Some("127.0.0.1"), false),
+        (All, None, false),
+        (Http, None, false),
     ] {
         let installer = Installer::new();
         installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
@@ -697,22 +674,14 @@ fn only_https_proxy_tunnels_and_no_proxy_bypasses_it() {
             .unwrap();
         let proxy = FixtureConnectProxy::new(vec![address]).unwrap();
         let url = format!("http://{}", proxy.address);
-        let overrides: Vec<(&str, &str)> = case
-            .iter()
-            .map(|&(name, value)| {
-                (
-                    name,
-                    if value.is_empty() {
-                        url.as_str()
-                    } else {
-                        value
-                    },
-                )
-            })
+        let inputs: Vec<OnlineInput> = [OnlineInput::Proxy(variable, &url)]
+            .into_iter()
+            .chain(no_proxy.map(OnlineInput::NoProxy))
             .collect();
+        let case = (variable, no_proxy);
 
         installer.expect_with(
-            &overrides,
+            &inputs,
             &["install", "workspace", "1.0.0"],
             0,
             "workspace 1.0.0 fetched\n",
@@ -745,7 +714,7 @@ fn a_present_release_needs_no_reachable_source() {
     installer.expect(&named, 0, "workspace 1.0.0 fetched\n");
     let requests = installer.source.requests().len();
     let closed = closed_base();
-    let offline = [(BASES[0], closed.as_str()), (BASES[1], closed.as_str())];
+    let offline = [OnlineInput::Base(&closed)];
 
     let stderr = installer.expect_with(&offline, &named, 0, "workspace 1.0.0 already-present\n");
     assert!(stderr.is_empty(), "{stderr}");
@@ -759,7 +728,6 @@ fn forks_at_the_official_version_keep_their_own_entries() {
     const VERSION: &str = "2.0.0-rc.1";
     const FIRST: &str = "example-a/winter-workspace";
     const SECOND: &str = "example-b/winter-workspace";
-    const REPO: &str = "WINTER_WORKSPACE_RELEASE_REPO";
     let installer = Installer::new();
     for (repo, label) in [
         (WORKSPACE, "official"),
@@ -777,11 +745,11 @@ fn forks_at_the_official_version_keep_their_own_entries() {
         )
     };
 
-    let stderr = installer.expect_with(&[(REPO, FIRST)], &named, 0, &fetched);
+    let stderr = installer.expect_with(&[rehearse(FIRST)], &named, 0, &fetched);
     assert_eq!(stderr, rehearsal(FIRST));
     let stderr = installer.expect(&named, 0, &fetched);
     assert!(stderr.is_empty(), "{stderr}");
-    let stderr = installer.expect_with(&[(REPO, SECOND)], &named, 0, &fetched);
+    let stderr = installer.expect_with(&[rehearse(SECOND)], &named, 0, &fetched);
     assert_eq!(stderr, rehearsal(SECOND));
     for repo in [WORKSPACE, FIRST, SECOND] {
         let archive = archive_path(repo, VERSION, "winter-workspace");
@@ -795,17 +763,12 @@ fn forks_at_the_official_version_keep_their_own_entries() {
     let dispatch = ["workspace", "hi"];
     for (repo, label) in [(FIRST, "first fork"), (SECOND, "second fork")] {
         let home = installer.fork_home(repo);
-        let home = ("XDG_CACHE_HOME", home.to_str().unwrap());
-        installer.expect_with(&[home], &dispatch, 0, &format!("{label} hi\n"));
+        installer.expect_in(&home, &dispatch, 0, &format!("{label} hi\n"));
     }
-    installer.expect_with(&[(REPO, FIRST)], &dispatch, 0, "official hi\n");
+    installer.expect_with(&[rehearse(FIRST)], &dispatch, 0, "official hi\n");
 
     let closed = closed_base();
-    let offline = [
-        (BASES[0], closed.as_str()),
-        (BASES[1], closed.as_str()),
-        (REPO, FIRST),
-    ];
+    let offline = [OnlineInput::Base(&closed), rehearse(FIRST)];
     let stderr = installer.expect_with(
         &offline,
         &named,
@@ -836,9 +799,9 @@ fn each_role_is_rehearsed_from_its_own_repository() {
         installer.publish_labelled(fork, version, executable, &format!("fork {role}"));
     }
     let all = [
-        ("WINTER_WORKSPACE_RELEASE_REPO", WORKSPACE_FORK),
-        ("WINTER_HUB_RELEASE_REPO", FLEET_FORK),
-        ("WINTER_RUNNER_RELEASE_REPO", FLEET_FORK),
+        OnlineInput::ReleaseRepo(Role::Workspace, WORKSPACE_FORK),
+        OnlineInput::ReleaseRepo(Role::Hub, FLEET_FORK),
+        OnlineInput::ReleaseRepo(Role::Runner, FLEET_FORK),
     ];
 
     for (role, version, executable, official, fork) in roles {
@@ -878,8 +841,7 @@ fn each_role_is_rehearsed_from_its_own_repository() {
     );
     for (role, _, _, _, fork) in roles {
         let home = installer.fork_home(fork);
-        let home = ("XDG_CACHE_HOME", home.to_str().unwrap());
-        installer.expect_with(&[home], &[role, "hi"], 0, &format!("fork {role} hi\n"));
+        installer.expect_in(&home, &[role, "hi"], 0, &format!("fork {role} hi\n"));
     }
 
     let stderr = installer.expect_with(
@@ -896,7 +858,6 @@ fn each_role_is_rehearsed_from_its_own_repository() {
 
 #[test]
 fn a_failed_fork_install_never_falls_back_to_the_official_entry() {
-    const REPO: &str = "WINTER_WORKSPACE_RELEASE_REPO";
     let installer = Installer::new();
     installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
     let named = ["install", "workspace", "1.0.0"];
@@ -927,7 +888,8 @@ fn a_failed_fork_install_never_falls_back_to_the_official_entry() {
 
     for fork in ["example/missing", "example/no-target", "example/corrupt"] {
         let seen = installer.source.requests().len();
-        let stderr = installer.expect_with(&[(REPO, fork)], &named, 1, "workspace 1.0.0 failed\n");
+        let stderr =
+            installer.expect_with(&[rehearse(fork)], &named, 1, "workspace 1.0.0 failed\n");
         assert!(
             stderr.starts_with(&format!("winter: workspace rehearsal from {fork}; ")),
             "{stderr}"
@@ -950,7 +912,7 @@ fn a_failed_fork_install_never_falls_back_to_the_official_entry() {
     let secret = "not-a-repository secret-7f3e";
     let seen = installer.source.requests().len();
     let cache = outside_cache(&installer.cache());
-    let stderr = installer.expect_with(&[(REPO, secret)], &named, 1, "workspace 1.0.0 failed\n");
+    let stderr = installer.expect_with(&[rehearse(secret)], &named, 1, "workspace 1.0.0 failed\n");
     assert_eq!(
         stderr,
         "winter: cannot install workspace 1.0.0: WINTER_WORKSPACE_RELEASE_REPO must be owner/repo\n"
