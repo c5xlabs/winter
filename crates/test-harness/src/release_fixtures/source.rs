@@ -16,10 +16,106 @@ pub const FIXTURE_CA: &[u8] = include_bytes!("certs/ca.pem");
 const IO_BOUND: Duration = Duration::from_secs(2);
 const REQUEST_BOUND: Duration = Duration::from_secs(10);
 
+/// What a request asked for, by the shape of its path, whether or not anything is published there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestKind {
+    /// A page of a repository's release collection.
+    Collection,
+    /// The release of one tag.
+    Tag,
+    Checksum,
+    Archive,
+    /// A path of no release route.
+    Unmatched,
+}
+
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
+    /// The request target, query included.
     pub path: String,
     pub headers: Vec<(String, String)>,
+    pub kind: RequestKind,
+    /// The `owner/name` the path addresses; `None` when unmatched.
+    pub repository: Option<String>,
+    /// The page of a collection request.
+    pub page: Option<u32>,
+}
+
+/// One release of a collection page, as the forge lists it.
+#[derive(Clone, Debug)]
+pub struct ReleaseRow {
+    pub tag_name: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    /// Each asset's name and state.
+    pub assets: Vec<(String, String)>,
+}
+impl ReleaseRow {
+    /// A published, stable release with no assets.
+    pub fn new(tag_name: &str) -> Self {
+        Self {
+            tag_name: tag_name.into(),
+            draft: false,
+            prerelease: false,
+            assets: Vec::new(),
+        }
+    }
+    pub fn asset(mut self, name: &str, state: &str) -> Self {
+        self.assets.push((name.into(), state.into()));
+        self
+    }
+    /// Lists the uploaded archive and checksum of `executable` for `target`.
+    pub fn uploaded(self, executable: &str, target: &str) -> Self {
+        let archive = format!("{executable}-{target}.tar.xz");
+        self.asset(&archive, "uploaded")
+            .asset(&format!("{archive}.sha256"), "uploaded")
+    }
+    fn json(&self) -> serde_json::Value {
+        let assets: Vec<_> = self
+            .assets
+            .iter()
+            .map(|(name, state)| serde_json::json!({"name": name, "state": state}))
+            .collect();
+        serde_json::json!({
+            "tag_name": self.tag_name,
+            "draft": self.draft,
+            "prerelease": self.prerelease,
+            "assets": assets,
+        })
+    }
+}
+
+/// One page of a release collection: its body, and its headers when they replace the default.
+#[derive(Clone, Debug)]
+pub struct CollectionPage {
+    body: Vec<u8>,
+    headers: Option<Vec<(String, String)>>,
+}
+impl CollectionPage {
+    /// The page listing these releases.
+    pub fn rows(rows: &[ReleaseRow]) -> Self {
+        let rows: Vec<_> = rows.iter().map(ReleaseRow::json).collect();
+        Self::raw(serde_json::Value::Array(rows).to_string())
+    }
+    /// A page with exactly these bytes, malformed ones included.
+    pub fn raw(body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            body: body.into(),
+            headers: None,
+        }
+    }
+    /// Sends these headers in place of the default `Link`, so none leaves the page without one.
+    pub fn with_headers(mut self, headers: &[(&str, &str)]) -> Self {
+        self.headers = Some(owned_headers(headers));
+        self
+    }
+}
+
+fn owned_headers(headers: &[(&str, &str)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|&(name, value)| (name.into(), value.into()))
+        .collect()
 }
 
 /// A response override, consumed once for its exact request path.
@@ -32,6 +128,8 @@ pub enum SourceResponse {
     Stall(Duration),
     Hold(Hold, Box<SourceResponse>),
     Redirect(String),
+    /// The inner response with these headers, each replacing a page header of the same name.
+    Headers(Vec<(String, String)>, Box<SourceResponse>),
     Normal,
 }
 
@@ -77,6 +175,7 @@ struct State {
     tags: HashMap<(String, String), Assets>,
     tag_status: HashMap<(String, String), u16>,
     overrides: HashMap<String, VecDeque<SourceResponse>>,
+    collections: HashMap<String, Vec<CollectionPage>>,
     requests: Vec<RecordedRequest>,
     errors: Vec<String>,
 }
@@ -127,7 +226,10 @@ impl FixtureReleaseSource {
             )
             .unwrap();
         let mut threads = Vec::new();
-        for (listener, tls) in [(http, None), (https, Some(Arc::new(config)))] {
+        for (listener, tls, base) in [
+            (http, None, http_base.clone()),
+            (https, Some(Arc::new(config)), https_base.clone()),
+        ] {
             let state = state.clone();
             let stop = stop.clone();
             let on_handshake = on_handshake.clone();
@@ -140,8 +242,9 @@ impl FixtureReleaseSource {
                             let stop = stop.clone();
                             let tls = tls.clone();
                             let on_handshake = on_handshake.clone();
+                            let base = base.clone();
                             workers.push(thread::spawn(move || {
-                                serve(socket, tls, state, stop, &*on_handshake);
+                                serve(socket, tls, &base, state, stop, &*on_handshake);
                             }));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -197,6 +300,20 @@ impl FixtureReleaseSource {
             .or_default()
             .insert((executable.into(), target.into()), (archive, checksum));
     }
+    /// Serves `repo`'s release collection from `pages`, the first being page 1. Each page but
+    /// the last links to the next on the endpoint that was asked, unless its headers are replaced.
+    pub fn set_collection(&self, repo: &str, pages: Vec<CollectionPage>) {
+        self.state
+            .lock()
+            .unwrap()
+            .collections
+            .insert(repo.into(), pages);
+    }
+    /// The request target of one collection page, the key its response overrides take.
+    pub fn collection_path(repo: &str, page: u32) -> String {
+        format!("/repos/{repo}/releases?per_page=100&page={page}")
+    }
+    /// Overrides the next responses to exactly `path`, in order.
     pub fn set_responses(&self, path: &str, responses: Vec<SourceResponse>) {
         self.state
             .lock()
@@ -237,6 +354,7 @@ impl Drop for FixtureReleaseSource {
 fn serve(
     socket: TcpStream,
     tls: Option<Arc<rustls::ServerConfig>>,
+    base: &str,
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
     on_handshake: &dyn Fn(),
@@ -282,7 +400,7 @@ fn serve(
             stream: rustls::StreamOwned::new(connection, socket),
             writing: false,
         };
-        respond(&mut stream, &state, &stop);
+        respond(&mut stream, base, &state, &stop);
         if !stream.stream.conn.is_handshaking() && !stop.load(Ordering::SeqCst) {
             stream.stream.conn.send_close_notify();
             stream.stream.sock.deadline = Instant::now() + IO_BOUND;
@@ -293,7 +411,7 @@ fn serve(
         finish_socket(&mut stream.stream.sock.socket, &stop);
     } else {
         let mut stream = socket;
-        respond(&mut stream, &state, &stop);
+        respond(&mut stream, base, &state, &stop);
         finish_socket(&mut stream, &stop);
     }
 }
@@ -379,7 +497,7 @@ fn finish_socket(socket: &mut TcpStream, stop: &AtomicBool) {
         }
     }
 }
-fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &AtomicBool) {
+fn respond(stream: &mut (impl Read + Write), base: &str, state: &Mutex<State>, stop: &AtomicBool) {
     let mut input = Vec::new();
     let mut byte = [0];
     let deadline = Instant::now() + REQUEST_BOUND;
@@ -422,11 +540,15 @@ fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &Atomic
         .collect();
     let (mut response, normal) = {
         let mut s = state.lock().unwrap();
+        let (kind, repository, page) = classify(path);
+        let normal = lookup(&s, base, path, kind, repository.as_deref(), page);
         s.requests.push(RecordedRequest {
             path: path.into(),
             headers,
+            kind,
+            repository,
+            page,
         });
-        let normal = lookup(&s, path);
         let response = s
             .overrides
             .get_mut(path)
@@ -434,8 +556,14 @@ fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &Atomic
             .unwrap_or(SourceResponse::Normal);
         (response, normal)
     };
+    let (status, mut body, page_headers) = normal;
+    let mut added = Vec::new();
     loop {
         match response {
+            SourceResponse::Headers(headers, next) => {
+                added.extend(headers);
+                response = *next;
+            }
             SourceResponse::Hold(ref hold, ref next) => {
                 let (lock, cv) = &*hold.state;
                 let mut s = lock.lock().unwrap();
@@ -460,9 +588,9 @@ fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &Atomic
             }
             SourceResponse::Stall(duration) => {
                 let head = format!(
-                    "HTTP/1.1 {} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    normal.0,
-                    normal.1.len()
+                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
+                    body.len(),
+                    header_lines(page_headers, added),
                 );
                 if let Err(e) = write_response(stream, head.as_bytes(), &[], stop) {
                     record_error(state, format!("stall response for {path}: {e:?}"));
@@ -477,8 +605,14 @@ fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &Atomic
             _ => break,
         }
     }
-    let (status, mut body) = normal;
-    let mut extra = String::new();
+    // A page's headers describe the page, so a response that serves none drops them.
+    let page_headers = match response {
+        SourceResponse::Status(_) | SourceResponse::RateLimit | SourceResponse::Redirect(_) => {
+            Vec::new()
+        }
+        _ => page_headers,
+    };
+    let mut extra = header_lines(page_headers, added);
     let mut declared = None;
     let status = match response {
         SourceResponse::Normal => status,
@@ -509,7 +643,9 @@ fn respond(stream: &mut (impl Read + Write), state: &Mutex<State>, stop: &Atomic
             body.truncate(n);
             status
         }
-        SourceResponse::Hold(..) | SourceResponse::Stall(..) => unreachable!(),
+        SourceResponse::Hold(..) | SourceResponse::Stall(..) | SourceResponse::Headers(..) => {
+            unreachable!()
+        }
     };
     let head = format!(
         "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
@@ -572,7 +708,79 @@ fn flush_response(
         "response flush deadline or cancellation",
     ))
 }
-fn lookup(s: &State, path: &str) -> (u16, Vec<u8>) {
+fn header_lines(page: Vec<(String, String)>, added: Vec<(String, String)>) -> String {
+    page.iter()
+        .filter(|(name, _)| !added.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+        .chain(&added)
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect()
+}
+
+/// The kind of a request target, the repository it addresses and its collection page.
+fn classify(path: &str) -> (RequestKind, Option<String>, Option<u32>) {
+    let unmatched = (RequestKind::Unmatched, None, None);
+    let segments: Vec<&str> = path.split('/').collect();
+    let repository = |owner: &str, name: &str| Some(format!("{owner}/{name}"));
+    match segments[..] {
+        ["", "repos", owner, name, "releases", "tags", tag] if tag.starts_with('v') => {
+            (RequestKind::Tag, repository(owner, name), None)
+        }
+        ["", "repos", owner, name, query] => query
+            .strip_prefix("releases?per_page=100&page=")
+            .and_then(|page| page.parse().ok())
+            .map_or(unmatched, |page| {
+                (RequestKind::Collection, repository(owner, name), Some(page))
+            }),
+        ["", owner, name, "releases", "download", tag, file] if tag.starts_with('v') => {
+            let kind = if file.ends_with(".tar.xz.sha256") {
+                RequestKind::Checksum
+            } else if file.ends_with(".tar.xz") {
+                RequestKind::Archive
+            } else {
+                return unmatched;
+            };
+            (kind, repository(owner, name), None)
+        }
+        _ => unmatched,
+    }
+}
+
+/// The status, body and headers a request gets with no override.
+type Answer = (u16, Vec<u8>, Vec<(String, String)>);
+
+fn lookup(
+    s: &State,
+    base: &str,
+    path: &str,
+    kind: RequestKind,
+    repository: Option<&str>,
+    page: Option<u32>,
+) -> Answer {
+    if let (RequestKind::Collection, Some(repo), Some(number)) = (kind, repository, page) {
+        let pages = s.collections.get(repo);
+        let found = pages.and_then(|pages| {
+            let index = usize::try_from(number).ok()?.checked_sub(1)?;
+            Some((pages.get(index)?, index + 1 < pages.len()))
+        });
+        return match found {
+            Some((page, more)) => {
+                let headers = page.headers.clone().unwrap_or_else(|| {
+                    if !more {
+                        return Vec::new();
+                    }
+                    let next = FixtureReleaseSource::collection_path(repo, number + 1);
+                    vec![("Link".into(), format!("<{base}{next}>; rel=\"next\""))]
+                });
+                (200, page.body.clone(), headers)
+            }
+            None => (404, Vec::new(), Vec::new()),
+        };
+    }
+    let (status, body) = asset(s, path);
+    (status, body, Vec::new())
+}
+
+fn asset(s: &State, path: &str) -> (u16, Vec<u8>) {
     for ((repo, version), status) in &s.tag_status {
         if path == format!("/repos/{repo}/releases/tags/v{version}") {
             return (
@@ -1319,7 +1527,12 @@ mod tests {
             output: Vec::new(),
         };
         let state = Mutex::new(State::default());
-        respond(&mut stream, &state, &AtomicBool::new(false));
+        respond(
+            &mut stream,
+            "http://fixture",
+            &state,
+            &AtomicBool::new(false),
+        );
         assert!(
             stream.output.starts_with(b"HTTP/1.1 404"),
             "response: {:?}",
@@ -1357,5 +1570,251 @@ mod tests {
             "response: {response:?}"
         );
         assert_eq!(body(&response), b"ab", "response: {response:?}");
+    }
+
+    fn head(response: &[u8]) -> String {
+        let end = response.len() - body(response).len();
+        String::from_utf8(response[..end].to_vec()).unwrap()
+    }
+    fn next_link(base: &str, repo: &str, page: u32) -> String {
+        let path = FixtureReleaseSource::collection_path(repo, page);
+        format!("Link: <{base}{path}>; rel=\"next\"\r\n")
+    }
+    fn versions(response: &[u8]) -> Vec<String> {
+        let rows: serde_json::Value = serde_json::from_slice(body(response)).unwrap();
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["tag_name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn page(tag: &str) -> CollectionPage {
+        CollectionPage::rows(&[ReleaseRow::new(tag)])
+    }
+
+    #[test]
+    fn a_release_row_takes_the_forge_shape() {
+        let source = FixtureReleaseSource::new().unwrap();
+        let mut row = ReleaseRow::new("v1.10.0")
+            .uploaded("winter-hub", "t")
+            .asset("notes", "new");
+        row.prerelease = true;
+        source.set_collection("a/b", vec![CollectionPage::rows(&[row])]);
+        let response = get(
+            &source.http_base,
+            &FixtureReleaseSource::collection_path("a/b", 1),
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(body(&response)).unwrap(),
+            serde_json::json!([{
+                "tag_name": "v1.10.0",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {"name": "winter-hub-t.tar.xz", "state": "uploaded"},
+                    {"name": "winter-hub-t.tar.xz.sha256", "state": "uploaded"},
+                    {"name": "notes", "state": "new"},
+                ],
+            }])
+        );
+    }
+
+    #[test]
+    fn pages_follow_their_registered_order_and_link_to_the_next() {
+        let source = FixtureReleaseSource::new().unwrap();
+        let path = |n| FixtureReleaseSource::collection_path("a/b", n);
+        // Out of version order, with one page's content repeated.
+        source.set_collection("a/b", vec![page("v1"), page("v3"), page("v3")]);
+        for (number, tag) in [(1, "v1"), (2, "v3"), (3, "v3")] {
+            let response = get(&source.http_base, &path(number));
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            assert_eq!(versions(&response), [tag], "page {number}");
+            let link = next_link(&source.http_base, "a/b", number + 1);
+            assert_eq!(head(&response).contains(&link), number < 3, "{number}");
+            assert_eq!(head(&response).contains("Link:"), number < 3, "{number}");
+        }
+        for missing in [
+            path(0),
+            path(4),
+            FixtureReleaseSource::collection_path("c/d", 1),
+        ] {
+            assert!(get(&source.http_base, &missing).starts_with(b"HTTP/1.1 404"));
+        }
+    }
+
+    #[test]
+    fn page_headers_are_replaced_by_the_page_or_by_an_override() {
+        let source = FixtureReleaseSource::new().unwrap();
+        let path = |n| FixtureReleaseSource::collection_path("a/b", n);
+        let skipping = "<http://127.0.0.1:1/x?page=3>; rel=\"next\"";
+        source.set_collection(
+            "a/b",
+            vec![
+                page("v1").with_headers(&[("Link", skipping)]),
+                page("v2").with_headers(&[]),
+                page("v3"),
+            ],
+        );
+        let response = get(&source.http_base, &path(1));
+        assert!(head(&response).contains(&format!("Link: {skipping}\r\n")));
+        assert_eq!(head(&response).matches("Link:").count(), 1);
+        assert!(!head(&get(&source.http_base, &path(2))).contains("Link:"));
+        source.set_responses(
+            &path(1),
+            vec![SourceResponse::Headers(
+                owned_headers(&[("link", "bad"), ("X-Extra", "1")]),
+                Box::new(SourceResponse::Normal),
+            )],
+        );
+        let response = get(&source.http_base, &path(1));
+        assert!(head(&response).contains("link: bad\r\nX-Extra: 1\r\n"));
+        assert!(!head(&response).contains(skipping));
+        assert_eq!(versions(&response), ["v1"]);
+    }
+
+    #[test]
+    fn a_page_fails_once_per_override_and_then_serves_normally() {
+        let source = FixtureReleaseSource::new().unwrap();
+        let first = FixtureReleaseSource::collection_path("a/b", 1);
+        source.set_collection(
+            "a/b",
+            vec![page("v2"), CollectionPage::raw(&b"not json"[..])],
+        );
+        source.set_responses(
+            &first,
+            vec![
+                SourceResponse::Status(503),
+                SourceResponse::RateLimit,
+                SourceResponse::Corrupt,
+            ],
+        );
+        let status = get(&source.http_base, &first);
+        assert!(status.starts_with(b"HTTP/1.1 503"));
+        assert!(!head(&status).contains("Link:"));
+        assert!(head(&get(&source.http_base, &first)).contains("x-ratelimit-remaining: 0"));
+        let corrupt = get(&source.http_base, &first);
+        assert!(serde_json::from_slice::<serde_json::Value>(body(&corrupt)).is_err());
+        assert_eq!(versions(&get(&source.http_base, &first)), ["v2"]);
+        let second = FixtureReleaseSource::collection_path("a/b", 2);
+        assert_eq!(body(&get(&source.http_base, &second)), b"not json");
+    }
+
+    #[test]
+    fn a_held_page_waits_for_release_while_others_are_served() {
+        let source = FixtureReleaseSource::new().unwrap();
+        let path = FixtureReleaseSource::collection_path("a/b", 1);
+        source.set_collection("a/b", vec![page("v1"), page("v2")]);
+        let held = |hold: &Hold| {
+            vec![SourceResponse::Hold(
+                hold.clone(),
+                Box::new(SourceResponse::Normal),
+            )]
+        };
+        let hold = Hold::new(Duration::from_secs(5));
+        source.set_responses(&path, held(&hold));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (base, target) = (source.http_base.clone(), path.clone());
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(base.strip_prefix("http://").unwrap()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(stream, "GET {target} HTTP/1.1\r\n\r\n").unwrap();
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).unwrap();
+            tx.send(out).unwrap();
+        });
+        assert!(hold.wait_for_arrival(Duration::from_secs(1)));
+        // Recorded while still held.
+        assert_eq!(source.count(&path), 1);
+        let other = FixtureReleaseSource::collection_path("a/b", 2);
+        assert_eq!(versions(&get(&source.http_base, &other)), ["v2"]);
+        assert!(rx.try_recv().is_err());
+        hold.release();
+        let response = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(versions(&response), ["v1"]);
+        client.join().unwrap();
+
+        let hold = Hold::new(Duration::from_millis(100));
+        source.set_responses(&path, held(&hold));
+        assert!(get(&source.http_base, &path).is_empty());
+    }
+
+    #[test]
+    fn every_request_is_recorded_with_its_route() {
+        let source = FixtureReleaseSource::new().unwrap();
+        let archive = "/a/b/releases/download/v1/hub-t.tar.xz";
+        let checksum = format!("{archive}.sha256");
+        let collection = FixtureReleaseSource::collection_path("a/b", 7);
+        let repo = Some("a/b");
+        let cases = [
+            (collection.as_str(), RequestKind::Collection, repo, Some(7)),
+            ("/repos/a/b/releases/tags/v1", RequestKind::Tag, repo, None),
+            (checksum.as_str(), RequestKind::Checksum, repo, None),
+            (archive, RequestKind::Archive, repo, None),
+            ("/missing", RequestKind::Unmatched, None, None),
+            (
+                "/repos/a/b/releases?per_page=50&page=1",
+                RequestKind::Unmatched,
+                None,
+                None,
+            ),
+            (
+                "/a/b/releases/download/v1/notes.txt",
+                RequestKind::Unmatched,
+                None,
+                None,
+            ),
+        ];
+        for (path, ..) in cases {
+            assert!(get(&source.http_base, path).starts_with(b"HTTP/1.1 404"));
+        }
+        let requests = source.requests();
+        assert_eq!(requests.len(), cases.len());
+        for (request, (path, kind, repository, page)) in requests.iter().zip(cases) {
+            assert_eq!(request.path, path);
+            assert_eq!(request.kind, kind, "{path}");
+            assert_eq!(request.repository.as_deref(), repository, "{path}");
+            assert_eq!(request.page, page, "{path}");
+            assert!(request.headers.contains(&("x-test".into(), "value".into())));
+        }
+    }
+
+    #[test]
+    fn official_and_fork_repositories_stay_distinct() {
+        let source = FixtureReleaseSource::new().unwrap();
+        for (repo, latest, bytes) in [
+            ("official/fleet", "v1.0.0", &b"official"[..]),
+            ("fork/fleet", "v2.0.0", &b"fork"[..]),
+        ] {
+            source.set_collection(repo, vec![page(latest)]);
+            source.add_asset(repo, "1.0.0", "hub", "t", bytes.to_vec(), vec![]);
+        }
+        for (repo, latest, bytes) in [
+            ("official/fleet", "v1.0.0", &b"official"[..]),
+            ("fork/fleet", "v2.0.0", &b"fork"[..]),
+        ] {
+            let listing = get(
+                &source.http_base,
+                &FixtureReleaseSource::collection_path(repo, 1),
+            );
+            assert_eq!(versions(&listing), [latest]);
+            let path = format!("/{repo}/releases/download/v1.0.0/hub-t.tar.xz");
+            assert_eq!(body(&get(&source.http_base, &path)), bytes);
+        }
+        let attributed: Vec<_> = source
+            .requests()
+            .into_iter()
+            .map(|r| (r.kind, r.repository.unwrap()))
+            .collect();
+        assert_eq!(
+            attributed,
+            [
+                (RequestKind::Collection, "official/fleet".to_owned()),
+                (RequestKind::Archive, "official/fleet".to_owned()),
+                (RequestKind::Collection, "fork/fleet".to_owned()),
+                (RequestKind::Archive, "fork/fleet".to_owned()),
+            ]
+        );
     }
 }
