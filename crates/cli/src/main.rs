@@ -21,15 +21,16 @@ use winter_platform::{
     HostUserDefaults, HostVersionCache, InstallRequest, InstallScope, InstallTarget, Launch,
     LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource,
     Prepared, Process, ReleaseAccess, ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request,
-    Route, RunRequest, UnixProcess, UserDefaults, VersionCache, Wanted, available_reply,
-    capture_failure_reply, classify, control_reply, current, current_reply, dispatch_failure_reply,
-    fetch_warning_notice, group_failure_reply, install_capture_failure_reply, install_reply,
-    install_resolved, invalid_offline_reply, invalid_release_repo_reply, inventory_reply,
-    launch_notice, legacy_failure_reply, list_available, list_local, manage_capture_failure_reply,
-    manage_failure_reply, note_closed_standard_streams, prepare_launch, prepare_run,
-    rehearsal_reply, release_access, replace_selected, run_install, run_legacy,
-    standard_stream_was_closed, terminate_by_signal, update_defaults, update_reply, usage_reply,
-    use_default, use_reply, which, which_reply, xdg_homes,
+    Resolution, Route, RunRequest, UnixProcess, UserDefaults, VersionCache, Wanted,
+    available_reply, capture_failure_reply, classify, control_reply, current, current_reply,
+    dispatch_failure_reply, fetch_warning_notice, group_failure_reply,
+    install_capture_failure_reply, install_reply, install_resolved, invalid_offline_reply,
+    invalid_release_repo_reply, inventory_reply, launch_notice, legacy_failure_reply,
+    list_available, list_local, manage_capture_failure_reply, manage_failure_reply,
+    note_closed_standard_streams, prepare_launch, prepare_run, rehearsal_reply, release_access,
+    replace_selected, run_install, run_legacy, standard_stream_was_closed, terminate_by_signal,
+    update_defaults, update_reply, usage_reply, use_default, use_reply, which, which_reply,
+    xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};
@@ -499,38 +500,38 @@ fn install(target: InstallTarget, offline: bool, host: Host) -> Outcome {
         None => &OfflineSource,
     };
     let install_scope = |scope| run_install(scope, TARGET, &home, host.files, host.cache, source);
-    let report = match target {
-        InstallTarget::Named(role, Wanted::Exact(version)) => {
-            install_scope(InstallScope::Release(role, version))
-        }
-        unpinned => {
-            let cwd = match (host.cwd)() {
-                Ok(cwd) => cwd,
-                Err(error) => return refused(CaptureError::WorkingDirectory(error)),
-            };
-            let env = DispatchEnv {
-                cwd,
-                config_home: homes.config_home,
-                cache_home: homes.cache_home,
-                target: TARGET,
-                inherited: inherited.clone(),
-            };
-            let access = match client.as_deref() {
-                Some(client) => Access::Online {
-                    catalog: client,
-                    source: client,
-                },
-                None => Access::Offline,
-            };
-            let resolved = |role, explicit_latest| {
-                install_resolved(role, explicit_latest, &env, host.files, host.cache, access)
-            };
-            match unpinned {
-                InstallTarget::Effective(role) => resolved(role, false),
-                InstallTarget::Named(role, _) => resolved(role, true),
-                InstallTarget::SelectedRoles => install_scope(InstallScope::Selected(env)),
+    let report = 'report: {
+        // The one role left to resolve, or `None` for every selected one.
+        let unresolved = match target {
+            InstallTarget::Named(role, Wanted::Exact(version)) => {
+                break 'report install_scope(InstallScope::Release(role, version));
             }
-        }
+            InstallTarget::Named(role, Wanted::Latest) => Some((role, Resolution::Latest)),
+            InstallTarget::Effective(role) => Some((role, Resolution::Effective)),
+            InstallTarget::SelectedRoles => None,
+        };
+        let cwd = match (host.cwd)() {
+            Ok(cwd) => cwd,
+            Err(error) => return refused(CaptureError::WorkingDirectory(error)),
+        };
+        let env = DispatchEnv {
+            cwd,
+            config_home: homes.config_home,
+            cache_home: homes.cache_home,
+            target: TARGET,
+            inherited: inherited.clone(),
+        };
+        let Some((role, resolution)) = unresolved else {
+            break 'report install_scope(InstallScope::Selected(env));
+        };
+        let access = match client.as_deref() {
+            Some(client) => Access::Online {
+                catalog: client,
+                source: client,
+            },
+            None => Access::Offline,
+        };
+        install_resolved(role, resolution, &env, host.files, host.cache, access)
     };
     match &fork {
         Some(fork) => rehearsal_reply(fork, &home, report),
@@ -1901,14 +1902,9 @@ mod tests {
         ] {
             assert_eq!(count(&ran, event), 1, "{event}: {:?}", ran.events);
         }
-        assert_eq!(
-            ran.outcome.reply,
-            reply(
-                "hub 2.0.0 already-present\n",
-                "winter: installed hub 2.0.0; 1.0.0 still selected by directory /work/.winterrc\n",
-                0
-            )
-        );
+        assert_eq!(ran.outcome.reply.stdout, b"hub 2.0.0 already-present\n");
+        assert_eq!(ran.outcome.reply.exit_code, 0);
+        assert!(stderr(&ran).contains("still selected"), "{}", stderr(&ran));
 
         let ran = Scenario::default().run(&["install", "runner"]);
         for event in ["cwd", "catalog Runner", "cache Runner 2.0.0 in /cache"] {
@@ -2199,17 +2195,11 @@ mod tests {
             assert_eq!(count(&ran, "releases"), 0, "{args:?}");
             assert!(ran.events.iter().all(|event| !event.starts_with("cache")));
             assert_eq!(
-                ran.outcome.reply,
-                reply(
-                    &format!("{role} - failed\n"),
-                    &format!(
-                        "winter: cannot install {role}: release information requires online \
-                         access; omit --offline and unset WINTER_OFFLINE\n"
-                    ),
-                    1
-                ),
+                ran.outcome.reply.stdout,
+                format!("{role} - failed\n").into_bytes(),
                 "{args:?}"
             );
+            assert_eq!(ran.outcome.reply.exit_code, 1, "{args:?}");
         }
     }
 

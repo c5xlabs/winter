@@ -41,7 +41,7 @@ pub enum InstallTarget {
 /// One explicitly named release, as [`ReleaseFork::for_request`] binds it to a rehearsal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallRequest {
-    /// The one release named on the command line, or `None` for every selected role.
+    /// The one release named on the command line. `None` names none, so no fork applies.
     pub release: Option<(Role, Version)>,
 }
 

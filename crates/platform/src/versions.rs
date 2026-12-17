@@ -168,17 +168,26 @@ pub fn resolve_wanted(
     }
 }
 
-/// Installs the version of `role` that no command line named: the effective selection, or the
-/// latest stable release when the role has none or `explicit_latest` asks for it.
+/// Which version of a role [`install_resolved`] is to resolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    /// The effective selection, or the latest stable release when the role has none.
+    Effective,
+    /// The latest stable release, whatever is selected.
+    Latest,
+}
+
+/// Installs a version of `role` that the command line leaves to be resolved: a role alone asks
+/// for [`Resolution::Effective`], and `latest` for [`Resolution::Latest`].
 ///
 /// The selection is observed once through `files`, and an invalid one fails the role rather than
 /// counting as none. The catalog is read only to find the latest release, which is never
 /// replaced by a lower one. The resolved release is installed into `env.cache_home` as a named
-/// one is. A successful explicit latest reports the selection that names another version, and no
-/// selection is written.
+/// one is. A successful [`Resolution::Latest`] reports the selection that names another version,
+/// and no selection is written.
 pub fn install_resolved(
     role: Role,
-    explicit_latest: bool,
+    resolution: Resolution,
     env: &DispatchEnv,
     files: &dyn ConfigFiles,
     cache: &dyn VersionCache,
@@ -203,7 +212,9 @@ pub fn install_resolved(
         Access::Online { catalog, source } => (Some(catalog), source),
     };
     let wanted = match &selected {
-        Some(selection) if !explicit_latest => Wanted::Exact(selection.version.clone()),
+        Some(selection) if resolution == Resolution::Effective => {
+            Wanted::Exact(selection.version.clone())
+        }
         _ => Wanted::Latest,
     };
     let version = match resolve_wanted(wanted, role, env.target, catalog) {
@@ -225,8 +236,9 @@ pub fn install_resolved(
         source,
     );
     let installed = report.results.iter().all(|entry| entry.result.is_ok());
-    report.still_selected =
-        selected.filter(|selection| explicit_latest && installed && selection.version != version);
+    report.still_selected = selected.filter(|selection| {
+        resolution == Resolution::Latest && installed && selection.version != version
+    });
     report
 }
 

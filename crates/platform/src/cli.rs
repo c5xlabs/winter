@@ -961,15 +961,18 @@ pub fn current_reply(report: &[RoleCurrent]) -> Reply {
     }
 }
 
-/// The cause line of a failed release discovery.
-fn discovery_cause(error: &DiscoveryError) -> String {
+/// The cause line of a failed release discovery of `role`, on `target` when the caller has one.
+fn discovery_cause(role: &str, target: Option<&str>, error: &DiscoveryError) -> String {
     match error {
         DiscoveryError::OfflineCatalog => format!(
             "release information requires online access; omit --offline and unset \
              {OFFLINE_VARIABLE}"
         ),
         DiscoveryError::Catalog(error) => error.to_string(),
-        DiscoveryError::NoStable => error.to_string(),
+        DiscoveryError::NoStable => {
+            let on = target.map_or_else(String::new, |target| format!(" for {target}"));
+            format!("no stable {role} release{on}; inspect `winter list {role} --available`")
+        }
     }
 }
 
@@ -986,7 +989,7 @@ pub fn available_reply(role: Role, result: &Result<Vec<AvailableRow>, AvailableE
         Ok(rows) => rows,
         Err(error) => {
             let cause = match error {
-                AvailableError::Discovery(error) => discovery_cause(error),
+                AvailableError::Discovery(error) => discovery_cause(role, None, error),
                 error => error.to_string(),
             };
             return Reply {
@@ -1082,9 +1085,7 @@ pub fn group_failure_reply(
         LaunchFailure::Discovery { role, error } => {
             let name = role.name();
             let cause = match error {
-                DiscoveryError::NoStable => format!(
-                    "no stable {name} release for {target}; inspect `winter list {name} --available`"
-                ),
+                DiscoveryError::NoStable => discovery_cause(name, Some(target), &error),
                 error => error.to_string(),
             };
             format!("winter: cannot run {name}: {cause}\n")
@@ -1294,13 +1295,7 @@ fn change_cause(
 ) -> String {
     let name = role.name();
     match error {
-        ChangeError::Discovery(DiscoveryError::OfflineCatalog) => format!(
-            "release information requires online access; omit --offline and unset \
-             {OFFLINE_VARIABLE}"
-        ),
-        ChangeError::Discovery(DiscoveryError::NoStable) => format!(
-            "no stable {name} release for {target}; inspect `winter list {name} --available`"
-        ),
+        ChangeError::Discovery(error) => discovery_cause(name, Some(target), error),
         ChangeError::Commit(CommitError::Default(DefaultError::Stale)) => {
             format!("{name} default changed; inspect `winter list {name}` and retry")
         }
@@ -1502,7 +1497,7 @@ fn render_install(report: InstallReport, unset: impl Fn(Role) -> Option<String>)
     for entry in &report.results {
         let role = entry.role.name();
         let version = entry.version.as_ref().map_or("-", Version::as_str);
-        // A selection that could not be read has no version to name.
+        // A version that was not resolved has none to name.
         let subject = match &entry.version {
             Some(version) => format!("{role} {}", version.as_str()),
             None => role.to_owned(),
@@ -1523,18 +1518,11 @@ fn render_install(report: InstallReport, unset: impl Fn(Role) -> Option<String>)
             Err(InstallFailure::Discovery {
                 role,
                 target,
-                error: DiscoveryError::NoStable,
-            }) => {
-                let role = role.name();
-                let cause = format!(
-                    "no stable {role} release for {target}; inspect \
-                     `winter list {role} --available`"
-                );
-                ("failed", Some(cause))
-            }
-            Err(InstallFailure::Discovery { error, .. }) => {
-                ("failed", Some(discovery_cause(error)))
-            }
+                error,
+            }) => (
+                "failed",
+                Some(discovery_cause(role.name(), Some(target), error)),
+            ),
         };
         stdout.push_str(&format!("{role} {version} {outcome}\n"));
         if let Some(cause) = cause {
@@ -1560,7 +1548,9 @@ fn render_install(report: InstallReport, unset: impl Fn(Role) -> Option<String>)
     }
     if let Some(selection) = &report.still_selected {
         for entry in &report.results {
-            if let Some(installed) = &entry.version {
+            if let Some(installed) = &entry.version
+                && entry.role == selection.role
+            {
                 stderr.push_str(&format!(
                     "winter: installed {} {}; {}\n",
                     entry.role.name(),
@@ -3867,7 +3857,15 @@ mod tests {
                 (SelectionSource::Directory { file: file() }, "directory"),
                 (SelectionSource::UserDefault { file: file() }, "default"),
             ] {
-                let mut noted = report(vec![result(Role::Hub, Some("2.0.0"), warned())]);
+                // Only the selected role's own result is noted.
+                let mut noted = report(vec![
+                    result(
+                        Role::Workspace,
+                        Some("3.0.0"),
+                        Ok(InstallOutcome::AlreadyPresent),
+                    ),
+                    result(Role::Hub, Some("2.0.0"), warned()),
+                ]);
                 noted.still_selected = Some(Selection {
                     role: Role::Hub,
                     version: version("1.0.0"),
@@ -3878,7 +3876,11 @@ mod tests {
                 );
                 assert_eq!(
                     install_reply(noted, &[]),
-                    reply("hub 2.0.0 fetched\n", &format!("{WARNING}{notice}"), 0)
+                    reply(
+                        "workspace 3.0.0 already-present\nhub 2.0.0 fetched\n",
+                        &format!("{WARNING}{notice}"),
+                        0
+                    )
                 );
             }
         }

@@ -1076,7 +1076,7 @@ mod install {
     use winter_platform::{
         Access, CatalogError, CatalogFault, DiscoveryError, InstallError, InstallFailure,
         InstallOutcome, InstallReport, InstallScope, Published, Release, ReleaseCatalog,
-        ReleaseSource, RoleResult, SourceError, Version, VersionCache, install_reply,
+        ReleaseSource, Resolution, RoleResult, SourceError, Version, VersionCache, install_reply,
         install_resolved, run_install,
     };
 
@@ -1475,7 +1475,7 @@ mod install {
     /// [`install_resolved`] of `role`, online when a catalog is given.
     fn resolved(
         role: Role,
-        explicit_latest: bool,
+        resolution: Resolution,
         files: &MemoryFiles,
         cache: &RecordingCache,
         catalog: Option<&Catalog>,
@@ -1491,7 +1491,7 @@ mod install {
             catalog,
             source: &UnusedSource,
         });
-        install_resolved(role, explicit_latest, &env, files, cache, access)
+        install_resolved(role, resolution, &env, files, cache, access)
     }
 
     fn read_once(files: &MemoryFiles) {
@@ -1529,7 +1529,13 @@ mod install {
             for online in [true, false] {
                 let catalog = Catalog::releases_of_2();
                 let cache = RecordingCache::default();
-                let report = resolved(role, false, &files, &cache, online.then_some(&catalog));
+                let report = resolved(
+                    role,
+                    Resolution::Effective,
+                    &files,
+                    &cache,
+                    online.then_some(&catalog),
+                );
 
                 assert_eq!(cache.installed(), expected(&[(role, version)]));
                 assert_eq!(summary(&report.results), [(role, Some(version), "fetched")]);
@@ -1546,10 +1552,10 @@ mod install {
             MemoryFiles::default().with(RC, versions(&[("hub", "latest")])),
             MemoryFiles::default().failing(USER, io::ErrorKind::PermissionDenied),
         ] {
-            for explicit_latest in [false, true] {
+            for resolution in [Resolution::Effective, Resolution::Latest] {
                 let catalog = Catalog::releases_of_2();
                 let cache = RecordingCache::default();
-                let report = resolved(Role::Hub, explicit_latest, &broken, &cache, Some(&catalog));
+                let report = resolved(Role::Hub, resolution, &broken, &cache, Some(&catalog));
 
                 assert_eq!(summary(&report.results), [(Role::Hub, None, "config")]);
                 assert!(cache.installed().is_empty() && catalog.asked.borrow().is_empty());
@@ -1560,15 +1566,16 @@ mod install {
     #[test]
     fn an_unselected_role_and_an_explicit_latest_install_the_highest_stable_release() {
         let selected = |version| MemoryFiles::default().with(RC, versions(&[("hub", version)]));
-        for (files, explicit_latest, survivor) in [
-            (MemoryFiles::default(), false, None),
-            (MemoryFiles::default(), true, None),
-            (selected("2.0.0"), true, None),
-            (selected("1.0.0"), true, Some("1.0.0")),
+        use Resolution::{Effective, Latest};
+        for (files, resolution, survivor) in [
+            (MemoryFiles::default(), Effective, None),
+            (MemoryFiles::default(), Latest, None),
+            (selected("2.0.0"), Latest, None),
+            (selected("1.0.0"), Latest, Some("1.0.0")),
         ] {
             let catalog = Catalog::releases_of_2();
             let cache = RecordingCache::default();
-            let report = resolved(Role::Hub, explicit_latest, &files, &cache, Some(&catalog));
+            let report = resolved(Role::Hub, resolution, &files, &cache, Some(&catalog));
 
             assert_eq!(cache.installed(), expected(&[(Role::Hub, "2.0.0")]));
             assert_eq!(*catalog.asked.borrow(), [Role::Hub]);
@@ -1580,7 +1587,13 @@ mod install {
         // A failed install has no success to note.
         let cache = RecordingCache::answering(&[(Role::Hub, Answer::Refuse)]);
         let catalog = Catalog::releases_of_2();
-        let report = resolved(Role::Hub, true, &selected("1.0.0"), &cache, Some(&catalog));
+        let report = resolved(
+            Role::Hub,
+            Resolution::Latest,
+            &selected("1.0.0"),
+            &cache,
+            Some(&catalog),
+        );
         assert_eq!(report.still_selected, None);
     }
 
@@ -1598,7 +1611,7 @@ mod install {
         ] {
             let cache = RecordingCache::default();
             let files = MemoryFiles::default();
-            let report = resolved(Role::Runner, false, &files, &cache, catalog);
+            let report = resolved(Role::Runner, Resolution::Effective, &files, &cache, catalog);
 
             assert_eq!(
                 summary(&report.results),

@@ -22,7 +22,7 @@ use winter_test_harness::{
 use winter_platform::{Limits, Role};
 
 use super::refused_entries::Refusal;
-use super::{Inputs, args, inputs, isolated};
+use super::{Inputs, args, fleet_release, inputs, isolated};
 
 pub(super) const WORKSPACE: &str = "c5xlabs/winter-workspace";
 const FLEET: &str = "c5xlabs/winter-fleet";
@@ -1347,14 +1347,11 @@ fn attributes(path: &Path) -> Vec<String> {
 
 /// A release of `repo` listing the files of every role it serves, flagged as its version reads.
 fn release_row(repo: &str, version: &str) -> ReleaseRow {
-    let executables: &[&str] = match repo {
-        FLEET => &["winter-hub", "winter-runner"],
-        _ => &["winter-workspace"],
+    let tag = format!("v{version}");
+    let mut row = match repo {
+        FLEET => fleet_release(&tag),
+        _ => ReleaseRow::new(&tag).uploaded("winter-workspace", HOST_TARGET),
     };
-    let mut row = ReleaseRow::new(&format!("v{version}"));
-    for executable in executables {
-        row = row.uploaded(executable, HOST_TARGET);
-    }
     row.prerelease = version.contains('-');
     row
 }

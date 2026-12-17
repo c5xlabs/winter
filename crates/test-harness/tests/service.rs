@@ -3,7 +3,8 @@ use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use winter_test_harness::{
-    Observation, ReplyStream, RuntimeFixture, Termination, assert_no_ancestor_selection, invoke,
+    HOST_TARGET, Observation, ReleaseRow, ReplyStream, RuntimeFixture, Termination,
+    assert_no_ancestor_selection, invoke,
 };
 
 #[path = "service/current.rs"]
@@ -164,6 +165,14 @@ fn unrelated_live_process_is_not_a_driver_scope() {
             "stdout: {stdout}\nstderr: {stderr}"
         );
     }
+}
+
+/// A Fleet release with both of its archives for this target, without which neither of its
+/// roles is listed.
+fn fleet_release(tag: &str) -> ReleaseRow {
+    ReleaseRow::new(tag)
+        .uploaded("winter-hub", HOST_TARGET)
+        .uploaded("winter-runner", HOST_TARGET)
 }
 
 /// A fresh runtime tree with no version selection above it.
