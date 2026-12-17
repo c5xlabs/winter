@@ -8,7 +8,8 @@ use winter_platform::{
     SourceError, Version,
 };
 use winter_test_harness::{
-    FixtureConnectProxy, FixtureReleaseSource, RecordedRequest, SourceResponse,
+    FixtureConnectProxy, FixtureReleaseSource, OnlineInput, ProxyVariable, RecordedRequest,
+    SourceResponse, online_environment,
 };
 
 const TARGET: &str = "x86_64-unknown-linux-musl";
@@ -36,17 +37,25 @@ fn release(role: Role) -> Release {
     }
 }
 
-fn snapshot(source: &FixtureReleaseSource, extra: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
-    [
-        ("WINTER_RELEASE_DOWNLOAD_URL", source.http_base.as_str()),
-        ("WINTER_RELEASE_API_URL", source.http_base.as_str()),
-        ("GITHUB_TOKEN", TOKEN),
-    ]
-    .into_iter()
-    .filter(|(key, _)| !extra.iter().any(|(name, _)| name == key))
-    .chain(extra.iter().copied())
-    .map(|(key, value)| (key.into(), value.into()))
-    .collect()
+/// The launch's network variables, with [`TOKEN`] and `inputs`, all on loopback.
+fn snapshot(source: &FixtureReleaseSource, inputs: &[OnlineInput]) -> Vec<(OsString, OsString)> {
+    let inputs: Vec<_> = [OnlineInput::Token(TOKEN)]
+        .into_iter()
+        .chain(inputs.iter().copied())
+        .collect();
+    online_environment(source, &inputs)
+}
+
+/// [`snapshot`] with the values a refusal case needs in place of the fixture's, loopback or not.
+fn refused(source: &FixtureReleaseSource, values: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+    let mut entries = snapshot(source, &[]);
+    entries.retain(|(name, _)| !values.iter().any(|&(replaced, _)| name == replaced));
+    entries.extend(
+        values
+            .iter()
+            .map(|&(name, value)| (name.into(), value.into())),
+    );
+    entries
 }
 
 fn client(source: &FixtureReleaseSource) -> GitHubReleases {
@@ -303,7 +312,7 @@ fn no_request_carries_authorization_and_no_error_text_holds_the_token() {
     );
     errors.push(client.checksum(&release(Role::Runner)).unwrap_err());
     let bad = GitHubReleases::from_environment(
-        &snapshot(
+        &refused(
             &source,
             &[
                 ("HTTPS_PROXY", "socks5://nope"),
@@ -338,8 +347,8 @@ fn a_bound_fork_changes_only_its_role_and_never_falls_back() {
     let snapshot = snapshot(
         &source,
         &[
-            ("WINTER_HUB_RELEASE_REPO", "Example/Fork"),
-            ("WINTER_RUNNER_RELEASE_REPO", "Example/Fork"),
+            OnlineInput::ReleaseRepo(Role::Hub, "Example/Fork"),
+            OnlineInput::ReleaseRepo(Role::Runner, "Example/Fork"),
         ],
     );
     let forked = GitHubReleases::from_environment(&snapshot, "7.6.5-component", limits())
@@ -465,8 +474,8 @@ fn requests_are_tunnelled_through_the_proxy_unless_no_proxy_matches_their_host()
         .unwrap();
     let proxy = FixtureConnectProxy::new(vec![address]).unwrap();
     let proxy_url = format!("http://{}", proxy.address);
-    let through = |extra: &[(&str, &str)]| {
-        let mut entries = vec![("HTTPS_PROXY", proxy_url.as_str())];
+    let through = |extra: &[OnlineInput]| {
+        let mut entries = vec![OnlineInput::Proxy(ProxyVariable::Https, &proxy_url)];
         entries.extend_from_slice(extra);
         GitHubReleases::from_environment(&snapshot(&source, &entries), "7.6.5-component", limits())
     };
@@ -474,14 +483,14 @@ fn requests_are_tunnelled_through_the_proxy_unless_no_proxy_matches_their_host()
     client.checksum(&release(Role::Hub)).unwrap();
     assert_eq!(proxy.authorities(), [address.to_string()]);
 
-    let direct = through(&[("NO_PROXY", " example.com , 127.0.0.1 ,")]);
+    let direct = through(&[OnlineInput::NoProxy(" example.com , 127.0.0.1 ,")]);
     direct.checksum(&release(Role::Hub)).unwrap();
     assert_eq!(
         proxy.authorities().len(),
         1,
         "the bypassed request skipped the proxy"
     );
-    let lowercase = through(&[("no_proxy", "127.0.0.1")]);
+    let lowercase = through(&[OnlineInput::NoProxyLowercase("127.0.0.1")]);
     lowercase.checksum(&release(Role::Hub)).unwrap();
     assert_eq!(proxy.authorities().len(), 1);
 }
@@ -496,7 +505,7 @@ fn an_unusable_base_or_proxy_names_its_variable_and_never_connects() {
         ("HTTPS_PROXY", "not a url"),
     ] {
         let client = GitHubReleases::from_environment(
-            &snapshot(&source, &[(variable, value)]),
+            &refused(&source, &[(variable, value)]),
             "7.6.5-component",
             limits(),
         );

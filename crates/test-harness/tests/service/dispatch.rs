@@ -139,7 +139,7 @@ fn each_cached_component_launches_with_the_others_absent() {
         let executable = cache(
             &fixture.path().join("cache"),
             role,
-            StandIn::Link(&input.process_fixture),
+            StandIn::Copy(&input.process_fixture),
         );
         let tail = [
             OsString::from("a b"),
@@ -183,7 +183,7 @@ fn modern_directories_fall_back_to_home() {
         cache(
             &home.join(".cache"),
             "hub",
-            StandIn::Link(&input.process_fixture),
+            StandIn::Copy(&input.process_fixture),
         );
         let mut call = launcher(&fixture, &input, &["hub"]);
         for key in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
@@ -386,7 +386,7 @@ fn explicit_groups_never_fall_back_to_python() {
         let executable = cache(
             &workspace.fixture.path().join("cache"),
             role,
-            StandIn::Link(&input.process_fixture),
+            StandIn::Copy(&input.process_fixture),
         );
         let release = executable.parent().unwrap().parent().unwrap();
         fs::write(release.join("component.toml"), "role = ").unwrap();
@@ -407,7 +407,7 @@ fn rejected_command_lines_dispatch_nothing() {
     )
     .unwrap();
     for role in ["workspace", "hub"] {
-        cache(&cache_home, role, StandIn::Link(&input.process_fixture));
+        cache(&cache_home, role, StandIn::Copy(&input.process_fixture));
     }
     for args in [
         &["unknown"][..],

@@ -58,7 +58,7 @@ fn component(tree: &Legacy, input: &Inputs, role: &str) -> PathBuf {
         &tree.path("cache"),
         role,
         "1.0.0",
-        StandIn::Link(&input.process_fixture),
+        StandIn::Copy(&input.process_fixture),
     )
     .unwrap()
 }

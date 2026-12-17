@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::write_script;
 
@@ -21,8 +22,13 @@ const PROJECT: &str =
 pub enum StandIn<'a> {
     /// The program at this path, symlinked in under the stand-in's name. Linking the
     /// `winter-process-fixture` binary gives a stand-in that reports a [`Record`] and, unlike a
-    /// shell, leaves the environment as it is.
+    /// shell, leaves the environment as it is. A link is what a refusal case and a legacy
+    /// entrypoint take, and an entry whose program is a system binary such as `/bin/sh`,
+    /// which macOS does not run when copied.
     Link(&'a Path),
+    /// The program at this path, copied in as an executable regular file, as a valid cache
+    /// entry holds its program. [`write_stub_uv`] refuses it.
+    Copy(&'a Path),
     /// A `/bin/sh` script with this body.
     Script(&'a str),
 }
@@ -45,6 +51,7 @@ pub fn write_cached_component(
     fs::create_dir_all(release.join("bin"))?;
     match stand_in {
         StandIn::Link(recorder) => symlink(recorder, &executable)?,
+        StandIn::Copy(program) => copy_executable(program, &executable)?,
         StandIn::Script(body) => write_script(&executable, body)?,
     }
     fs::write(
@@ -55,6 +62,24 @@ pub fn write_cached_component(
         ),
     )?;
     Ok(executable)
+}
+
+/// Copies `program` to `path` as an executable regular file. A child process does the writing:
+/// a write descriptor of this process could be copied into another test's fork and make the
+/// launcher's `execve` fail with `ETXTBSY`.
+fn copy_executable(program: &Path, path: &Path) -> io::Result<()> {
+    // `cp` writes through an existing link, into the program it names.
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let status = Command::new("/bin/cp").arg(program).arg(path).status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "copying the stand-in failed: {status}"
+        )));
+    }
+    fs::set_permissions(path, Permissions::from_mode(0o755))
 }
 
 /// Writes a legacy source tree under `root` and returns its `tools/winter-cli`.
@@ -95,6 +120,11 @@ pub fn write_stub_uv(bin: &Path, entrypoint: StandIn, end: UvEnd) -> io::Result<
     };
     let install = match entrypoint {
         StandIn::Link(recorder) => format!("/bin/ln -sf {}", quoted(recorder)?),
+        StandIn::Copy(_) => {
+            return Err(io::Error::other(
+                "a legacy entrypoint is linked or scripted, never copied",
+            ));
+        }
         StandIn::Script(body) => {
             let template = bin.join("entrypoint-template");
             fs::write(&template, format!("#!/bin/sh\n{body}\n"))?;
@@ -344,6 +374,36 @@ mod tests {
         }
         assert_eq!(Record::decode(b"fd=3:1\0"), None);
         assert_eq!(Record::decode(b"fd=3:1:2:4\0"), None);
+    }
+
+    #[test]
+    fn a_copied_entry_is_a_regular_executable_and_a_linked_one_a_symlink() {
+        let tree = tempfile::tempdir().unwrap();
+        let program = tree.path().join("program");
+        write_script(&program, "echo ran").unwrap();
+        fs::set_permissions(&program, Permissions::from_mode(0o700)).unwrap();
+
+        let linked = write_cached_component(tree.path(), "hub", "1", StandIn::Link(&program));
+        assert!(fs::symlink_metadata(linked.unwrap()).unwrap().is_symlink());
+
+        // Over the link, which leaves the program itself as it was.
+        let copied = write_cached_component(tree.path(), "hub", "1", StandIn::Copy(&program));
+        let copied = copied.unwrap();
+        let meta = fs::symlink_metadata(&copied).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        let output = Command::new(&copied).output().unwrap();
+        assert_eq!(output.stdout, b"ran\n");
+        assert_eq!(fs::metadata(&program).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_stub_uv_refuses_a_copied_entrypoint() {
+        let tree = tempfile::tempdir().unwrap();
+        let bin = tree.path().join("bin");
+        let entrypoint = StandIn::Copy(Path::new("/bin/sh"));
+        assert!(write_stub_uv(&bin, entrypoint, UvEnd::Success).is_err());
+        assert!(!bin.join("uv").exists());
     }
 
     #[test]

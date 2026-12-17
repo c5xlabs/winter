@@ -26,13 +26,19 @@
 //! that blocks therefore ends itself by a deadline of its own, stand-ins, stub scripts and the
 //! development sample's `wait` alike; keep it so.
 //!
+//! [`online_invocation`] is that invocation with both release endpoints at loopback fixtures and
+//! only the [`OnlineInput`]s a test names; [`online_environment`] is the same network variables
+//! as pairs, for an in-process component.
+//!
 //! [`write_script`] writes an executable shell script that stands in for an external program.
 //!
 //! The dispatch fixtures build the trees a launcher reads: [`write_cached_component`] caches a
 //! component under the [`HOST_TARGET`]; [`write_legacy_source`], [`enable_legacy`] and
 //! [`write_stub_uv`] make a legacy workspace or source tree whose synchronizer installs a
-//! [`StandIn`] and ends as a [`UvEnd`] says. Call [`assert_no_ancestor_selection`] before
-//! dispatching from a fixture tree.
+//! [`StandIn`] and ends as a [`UvEnd`] says. A valid cache entry takes [`StandIn::Copy`], a
+//! regular file; [`StandIn::Link`] is for legacy entrypoints, refusal cases and an entry whose
+//! program is a system binary such as `/bin/sh`, which macOS does not run when copied. Call
+//! [`assert_no_ancestor_selection`] before dispatching from a fixture tree.
 //!
 //! `winter-process-fixture` under a program's name stands in for it, steered by the
 //! [`Control`] variables: a recording program whose report decodes to a [`Record`] and which
@@ -64,6 +70,7 @@
 
 pub mod architecture;
 mod dispatch;
+mod online;
 mod release_fixtures;
 mod running;
 mod script;
@@ -72,9 +79,11 @@ pub use dispatch::{
     Control, Descriptor, HOST_TARGET, Record, StandIn, UvEnd, assert_no_ancestor_selection,
     enable_legacy, write_cached_component, write_legacy_source, write_linked_uv, write_stub_uv,
 };
+pub use online::{OnlineInput, ProxyVariable, online_environment, online_invocation};
 pub use release_fixtures::{
-    ArchiveVariant, FIXTURE_CA, FixtureArchive, FixtureConnectProxy, FixtureReleaseSource, Hold,
-    RecordedRequest, SourceResponse, build_fixture_archive,
+    ArchiveVariant, CollectionPage, FIXTURE_CA, FixtureArchive, FixtureConnectProxy,
+    FixtureReleaseSource, Hold, RecordedRequest, ReleaseRow, RequestKind, SourceResponse,
+    build_fixture_archive,
 };
 pub use running::{Running, invoke, live_processes, start};
 pub use script::write_script;
@@ -171,7 +180,14 @@ pub struct RuntimeFixture {
 }
 impl RuntimeFixture {
     pub fn new() -> io::Result<Self> {
-        let root = tempdir()?;
+        Self::within(tempdir()?)
+    }
+    /// A tree under `parent`, for a test of what is above it.
+    #[cfg(test)]
+    pub(crate) fn new_in(parent: &Path) -> io::Result<Self> {
+        Self::within(tempfile::tempdir_in(parent)?)
+    }
+    fn within(root: tempfile::TempDir) -> io::Result<Self> {
         // Children report the resolved path as their working directory (macOS temporary
         // directories sit behind a symlink), so expose the resolved path everywhere.
         let real = root.path().canonicalize()?;
