@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Instant;
 
@@ -23,6 +24,8 @@ use crate::dispatch::{Fault, HANDOFF, entry_dir, validate};
 use crate::selection::{ConfigFiles, read_table};
 
 mod view;
+
+static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 
 /// The adapter of [`VersionCache`] over the host filesystem.
 ///
@@ -96,6 +99,7 @@ enum Judgement {
 /// Where one release lives and what it is called there.
 struct Place<'r> {
     release: &'r Release,
+    home: PathBuf,
     /// The version directory.
     root: PathBuf,
     entry: PathBuf,
@@ -112,6 +116,7 @@ impl<'r> Place<'r> {
         let lock = root.join(format!("{}.lock", release.target));
         Self {
             release,
+            home: cache_home.to_owned(),
             root,
             entry,
             lock,
@@ -136,11 +141,6 @@ impl<'r> Place<'r> {
     fn staging_prefix(&self) -> String {
         format!(".staging-{}-", self.release.target)
     }
-
-    fn staging(&self) -> PathBuf {
-        self.root
-            .join(format!("{}{}", self.staging_prefix(), std::process::id()))
-    }
 }
 
 impl VersionCache for HostVersionCache<'_> {
@@ -151,7 +151,28 @@ impl VersionCache for HostVersionCache<'_> {
         source: &dyn ReleaseSource,
     ) -> Result<InstallOutcome, InstallError> {
         let place = Place::new(release, cache_home);
-        if let Judgement::Present = self.judge(&place)? {
+        let initial = match self.judge(&place) {
+            Err(error @ InstallError::InvalidEntry { .. }) => {
+                // Retirement holds this lock while detaching an entry. Re-observe under
+                // it before deciding that an interrupted observation was corruption.
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&place.lock)
+                {
+                    Ok(file) => {
+                        let _lock = self.wait_lock(&place, file)?;
+                        self.judge(&place)?
+                    }
+                    Err(open_error) if open_error.kind() == io::ErrorKind::NotFound => {
+                        return Err(error);
+                    }
+                    Err(open_error) => return Err(place.cache_error(&place.lock, open_error)),
+                }
+            }
+            result => result?,
+        };
+        if let Judgement::Present = initial {
             sweep_if_free(&place);
             return Ok(InstallOutcome::AlreadyPresent);
         }
@@ -163,10 +184,10 @@ impl VersionCache for HostVersionCache<'_> {
         let lock = self.take_lock(&place)?;
         let fetched = match self.judge(&place) {
             Ok(Judgement::Present) => {
-                sweep(&place).ok();
+                sweep(&place, &lock.0).ok();
                 Ok(InstallOutcome::AlreadyPresent)
             }
-            Ok(Judgement::Absent) => self.fetch(&place, source, sum),
+            Ok(Judgement::Absent) => self.fetch(&place, source, sum, &lock.0),
             Err(error) => Err(error),
         };
         drop(lock);
@@ -227,8 +248,22 @@ impl HostVersionCache<'_> {
             .create(true)
             .truncate(false)
             .mode(0o644)
+            .custom_flags(libc::O_NONBLOCK)
             .open(&place.lock)
             .map_err(|error| place.cache_error(&place.lock, error))?;
+        self.wait_lock(place, file)
+    }
+
+    fn wait_lock(&self, place: &Place, file: File) -> Result<LockHeld, InstallError> {
+        let metadata = file
+            .metadata()
+            .map_err(|error| place.cache_error(&place.lock, error))?;
+        if !metadata.is_file() {
+            return Err(place.cache_error(
+                &place.lock,
+                io::Error::new(io::ErrorKind::InvalidInput, "lock is not a regular file"),
+            ));
+        }
         let started = Instant::now();
         loop {
             match try_flock(&file) {
@@ -252,10 +287,10 @@ impl HostVersionCache<'_> {
         place: &Place,
         source: &dyn ReleaseSource,
         sum: [u8; 32],
+        lock: &File,
     ) -> Result<InstallOutcome, InstallError> {
-        sweep(place).map_err(|(path, error)| place.cache_error(&path, error))?;
-        let staging = place.staging();
-        fs::create_dir(&staging).map_err(|error| place.cache_error(&staging, error))?;
+        sweep(place, lock).map_err(|(path, error)| place.cache_error(&path, error))?;
+        let staging = allocate_staging(place)?;
         let published = self.stage_and_publish(place, source, sum, &staging);
         // The outcome is settled; leftovers are removed by the next sweep when this fails.
         fs::remove_dir_all(&staging).ok();
@@ -458,6 +493,23 @@ impl HostVersionCache<'_> {
     }
 }
 
+fn allocate_staging(place: &Place) -> Result<PathBuf, InstallError> {
+    loop {
+        let sequence = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
+        let path = place.root.join(format!(
+            "{}{}{:020}",
+            place.staging_prefix(),
+            std::process::id(),
+            sequence
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(place.cache_error(&path, error)),
+        }
+    }
+}
+
 /// The manifest as TOML text, or `None` when `handoff` or `executable` is not the plain integer
 /// or string a manifest holds.
 fn manifest_text(
@@ -550,42 +602,27 @@ fn try_flock(file: &File) -> io::Result<bool> {
 /// Clears dead staging when the lock file is there and free at once. It never creates the lock
 /// file and never fails the install.
 fn sweep_if_free(place: &Place) {
-    let Ok(file) = OpenOptions::new().read(true).open(&place.lock) else {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&place.lock)
+    else {
         return;
     };
     if matches!(try_flock(&file), Ok(true)) {
-        sweep(place).ok();
+        sweep(place, &file).ok();
     }
 }
 
-/// Removes every `.staging-<target>-<pid>` directory of the release. Only a lock holder creates
-/// one, so any found is dead.
-fn sweep(place: &Place) -> Result<(), (PathBuf, io::Error)> {
-    let prefix = place.staging_prefix();
-    let items = match fs::read_dir(&place.root) {
-        Ok(items) => items,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err((place.root.clone(), error)),
-    };
-    for item in items {
-        let item = item.map_err(|error| (place.root.clone(), error))?;
-        let name = item.file_name();
-        let is_staging = name
-            .as_bytes()
-            .strip_prefix(prefix.as_bytes())
-            .is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit));
-        if !is_staging {
-            continue;
+fn sweep(place: &Place, lock: &File) -> Result<(), (PathBuf, io::Error)> {
+    match view::installer_sweep(&place.home, place.release, lock) {
+        Ok(())
+        | Err(crate::versions::CacheError::Invalid(crate::versions::EntryFault::UnsafePath(_))) => {
+            Ok(())
         }
-        let path = item.path();
-        let removed = match item.file_type() {
-            Ok(kind) if kind.is_dir() => fs::remove_dir_all(&path),
-            Ok(_) => fs::remove_file(&path),
-            Err(error) => Err(error),
-        };
-        removed.map_err(|error| (path, error))?;
+        Err(crate::versions::CacheError::Io(path, error)) => Err((path, error)),
+        Err(error) => Err((place.root.clone(), io::Error::other(error.to_string()))),
     }
-    Ok(())
 }
 
 /// Writes what a source streams, hashing it and refusing more than `limit` bytes.
@@ -919,6 +956,226 @@ mod tests {
             bytes: archive(),
             calls: RefCell::new(0),
         }
+    }
+
+    #[test]
+    fn install_keeps_existing_linked_home_compatibility_without_sweeping_it() {
+        use std::os::unix::fs::symlink;
+        let _gate = leasing();
+        let tree = tempfile::tempdir().unwrap();
+        let real = tree.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let linked = tree.path().join("linked");
+        symlink(&real, &linked).unwrap();
+        let staging = versions_dir(&real).join(format!(".staging-{TARGET}-7"));
+        fs::create_dir_all(&staging).unwrap();
+        let collision = versions_dir(&real).join(format!(
+            ".staging-{TARGET}-{}{:020}",
+            std::process::id(),
+            NEXT_STAGING.load(Ordering::Relaxed)
+        ));
+        fs::create_dir(&collision).unwrap();
+        let result = install(&linked, &Failing::default(), &source()).unwrap();
+        assert!(matches!(result, InstallOutcome::Fetched { .. }));
+        assert!(staging.exists());
+        assert!(collision.exists());
+    }
+
+    #[test]
+    fn generated_staging_is_reclaimed_by_normal_sweep() {
+        let _gate = leasing();
+        let home = tempfile::tempdir().unwrap();
+        // macOS temporary directories commonly have a /var -> /private/var ancestor.
+        // The safe sweep deliberately refuses paths containing any symlink.
+        let home_dir = home.path().canonicalize().unwrap();
+        let release = release();
+        let place = Place::new(&release, &home_dir);
+        fs::create_dir_all(&place.root).unwrap();
+        let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+        let lock = cache.take_lock(&place).unwrap();
+        let staging = allocate_staging(&place).unwrap();
+        fs::write(staging.join("leftover"), b"data").unwrap();
+        sweep(&place, &lock.0).unwrap();
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn sweep_refuses_symlink_ancestor_but_reclaims_through_real_path() {
+        use std::os::unix::fs::symlink;
+        let _gate = leasing();
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        let linked = root.join("linked");
+        symlink(&real, &linked).unwrap();
+        let release = release();
+        let linked_place = Place::new(&release, &linked);
+        fs::create_dir_all(&linked_place.root).unwrap();
+        let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+        let lock = cache.take_lock(&linked_place).unwrap();
+        let staging = allocate_staging(&linked_place).unwrap();
+        fs::write(staging.join("leftover"), b"data").unwrap();
+
+        sweep(&linked_place, &lock.0).unwrap();
+        assert!(staging.join("leftover").is_file());
+        let real_place = Place::new(&release, &real);
+        sweep(&real_place, &lock.0).unwrap();
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn retirement_during_manifest_read_is_rejudged_under_target_lock() {
+        struct RetireOnRead;
+        impl ConfigFiles for RetireOnRead {
+            fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+                fs::remove_dir_all(path.parent().unwrap())?;
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        }
+        let _gate = leasing();
+        let home = tempfile::tempdir().unwrap();
+        let root = versions_dir(home.path());
+        fs::create_dir_all(root.join(TARGET)).unwrap();
+        File::create(root.join(format!("{TARGET}.lock"))).unwrap();
+        // The source is reached rather than an invalid-entry error being returned.
+        struct Offline;
+        impl ReleaseSource for Offline {
+            fn checksum(&self, _: &Release) -> Result<[u8; 32], SourceError> {
+                Err(SourceError::Offline)
+            }
+            fn download(&self, _: &Release, _: &mut dyn Write) -> Result<String, SourceError> {
+                unreachable!()
+            }
+        }
+        let cache = HostVersionCache::new(&RetireOnRead, Limits::DEFAULT);
+        assert!(matches!(
+            cache.install(&release(), home.path(), &Offline),
+            Err(InstallError::Source {
+                cause: SourceError::Offline,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn missing_manifest_remains_invalid_after_locked_rejudgement() {
+        let _gate = leasing();
+        let home = tempfile::tempdir().unwrap();
+        let root = versions_dir(home.path());
+        fs::create_dir_all(root.join(TARGET)).unwrap();
+        File::create(root.join(format!("{TARGET}.lock"))).unwrap();
+        let source = source();
+        assert!(matches!(
+            install(home.path(), &Failing::default(), &source),
+            Err(InstallError::InvalidEntry { .. })
+        ));
+        assert_eq!(*source.calls.borrow(), 0);
+    }
+
+    #[test]
+    fn invalid_entry_rejudgement_rejects_nonregular_locks_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+        use std::time::Duration;
+
+        const CHILD_HOME: &str = "WINTER_TEST_NONREGULAR_LOCK_HOME";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            let home = PathBuf::from(home);
+            let lock = versions_dir(&home).join(format!("{TARGET}.lock"));
+            let source = source();
+            let result = install(&home, &Failing::default(), &source);
+            assert!(matches!(result, Err(InstallError::Cache { path, .. }) if path == lock));
+            assert_eq!(*source.calls.borrow(), 0);
+            assert!(versions_dir(&home).join(TARGET).is_dir());
+            return;
+        }
+
+        let _gate = crate::test_gate::spawning();
+        for kind in ["fifo", "fifo-with-reader", "directory", "socket"] {
+            let home = tempfile::tempdir().unwrap();
+            let root = versions_dir(home.path());
+            fs::create_dir_all(root.join(TARGET)).unwrap();
+            let lock = root.join(format!("{TARGET}.lock"));
+            let mut reader = None;
+            let mut listener = None;
+            match kind {
+                "fifo" | "fifo-with-reader" => {
+                    let path = CString::new(lock.as_os_str().as_bytes()).unwrap();
+                    // SAFETY: path is a valid NUL-terminated pathname.
+                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                    if kind == "fifo-with-reader" {
+                        reader = Some(
+                            OpenOptions::new()
+                                .read(true)
+                                .custom_flags(libc::O_NONBLOCK)
+                                .open(&lock)
+                                .unwrap(),
+                        );
+                    }
+                }
+                "directory" => fs::create_dir(&lock).unwrap(),
+                "socket" => listener = Some(UnixListener::bind(&lock).unwrap()),
+                _ => unreachable!(),
+            }
+            struct ChildGuard(std::process::Child);
+            impl Drop for ChildGuard {
+                fn drop(&mut self) {
+                    if matches!(self.0.try_wait(), Ok(None) | Err(_)) {
+                        let _ = self.0.kill();
+                        let _ = self.0.wait();
+                    }
+                }
+            }
+            let mut child = ChildGuard(Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "install::cache::tests::invalid_entry_rejudgement_rejects_nonregular_locks_without_blocking"])
+                .env_clear()
+                .env(CHILD_HOME, home.path())
+                .spawn().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    panic!("{kind}: opening the lock blocked");
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert!(status.success(), "{kind}: {status}");
+            drop((reader, listener));
+        }
+    }
+
+    #[test]
+    fn invalid_entry_rejudgement_times_out_on_held_regular_lock() {
+        use std::time::Duration;
+
+        let _gate = leasing();
+        let home = tempfile::tempdir().unwrap();
+        let root = versions_dir(home.path());
+        fs::create_dir_all(root.join(TARGET)).unwrap();
+        let path = root.join(format!("{TARGET}.lock"));
+        let held = File::create(&path).unwrap();
+        assert!(try_flock(&held).unwrap());
+        let limits = Limits {
+            lock_wait: Duration::from_millis(50),
+            lock_poll: Duration::from_millis(5),
+            ..Limits::DEFAULT
+        };
+        let cache = HostVersionCache::new(&HostFiles, limits);
+        let source = source();
+        let started = Instant::now();
+        let result = cache.install(&release(), home.path(), &source);
+        assert!(matches!(result, Err(InstallError::LockTimeout { lock, .. }) if lock == path));
+        assert!(started.elapsed() >= limits.lock_wait);
+        assert_eq!(*source.calls.borrow(), 0);
+        drop(held);
+        assert!(matches!(
+            cache.install(&release(), home.path(), &source),
+            Err(InstallError::InvalidEntry { .. })
+        ));
     }
 
     #[test]

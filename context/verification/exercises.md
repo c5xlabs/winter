@@ -13,6 +13,7 @@ is not guessed. A cross-compiled executable must be runnable on the host for the
 set -e
 repo="$PWD"
 work="$(mktemp -d "${BLIZZARD_TMPDIR:-${TMPDIR:-/tmp}}/winter-manual.XXXXXX")"
+work="$(cd "$work" && pwd -P)"
 mkdir -p "$work/bin" "$work/cwd" "$work/home" "$work/config" "$work/cache" "$work/data" "$work/state" "$work/tmp"
 printf '#!/bin/sh\nprintf decoy > "$MARKER"\n' >"$work/bin/winter"
 chmod +x "$work/bin/winter"
@@ -243,20 +244,62 @@ is rehearsed first, then the official release is installed by selection.
 	run "$cli" install workspace 0.1.0-rc.1
 	env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" PATH="$work/bin" "$cli" workspace
 
+	# 3. Sweep abandoned removal staging without touching unrelated files or following links.
+	root="$work/cache/winter/versions/workspace/0.1.0-rc.1"
+	entry="$root/$target"
+	lock="$root/$target.lock"
+	stale="$root/.staging-$target-remove-123-1"
+	unrelated="$root/.staging-unrelated-remove-123-1"
+	decoy="$work/outside-cache"
+	mkdir -p "$unrelated" "$decoy" "$stale"
+	echo keep >"$decoy/marker"
+	echo keep >"$unrelated/marker"
+	ln -s "$decoy" "$stale/outside"
+	test -f "$lock"
+	cp "$work/server.log" "$work/server.before"
+	run "$cli" --offline install workspace 0.1.0-rc.1 >"$work/offline.out"
+	cat "$work/offline.out"
+	grep -F 'workspace 0.1.0-rc.1 already-present' "$work/offline.out"
+	cmp "$work/server.before" "$work/server.log"
+	test -d "$entry"
+	test -f "$lock"
+	test ! -e "$stale"
+	test -f "$unrelated/marker"
+	test -f "$decoy/marker"
+
+	mv "$entry" "$work/official-entry"
+	mkdir "$stale"
+	ln -s "$decoy" "$stale/outside"
+	run "$cli" install workspace 0.1.0-rc.1 >"$work/online.out"
+	cat "$work/online.out"
+	grep -F 'workspace 0.1.0-rc.1 fetched' "$work/online.out"
+	test -d "$entry"
+	test ! -L "$entry"
+	test -f "$lock"
+	test ! -e "$stale"
+	test -f "$unrelated/marker"
+	test -f "$decoy/marker"
+	env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" PATH="$work/bin" "$cli" workspace >"$work/run.out"
+	grep -Fx 'workspace from c5xlabs/winter-workspace' "$work/run.out"
+	test "$(grep -c 'GET .*tar.xz.sha256 ' "$work/server.log")" -eq 3
+	test "$(grep -c 'GET .*tar.xz ' "$work/server.log")" -eq 3
+	test "$(grep -c 'GET ' "$work/server.log")" -eq 6
+
 	cmp .winterrc "$work/winterrc.before"
 	echo 'install exercise passed'
 )
 ```
 
-Confirm each of these in the output:
+Confirm each of these in the output before continuing:
 
 1. `workspace 0.1.0-rc.1 fetched`, with `winter: workspace rehearsal from example/workspace-fork; XDG_CACHE_HOME=<home>`
    on stderr. Run from that home, the release prints `workspace from example/workspace-fork`.
 2. The selection form prints `workspace 0.1.0-rc.1 fetched` again, now from the official repository, and the exact
    install after it prints `already-present`. Run from the original cache, the release prints `workspace from
    c5xlabs/winter-workspace`.
-3. `$work/server.log` holds one checksum and one archive request under `/example/workspace-fork/`, then the same under
-   `/c5xlabs/winter-workspace/`, and nothing else. The selection file is unchanged.
+3. Offline exact install reports `already-present` without a request; online exact install reports `fetched` and its
+   fixture runs. Both sweep matching staging and preserve the lock and both decoys. The log has one fork checksum and
+   archive pair, then two official pairs and no other requests; the selection file is unchanged.
 
 The last line is `install exercise passed`. Remove the printed temporary tree when finished.
 
@@ -299,8 +342,8 @@ done
 run "$cli" workspace
 ```
 
-Expect `fetched`, `workspace from c5xlabs/winter-workspace` and an unchanged pin. For this variant replace the install
-exercise's log check: expect one fork checksum and archive pair followed by two official pairs and no other requests.
+Expect `fetched`, `workspace from c5xlabs/winter-workspace` and an unchanged pin. For this variant expect one fork
+checksum and archive pair followed by three official pairs and no other requests.
 
 Before enforcing refusal, confirm on the [official releases page](https://github.com/c5xlabs/winter/releases) that
 `vX.Y.Z` was published as a stable release earlier than the proposed breaking release. Check `git show

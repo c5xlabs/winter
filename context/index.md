@@ -4,6 +4,7 @@ Canonical guidance for contributing to and reviewing this repository.
 
 | You are…                                          | Read                                                                                            |
 | ------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Understanding ownership or write boundaries       | [architecture/index.md](./architecture/index.md)                                                |
 | Implementing or planning a change                 | [architecture/index.md](./architecture/index.md)                                                |
 | Reviewing code                                    | [standards/index.md](./standards/index.md) and [architecture/index.md](./architecture/index.md) |
 | Reviewing architecture or a boundary change       | [architecture/changes.md](./architecture/changes.md)                                            |
