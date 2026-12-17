@@ -36,7 +36,9 @@
 //! [`list_local`] answers a local [`Management::List`] from one shared observation of the
 //! selection files and one inspection per cached version, and [`list_available`] from the
 //! [`ReleaseCatalog`] and the cache alone; [`inventory_reply`] and [`available_reply`] render
-//! them.
+//! them. [`use_default`] answers a [`Management::Use`] by observing the role's selections, then
+//! holding and committing one exact default, or clearing it, through [`commit_default`];
+//! [`use_reply`] renders it.
 //! [`prepare_run`] builds the handoff of a [`RunRequest`] to an exact release through
 //! [`ensure_ready`], reading no selection; [`fetch_warning_notice`] renders its fetch warning.
 //!
@@ -90,7 +92,7 @@ pub use cli::{
     Classification, CliIdentity, Control, Reply, Request, Route, UsageError, available_reply,
     classify, control_reply, dispatch_failure_reply, fetch_warning_notice, install_reply,
     invalid_release_repo_reply, inventory_reply, legacy_failure_reply, manage_failure_reply,
-    rehearsal_reply, usage_reply, which_reply,
+    rehearsal_reply, usage_reply, use_reply, which_reply,
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,
@@ -111,11 +113,11 @@ pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
 pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, ViewFiles};
 pub use versions::{
     Access, AvailableError, AvailableRow, CacheError, CacheView, CatalogError, CatalogFault,
-    Change, CommitError, Committed, DefaultCommit, DefaultError, DiscoveryError, Edit, Entry,
-    EntryFault, FetchWarning, HeldEntry, HostUserDefaults, Installation, Launch, ListError,
+    Change, Choice, CommitError, Committed, DefaultCommit, DefaultError, DiscoveryError, Edit,
+    Entry, EntryFault, FetchWarning, HeldEntry, HostUserDefaults, Installation, Launch, ListError,
     Listing, LocalRow, LockedDefaults, Management, Prepared, Publication, Published, Readiness,
     ReadyError, ReleaseCatalog, Removal, Removed, Retirement, RoleInventory, RunRequest, Saved,
-    UserDefaults, Wanted, commit_default, compare_versions, ensure_ready, latest_stable,
-    list_available, list_local, prepare_dispatch, prepare_run, resolve_wanted, sort_published,
-    which,
+    UseError, UseReport, Used, UserDefaults, Wanted, commit_default, compare_versions,
+    ensure_ready, latest_stable, list_available, list_local, prepare_dispatch, prepare_run,
+    resolve_wanted, sort_published, use_default, which,
 };

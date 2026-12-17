@@ -16,17 +16,18 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use winter_platform::{
-    CacheView, CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest,
-    GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallRequest, InstallScope,
-    Launch, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource,
-    Prepared, Process, ReleaseAccess, ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request,
-    Route, RunRequest, UnixProcess, VersionCache, available_reply, capture_failure_reply, classify,
-    control_reply, dispatch_failure_reply, fetch_warning_notice, install_capture_failure_reply,
-    install_reply, invalid_offline_reply, invalid_release_repo_reply, inventory_reply,
-    legacy_failure_reply, list_available, list_local, manage_capture_failure_reply,
-    manage_failure_reply, note_closed_standard_streams, prepare_dispatch, prepare_run,
-    rehearsal_reply, release_access, replace_selected, run_install, run_legacy,
-    standard_stream_was_closed, terminate_by_signal, usage_reply, which, which_reply, xdg_homes,
+    Access, CacheView, CaptureError, Choice, CliIdentity, ConfigFiles, DispatchEnv,
+    DispatchRequest, ExecRequest, GitHubReleases, HostFiles, HostLegacySetup, HostUserDefaults,
+    HostVersionCache, InstallRequest, InstallScope, Launch, LegacyEnv, LegacyError, LegacyRequest,
+    LegacySetup, Limits, Management, OfflineSource, Prepared, Process, ReleaseAccess,
+    ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request, Route, RunRequest, UnixProcess,
+    UserDefaults, VersionCache, available_reply, capture_failure_reply, classify, control_reply,
+    dispatch_failure_reply, fetch_warning_notice, install_capture_failure_reply, install_reply,
+    invalid_offline_reply, invalid_release_repo_reply, inventory_reply, legacy_failure_reply,
+    list_available, list_local, manage_capture_failure_reply, manage_failure_reply,
+    note_closed_standard_streams, prepare_dispatch, prepare_run, rehearsal_reply, release_access,
+    replace_selected, run_install, run_legacy, standard_stream_was_closed, terminate_by_signal,
+    usage_reply, use_default, use_reply, which, which_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};
@@ -90,6 +91,7 @@ fn main() -> ExitCode {
         Box::new(source) as Box<dyn ReleaseClient>
     };
     let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+    let defaults = HostUserDefaults::new(Limits::DEFAULT);
     let host = Host {
         cwd: &mut cwd,
         environment: &mut environment,
@@ -100,6 +102,7 @@ fn main() -> ExitCode {
         releases: &mut releases,
         cache: &cache,
         view: &cache,
+        defaults: &defaults,
     };
     let outcome = run(std::env::args_os().collect(), launched, identity, host);
     let code = write_reply(&outcome.reply, &mut stdout, &mut stderr);
@@ -129,6 +132,8 @@ struct Host<'a> {
     cache: &'a dyn VersionCache,
     /// The read side of the same cache, which dispatch holds its entry through.
     view: &'a dyn CacheView,
+    /// The user's configuration, which only `use` writes.
+    defaults: &'a dyn UserDefaults,
 }
 
 type ReleaseSources<'a> =
@@ -295,9 +300,11 @@ fn one_off(request: RunRequest, verbose: bool, offline: bool, host: Host) -> Out
 }
 
 /// Answers a management command. It captures the snapshot, the working directory and the XDG
-/// directories once, reads selections through `Host.files` and the cache through `Host.view`
-/// only, and never installs, writes or replaces the process. Only an online available listing
-/// builds a release client, for its catalog alone; it reads no selection.
+/// directories once and never replaces the process. `which` and `list` read selections through
+/// `Host.files` and the cache through `Host.view` only, and install and write nothing; an
+/// online available listing builds a release client for its catalog alone and reads no
+/// selection. `use` alone writes, and only the user default through `Host.defaults`; an online
+/// set builds one client without a fork, and a clear builds none.
 fn manage(request: Management, offline: bool, host: Host) -> Outcome {
     let refused = |error| Outcome::from(manage_capture_failure_reply(&request, error));
     let inherited = (host.environment)();
@@ -341,6 +348,32 @@ fn manage(request: Management, offline: bool, host: Host) -> Outcome {
         }
         Management::List { role, .. } => {
             inventory_reply(&list_local(*role, &env, host.files, host.view))
+        }
+        Management::Use { role, choice } => {
+            let client = match (access, choice) {
+                (ReleaseAccess::Online, Choice::Set(_)) => {
+                    Some((host.releases)(&env.inherited, None))
+                }
+                _ => None,
+            };
+            let release = match client.as_deref() {
+                Some(client) => Access::Online {
+                    catalog: client,
+                    source: client,
+                },
+                None => Access::Offline,
+            };
+            let report = use_default(
+                *role,
+                choice,
+                &env,
+                host.files,
+                host.defaults,
+                host.view,
+                host.cache,
+                release,
+            );
+            use_reply(&report, &env.inherited, access, Limits::DEFAULT.lock_wait)
         }
     }
     .into()
@@ -529,8 +562,8 @@ mod tests {
     use std::time::Duration;
 
     use winter_platform::{
-        CacheError, CatalogError, Entry, HeldEntry, InstallError, InstallOutcome, Published,
-        Release, Role, SourceError, Version,
+        CacheError, CatalogError, DefaultError, Entry, HeldEntry, InstallError, InstallOutcome,
+        LockedDefaults, Publication, Published, Release, Role, SourceError, Version,
     };
 
     use super::*;
@@ -830,6 +863,37 @@ mod tests {
         }
     }
 
+    /// An empty user configuration that records each lock and store, and commits every store.
+    struct Defaults<'a>(&'a Log);
+
+    impl UserDefaults for Defaults<'_> {
+        fn lock(&self, home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+            self.0.push(format!("lock {}", home.display()));
+            Ok(Box::new(Locked(self.0.0.clone())))
+        }
+    }
+
+    struct Locked(Rc<RefCell<Vec<String>>>);
+
+    impl LockedDefaults for Locked {
+        fn read(&self) -> Result<Option<Vec<u8>>, DefaultError> {
+            Ok(None)
+        }
+
+        fn store(
+            &mut self,
+            role: Role,
+            expected: Option<&Version>,
+            next: Option<&Version>,
+        ) -> Result<Publication, DefaultError> {
+            let name = |version: Option<&Version>| version.map_or("-", Version::as_str).to_owned();
+            self.0
+                .borrow_mut()
+                .push(format!("store {role:?} {} {}", name(expected), name(next)));
+            Ok(Publication::Committed)
+        }
+    }
+
     struct Ran {
         outcome: Outcome,
         events: Vec<String>,
@@ -903,6 +967,7 @@ mod tests {
             };
             let cache = Cache(&log, self.fetched);
             let view = View(&log, self.fetched);
+            let defaults = Defaults(&log);
             let host = Host {
                 cwd: &mut cwd,
                 environment: &mut environment,
@@ -917,6 +982,7 @@ mod tests {
                 releases: &mut releases,
                 cache: &cache,
                 view: &view,
+                defaults: &defaults,
             };
             let argv = std::iter::once("winter")
                 .chain(args.iter().copied())
@@ -985,6 +1051,18 @@ mod tests {
             (&["run", "fleet", "1.0.0", "--"], 2),
             (&["run", "hub", "1.0.0", "extra", "--"], 2),
             (&["--winter=x", "run", "hub", "1.0.0", "--"], 2),
+            (&["use", "--help"], 0),
+            (&["--offline", "use", "hub", "latest", "-h"], 0),
+            (&["use"], 2),
+            (&["use", "hub"], 2),
+            (&["use", "fleet", "1.0.0"], 2),
+            (&["use", "hub", "--local", "1.0.0"], 2),
+            (&["use", "hub", "latest", "--local"], 2),
+            (&["use", "hub", "1.0.0", "--clear"], 2),
+            (&["use", "hub", "--clear", "latest"], 2),
+            (&["use", "hub", "v1.0.0"], 2),
+            (&["use", "hub", "1.0"], 2),
+            (&["--winter=x", "use", "hub", "--clear"], 2),
         ] {
             let scenario = Scenario {
                 cwd: None,
@@ -1398,6 +1476,115 @@ mod tests {
         let ran = no_cwd.run(&["list", "hub", "--available"]);
         assert_eq!(ran.outcome.reply.exit_code, 126);
         assert!(stderr(&ran).starts_with("winter: cannot list hub: "));
+        assert_eq!(ran.events, ["environment", "cwd"]);
+    }
+
+    #[test]
+    fn use_captures_once_and_reports_the_saved_version_and_the_overriding_file() {
+        let ran = Scenario::default().run(&["use", "hub", "1.0.0"]);
+        assert_eq!(
+            ran.events,
+            [
+                "environment",
+                "cwd",
+                "releases",
+                "read /.winterrc",
+                "read /work/.winterrc",
+                "read /config/winter/config.toml",
+                "inspect /cache Hub 1.0.0",
+                "hold /cache",
+                "lock /config",
+                "read /.winterrc",
+                "read /work/.winterrc",
+                "store Hub - 1.0.0",
+                "unhold"
+            ]
+        );
+        assert_eq!(ran.outcome.reply.stdout, b"hub default 1.0.0\n");
+        assert_eq!(
+            stderr(&ran),
+            "winter: hub 1.0.0 still selected by directory /work/.winterrc\n"
+        );
+        assert_eq!(ran.outcome.reply.exit_code, 0);
+        assert!(ran.replaced.is_empty() && ran.setup.is_empty());
+
+        let ran = Scenario::default().run(&["--offline", "use", "hub", "1.0.0"]);
+        assert!(!ran.events.iter().any(|e| e.starts_with("releases")));
+        assert_eq!(count(&ran, "store Hub - 1.0.0"), 1);
+        assert_eq!(ran.outcome.reply.exit_code, 0);
+    }
+
+    #[test]
+    fn a_clear_builds_no_release_client_and_reaches_no_cache() {
+        for args in [
+            &["use", "hub", "--clear"][..],
+            &["--offline", "use", "hub", "--clear"],
+        ] {
+            let ran = Scenario::default().run(args);
+            assert_eq!(
+                ran.events,
+                [
+                    "environment",
+                    "cwd",
+                    "read /.winterrc",
+                    "read /work/.winterrc",
+                    "read /config/winter/config.toml",
+                    "lock /config",
+                    "read /.winterrc",
+                    "read /work/.winterrc",
+                    "store Hub - -"
+                ],
+                "{args:?}"
+            );
+            assert_eq!(ran.outcome.reply.stdout, b"hub default cleared\n");
+            assert_eq!(ran.outcome.reply.exit_code, 0);
+        }
+    }
+
+    #[test]
+    fn offline_latest_makes_no_request_and_writes_nothing() {
+        let ran = Scenario::default().run(&["--offline", "use", "hub", "latest"]);
+        assert_eq!(
+            ran.events,
+            [
+                "environment",
+                "cwd",
+                "read /.winterrc",
+                "read /work/.winterrc",
+                "read /config/winter/config.toml"
+            ]
+        );
+        assert_eq!(ran.outcome.reply.exit_code, 1);
+        assert!(ran.outcome.reply.stdout.is_empty());
+        assert!(
+            stderr(&ran)
+                .starts_with("winter: cannot use hub: release information requires online access")
+        );
+
+        let ran = Scenario::default().run(&["use", "hub", "latest"]);
+        let catalog = ran.events.iter().position(|e| e == "catalog Hub").unwrap();
+        assert_eq!(ran.events[catalog + 1], "inspect /cache Hub 2.0.0");
+        assert_eq!(count(&ran, "cache Hub 2.0.0 in /cache"), 1);
+        assert!(!ran.events.iter().any(|e| e.starts_with("lock")));
+        assert_eq!(ran.outcome.reply.exit_code, 1);
+    }
+
+    #[test]
+    fn use_capture_failures_exit_126() {
+        let no_home = Scenario {
+            env: vec![],
+            ..Scenario::default()
+        };
+        let ran = no_home.run(&["use", "hub", "latest"]);
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        assert!(stderr(&ran).starts_with("winter: cannot use hub: "));
+        assert!(!ran.events.iter().any(|e| e.starts_with("releases")));
+        let no_cwd = Scenario {
+            cwd: None,
+            ..Scenario::default()
+        };
+        let ran = no_cwd.run(&["use", "hub", "--clear"]);
+        assert_eq!(ran.outcome.reply.exit_code, 126);
         assert_eq!(ran.events, ["environment", "cwd"]);
     }
 

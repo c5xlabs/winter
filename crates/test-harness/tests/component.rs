@@ -23,6 +23,8 @@ mod one_off;
 mod release_source;
 #[path = "component/retirement.rs"]
 mod retirement;
+#[path = "component/use_default.rs"]
+mod use_default;
 #[path = "component/versions.rs"]
 mod versions;
 #[path = "component/which.rs"]
