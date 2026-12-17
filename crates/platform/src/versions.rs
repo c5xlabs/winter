@@ -418,6 +418,17 @@ pub enum Management {
     /// Report the local inventory of one role or of every role, or, with `available`, the
     /// releases published for one role.
     List { role: Option<Role>, available: bool },
+    /// Set or clear one role's user default.
+    Use { role: Role, choice: Choice },
+}
+
+/// What `use` does to a role's user default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// Save the exact version `wanted` names.
+    Set(Wanted),
+    /// Remove the default.
+    Clear,
 }
 
 impl Management {
@@ -426,6 +437,7 @@ impl Management {
         match self {
             Self::Which(role) => Some(*role),
             Self::List { role, .. } => *role,
+            Self::Use { role, .. } => Some(*role),
         }
     }
 
@@ -434,6 +446,7 @@ impl Management {
         match self {
             Self::Which(_) => "locate",
             Self::List { .. } => "list",
+            Self::Use { .. } => "use",
         }
     }
 }
@@ -655,6 +668,119 @@ pub fn list_available(
             }
         })
         .collect())
+}
+
+/// A user default that [`use_default`] saved or cleared.
+#[derive(Debug)]
+pub struct Used {
+    /// How the publication went: `Unchanged` when the file already said so.
+    pub publication: Publication,
+    /// The pin or directory choice that hides the default, read under the configuration lock.
+    pub overriding: Option<Selection>,
+}
+
+/// Why [`use_default`] changed nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum UseError {
+    /// A selection the change depends on could not be read.
+    #[error(transparent)]
+    Selection(DispatchError),
+    #[error(transparent)]
+    Discovery(DiscoveryError),
+    #[error(transparent)]
+    Commit(CommitError),
+}
+
+/// What [`use_default`] came to.
+pub struct UseReport {
+    pub role: Role,
+    pub target: &'static str,
+    /// The exact version to save, once known; `None` for a clear or a failed discovery.
+    pub version: Option<Version>,
+    pub result: Result<Used, UseError>,
+    /// The warning of every fetch committed on the way, however the change ended.
+    pub warnings: Vec<FetchWarning>,
+}
+
+/// Sets or clears the user default of `role`, and nothing else.
+///
+/// Both the effective selection and the default are observed first; either failing to read
+/// stops the change before any discovery or acquisition. `latest` reads the catalog once and
+/// never consults the cache to guess; offline it fails without a request. A set version is
+/// held, fetching it only when absent and only online, before the configuration is locked, and
+/// the change commits only if the default is still the one observed. Only an exact version is
+/// ever stored. No pin or directory file is written, and no release is removed.
+#[allow(clippy::too_many_arguments)]
+pub fn use_default(
+    role: Role,
+    choice: &Choice,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    defaults: &dyn UserDefaults,
+    view: &dyn CacheView,
+    cache: &dyn VersionCache,
+    access: Access<'_>,
+) -> UseReport {
+    let report = |version, result| UseReport {
+        role,
+        target: env.target,
+        version,
+        result,
+        warnings: Vec::new(),
+    };
+    let seen = ViewFiles::new(files).role(role, env);
+    let observed = seen
+        .effective
+        .and(seen.default)
+        .map_err(UseError::Selection);
+    let expected = match observed {
+        Ok(expected) => expected,
+        Err(error) => return report(None, Err(error)),
+    };
+    let (catalog, source) = match access {
+        Access::Offline => (None, None),
+        Access::Online { catalog, source } => (Some(catalog), Some(source)),
+    };
+    let change = match choice {
+        Choice::Clear => Change::Clear,
+        Choice::Set(wanted) => match resolve_wanted(wanted.clone(), role, env.target, catalog) {
+            Ok(version) => Change::Set(version),
+            Err(error) => return report(None, Err(UseError::Discovery(error))),
+        },
+    };
+    let version = change.candidate().cloned();
+    let edit = Edit {
+        role,
+        expected,
+        change,
+    };
+    let commit = commit_default(&edit, env, files, defaults, view, cache, source);
+    let result = commit
+        .result
+        .map(|committed| {
+            let Committed {
+                saved,
+                entry,
+                overriding,
+            } = committed;
+            drop(entry);
+            let publication = match saved {
+                Saved::Published(publication) => publication,
+                Saved::FirstLost(_) => unreachable!("only a first run can lose to a selection"),
+            };
+            Used {
+                publication,
+                overriding,
+            }
+        })
+        .map_err(UseError::Commit);
+    UseReport {
+        role,
+        target: env.target,
+        version,
+        result,
+        warnings: commit.warnings,
+    }
 }
 
 /// The dispatch failure of an entry that could not be held.

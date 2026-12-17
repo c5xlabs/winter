@@ -3,10 +3,11 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
-use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 
 use crate::capture::{OFFLINE_VARIABLE, ReleaseAccess};
 use crate::dispatch::{DispatchError, DispatchRequest, HANDOFF, Role, Selection, SelectionSource};
@@ -19,8 +20,9 @@ use crate::legacy::{LegacyError, LegacyRequest};
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
 use crate::selection::Version;
 use crate::versions::{
-    AvailableError, AvailableRow, CacheError, DiscoveryError, FetchWarning, Installation,
-    Management, RoleInventory, RunRequest,
+    AvailableError, AvailableRow, CacheError, Choice, CommitError, DefaultError, DiscoveryError,
+    FetchWarning, Installation, Management, Publication, ReadyError, RoleInventory, RunRequest,
+    UseError, UseReport, Wanted,
 };
 
 /// Identity of the executable hosting the platform.
@@ -42,6 +44,8 @@ pub enum Control {
     ListHelp,
     /// The help of the `run` subcommand.
     RunHelp,
+    /// The help of the `use` subcommand.
+    UseHelp,
 }
 
 /// A parsed command-line request.
@@ -165,6 +169,7 @@ fn command(identity: &CliIdentity) -> Command {
         .subcommand(which_command())
         .subcommand(list_command())
         .subcommand(run_command())
+        .subcommand(use_command())
         .after_help(after_help)
 }
 
@@ -237,6 +242,50 @@ fn run_command() -> Command {
             "Every ARG after the required `--` is handed to the component unchanged.\n\
              No selection or default is read or saved. Offline, only a cached release runs.",
         )
+}
+/// The `use` subcommand: a role and exactly one of a version, `latest` or `--clear`.
+fn use_command() -> Command {
+    Command::new("use")
+        .about("Set or clear your default version of a role")
+        .override_usage("winter use <ROLE> <VERSION | latest | --clear>")
+        .arg(
+            Arg::new("role")
+                .value_name("ROLE")
+                .value_parser(role_parser())
+                .required(true)
+                .hide_possible_values(true)
+                .help("workspace, hub or runner"),
+        )
+        .arg(
+            Arg::new("version")
+                .value_name("VERSION")
+                .value_parser(wanted)
+                .help("The exact release version, or `latest` for the latest stable release"),
+        )
+        .arg(
+            Arg::new("clear")
+                .long("clear")
+                .action(ArgAction::SetTrue)
+                .help("Remove your default of ROLE"),
+        )
+        .group(
+            ArgGroup::new("choice")
+                .args(["version", "clear"])
+                .required(true)
+                .multiple(false),
+        )
+        .after_help(
+            "Installs the release first if it is not cached, then saves its exact version in your \
+             user\nconfiguration only. A workspace pin or .winterrc selecting ROLE still wins.",
+        )
+}
+
+/// Reads `latest` or an exact version.
+fn wanted(text: &str) -> Result<Wanted, crate::selection::VersionError> {
+    if text == "latest" {
+        return Ok(Wanted::Latest);
+    }
+    Version::parse(text).map(Wanted::Exact)
 }
 
 /// The `install` subcommand. A role and its version are given together or not at all.
@@ -392,6 +441,10 @@ fn select_route(
         reject_override(command, source_override.is_some(), &token)?;
         return run_route(command, args.split_off(position));
     }
+    if token == "use" {
+        reject_override(command, source_override.is_some(), &token)?;
+        return use_route(command, &args[position..]);
+    }
     if command.find_subcommand(&token).is_some() {
         reject_override(command, source_override.is_some(), &token)?;
         return answer(control(
@@ -513,6 +566,27 @@ fn run_route(command: &mut Command, mut tokens: Vec<OsString>) -> Result<Route, 
         args,
     })))
 }
+/// Reads the `use` subcommand, its role and its choice, `tokens` starting at its name.
+fn use_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageError> {
+    let request = match command.try_get_matches_from_mut(tokens) {
+        Ok(matches) => {
+            let matches = matches
+                .subcommand_matches("use")
+                .expect("the use subcommand matched");
+            let role = *matches
+                .get_one::<Role>("role")
+                .expect("use requires a role");
+            let choice = match matches.get_one::<Wanted>("version") {
+                Some(wanted) => Choice::Set(wanted.clone()),
+                None => Choice::Clear,
+            };
+            Request::Manage(Management::Use { role, choice })
+        }
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::UseHelp),
+        Err(err) => return Err(UsageError(err.render().to_string())),
+    };
+    Ok(Route::Foundation(request))
+}
 
 /// Lets the root parser read an option prefix that names no legacy command.
 fn inspect(
@@ -585,6 +659,7 @@ pub fn control_reply(request: Control, identity: CliIdentity) -> Reply {
         Control::WhichHelp => trimmed(subcommand_help(identity, "which")),
         Control::ListHelp => trimmed(subcommand_help(identity, "list")),
         Control::RunHelp => trimmed(subcommand_help(identity, "run")),
+        Control::UseHelp => trimmed(subcommand_help(identity, "use")),
     };
     Reply {
         stdout: stdout.into_bytes(),
@@ -826,6 +901,111 @@ pub fn fetch_warning_notice(warning: &FetchWarning) -> Vec<u8> {
         warning.error
     )
     .into_bytes()
+}
+/// Renders a `use`: `<role> default <version>` or `<role> default cleared`, exit 0, or exit 1
+/// with nothing on stdout when the default was left as it was.
+///
+/// Whether or not the file changed, a pin or directory selection hiding the default is named
+/// on stderr, as is a fetch or a publication whose durability is uncertain; neither is a
+/// failure. A failure names the role, and the version once known, with how to recover: the
+/// install command of an offline miss, the listing to inspect after a competing change, and a
+/// retry after a busy lock or a changed entry.
+pub fn use_reply(
+    report: &UseReport,
+    inherited: &[(OsString, OsString)],
+    access: ReleaseAccess,
+    lock_wait: Duration,
+) -> Reply {
+    let role = report.role.name();
+    let subject = match &report.version {
+        Some(version) => format!("{role} {}", version.as_str()),
+        None => role.to_owned(),
+    };
+    let mut stderr = String::new();
+    for warning in &report.warnings {
+        stderr.push_str(&format!(
+            "winter: warning: installed {} {} but could not sync the cache directory: {}\n",
+            warning.release.role.name(),
+            warning.release.version.as_str(),
+            warning.error
+        ));
+    }
+    let used = match &report.result {
+        Ok(used) => used,
+        Err(error) => {
+            stderr.push_str(&format!(
+                "winter: cannot use {subject}: {}\n",
+                use_cause(report, error, inherited, access, lock_wait)
+            ));
+            return Reply {
+                stdout: Vec::new(),
+                stderr: stderr.into_bytes(),
+                exit_code: 1,
+            };
+        }
+    };
+    if let Publication::CommittedWithWarning(path, error) = &used.publication {
+        stderr.push_str(&format!(
+            "winter: {} changed but durability is uncertain: {error}\n",
+            path.display()
+        ));
+    }
+    if let Some(selection) = &used.overriding {
+        stderr.push_str(&format!(
+            "winter: {role} {} still selected by {}{}\n",
+            selection.version.as_str(),
+            source_kind(&selection.source),
+            selection
+                .source
+                .file()
+                .map(|file| format!(" {}", file.display()))
+                .unwrap_or_default()
+        ));
+    }
+    let stdout = match &report.version {
+        Some(version) => format!("{role} default {}\n", version.as_str()),
+        None => format!("{role} default cleared\n"),
+    };
+    Reply {
+        stdout: stdout.into_bytes(),
+        stderr: stderr.into_bytes(),
+        exit_code: 0,
+    }
+}
+
+/// The cause of a failed `use`, with its recovery.
+fn use_cause(
+    report: &UseReport,
+    error: &UseError,
+    inherited: &[(OsString, OsString)],
+    access: ReleaseAccess,
+    lock_wait: Duration,
+) -> String {
+    let name = report.role.name();
+    match error {
+        UseError::Discovery(DiscoveryError::OfflineCatalog) => format!(
+            "release information requires online access; omit --offline and unset \
+             {OFFLINE_VARIABLE}"
+        ),
+        UseError::Discovery(DiscoveryError::NoStable) => format!(
+            "no stable {name} release for {}; inspect `winter list {name} --available`",
+            report.target
+        ),
+        UseError::Commit(CommitError::Default(DefaultError::Stale)) => {
+            format!("{name} default changed; inspect `winter list {name}` and retry")
+        }
+        UseError::Commit(CommitError::Default(DefaultError::Busy(_)))
+        | UseError::Commit(CommitError::Ready(ReadyError::Cache {
+            cause: CacheError::Busy(_),
+            ..
+        })) => format!("{error}, held for {} s; retry", lock_wait.as_secs()),
+        UseError::Commit(CommitError::Ready(ReadyError::Missing { release })) => {
+            let unset = present_repo_variable(release.role, inherited);
+            let hint = install_hint(release.role, &release.version, unset.as_deref(), access);
+            format!("{error}\n{}", hint.trim_end())
+        }
+        error => error.to_string(),
+    }
 }
 
 /// Renders the reply for a failed sample handoff.
@@ -1999,6 +2179,88 @@ mod tests {
             assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
             assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
         }
+        fn uses(role: Role, choice: Choice) -> Route {
+            Route::Foundation(Request::Manage(Management::Use { role, choice }))
+        }
+
+        #[test]
+        fn use_takes_a_role_and_one_of_a_version_latest_or_clear() {
+            for role in Role::ALL {
+                let name = role.name();
+                assert_eq!(
+                    route(&["use", name, "1.10.0-rc.1"]),
+                    uses(
+                        role,
+                        Choice::Set(Wanted::Exact(Version::parse("1.10.0-rc.1").unwrap()))
+                    )
+                );
+                assert_eq!(
+                    route(&["use", name, "latest"]),
+                    uses(role, Choice::Set(Wanted::Latest))
+                );
+                assert_eq!(route(&["use", name, "--clear"]), uses(role, Choice::Clear));
+                assert_eq!(route(&["use", "--clear", name]), uses(role, Choice::Clear));
+                let classification = run(&["--offline", "-v", "use", name, "latest"]).unwrap();
+                assert!(classification.offline && classification.verbose);
+                assert_eq!(
+                    classification.route,
+                    uses(role, Choice::Set(Wanted::Latest))
+                );
+            }
+            for args in [
+                &["use", "--help"][..],
+                &["use", "-h"],
+                &["use", "hub", "latest", "--help"],
+                &["--offline", "use", "-h"],
+            ] {
+                assert_eq!(route(args), answered(Control::UseHelp), "{args:?}");
+            }
+        }
+
+        #[test]
+        fn malformed_use_arguments_are_usage_errors() {
+            assert_usage(&["use"], "<ROLE>");
+            assert_usage(&["use", "hub"], "<VERSION|--clear>");
+            assert_usage(&["use", "fleet", "1.0.0"], "fleet");
+            assert_usage(&["use", "hub", "1.0.0", "--clear"], "--clear");
+            assert_usage(&["use", "hub", "--clear", "latest"], "--clear");
+            assert_usage(&["use", "hub", "--clear", "--clear"], "--clear");
+            assert_usage(&["use", "hub", "1.0.0", "2.0.0"], "2.0.0");
+            assert_usage(&["use", "hub", "v1.0.0"], "v1.0.0");
+            assert_usage(&["use", "hub", "1.0"], "1.0");
+            assert_usage(&["use", "hub", "Latest"], "Latest");
+            assert_usage(&["use", "hub", "1.0.0", "--local"], "--local");
+            assert_usage(&["use", "hub", "--local", "--clear"], "--local");
+            assert_usage(&["use", "hub", "--force", "latest"], "--force");
+            assert_usage(&["--winter=x", "use", "hub", "latest"], "use");
+        }
+
+        #[test]
+        fn use_is_listed_in_the_help_and_has_its_own() {
+            let root = String::from_utf8(help_for(argv(&[])).stdout).unwrap();
+            let (_, commands) = root.split_once("Commands:\n").expect("a commands section");
+            assert!(commands.contains("\n  use "), "{root}");
+            assert!(!is_legacy_command(OsStr::new("use")));
+
+            let reply = help_for(argv(&["use", "--help"]));
+            assert!(reply.stderr.is_empty() && reply.exit_code == 0);
+            let text = String::from_utf8(reply.stdout).unwrap();
+            assert!(
+                text.contains("Usage: winter use <ROLE> <VERSION | latest | --clear>"),
+                "{text}"
+            );
+            for word in [
+                "latest",
+                "--clear",
+                "your user\nconfiguration only",
+                ".winterrc",
+            ] {
+                assert!(text.contains(word), "{word}: {text}");
+            }
+            assert!(!text.contains("--local"), "{text}");
+            assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
+            assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
+        }
 
         #[cfg(not(feature = "dev-sample"))]
         #[test]
@@ -2179,10 +2441,11 @@ mod tests {
     mod manage {
         use super::*;
         use crate::versions::{
-            CatalogError, CatalogFault, ListError, Listing, LocalRow, Published,
+            CatalogError, CatalogFault, ListError, Listing, LocalRow, Published, Used,
         };
 
         const WHICH: Management = Management::Which(Role::Hub);
+        const WAIT: Duration = Duration::from_secs(30);
 
         fn v(s: &str) -> Version {
             Version::parse(s).unwrap()
@@ -2350,6 +2613,185 @@ mod tests {
                 text(reply.stderr),
                 "winter: cannot list hub: catalog c5xlabs/fleet, page 2: invalid catalog page\n"
             );
+        }
+
+        fn used(version: Option<&str>, result: Result<Used, UseError>) -> UseReport {
+            UseReport {
+                role: Role::Hub,
+                target: "t",
+                version: version.map(v),
+                result,
+                warnings: Vec::new(),
+            }
+        }
+
+        fn hidden(publication: Publication) -> Result<Used, UseError> {
+            Ok(Used {
+                publication,
+                overriding: Some(Selection {
+                    role: Role::Hub,
+                    version: v("1.9.0"),
+                    source: SelectionSource::Directory {
+                        file: "/w/.winterrc".into(),
+                    },
+                }),
+            })
+        }
+
+        #[test]
+        fn an_unchanged_use_still_reports_the_overriding_local_file() {
+            for (version, stdout) in [
+                (Some("2.0.0"), "hub default 2.0.0\n"),
+                (None, "hub default cleared\n"),
+            ] {
+                for publication in [Publication::Unchanged, Publication::Committed] {
+                    let report = used(version, hidden(publication));
+                    let reply = use_reply(&report, &[], ReleaseAccess::Online, WAIT);
+                    assert_eq!(reply.exit_code, 0);
+                    assert_eq!(text(reply.stdout), stdout);
+                    assert_eq!(
+                        text(reply.stderr),
+                        "winter: hub 1.9.0 still selected by directory /w/.winterrc\n"
+                    );
+                }
+            }
+            let plain = Ok(Used {
+                publication: Publication::Unchanged,
+                overriding: None,
+            });
+            let reply = use_reply(
+                &used(Some("2.0.0"), plain),
+                &[],
+                ReleaseAccess::Offline,
+                WAIT,
+            );
+            assert_eq!(
+                reply,
+                Reply {
+                    stdout: b"hub default 2.0.0\n".to_vec(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                }
+            );
+        }
+
+        #[test]
+        fn committed_warnings_are_rendered_beside_a_success() {
+            let warning =
+                Publication::CommittedWithWarning("/c/winter".into(), io::Error::other("sync"));
+            let mut report = used(Some("2.0.0"), hidden(warning));
+            report.warnings.push(crate::versions::FetchWarning {
+                release: crate::install::Release {
+                    role: Role::Hub,
+                    version: v("2.0.0"),
+                    target: "t",
+                },
+                error: io::Error::other("dir"),
+            });
+            let reply = use_reply(&report, &[], ReleaseAccess::Online, WAIT);
+            assert_eq!(reply.exit_code, 0);
+            assert_eq!(text(reply.stdout), "hub default 2.0.0\n");
+            assert_eq!(
+                text(reply.stderr),
+                "winter: warning: installed hub 2.0.0 but could not sync the cache directory: dir\n\
+                 winter: /c/winter changed but durability is uncertain: sync\n\
+                 winter: hub 1.9.0 still selected by directory /w/.winterrc\n"
+            );
+        }
+
+        #[test]
+        fn use_failures_render_their_recovery_and_exit_1() {
+            let release = crate::install::Release {
+                role: Role::Hub,
+                version: v("2.0.0"),
+                target: "t",
+            };
+            let missing = || {
+                UseError::Commit(CommitError::Ready(ReadyError::Missing {
+                    release: release.clone(),
+                }))
+            };
+            let key = [("WINTER_HUB_RELEASE_REPO".into(), "not a repo".into())];
+            type Case<'a> = (
+                UseReport,
+                &'a [(OsString, OsString)],
+                ReleaseAccess,
+                &'a str,
+            );
+            let cases: [Case; 7] = [
+                (
+                    used(None, Err(UseError::Commit(DefaultError::Stale.into()))),
+                    &[],
+                    ReleaseAccess::Online,
+                    "winter: cannot use hub: hub default changed; inspect `winter list hub` and \
+                     retry\n",
+                ),
+                (
+                    used(
+                        Some("2.0.0"),
+                        Err(UseError::Commit(DefaultError::Busy("/c/l".into()).into())),
+                    ),
+                    &[],
+                    ReleaseAccess::Online,
+                    "winter: cannot use hub 2.0.0: defaults busy: /c/l, held for 30 s; retry\n",
+                ),
+                (
+                    used(Some("2.0.0"), Err(missing())),
+                    &[],
+                    ReleaseAccess::Offline,
+                    "winter: cannot use hub 2.0.0: hub 2.0.0 is not cached\nwinter: run `winter \
+                     install hub 2.0.0` without --offline or WINTER_OFFLINE to fetch it\n",
+                ),
+                (
+                    used(Some("2.0.0"), Err(missing())),
+                    &key,
+                    ReleaseAccess::Offline,
+                    "winter: cannot use hub 2.0.0: hub 2.0.0 is not cached\nwinter: run `env -u \
+                     WINTER_HUB_RELEASE_REPO winter install hub 2.0.0` without --offline or \
+                     WINTER_OFFLINE to fetch it\n",
+                ),
+                (
+                    used(
+                        None,
+                        Err(UseError::Discovery(DiscoveryError::OfflineCatalog)),
+                    ),
+                    &[],
+                    ReleaseAccess::Offline,
+                    "winter: cannot use hub: release information requires online access; omit \
+                     --offline and unset WINTER_OFFLINE\n",
+                ),
+                (
+                    used(None, Err(UseError::Discovery(DiscoveryError::NoStable))),
+                    &[],
+                    ReleaseAccess::Online,
+                    "winter: cannot use hub: no stable hub release for t; inspect `winter list hub \
+                     --available`\n",
+                ),
+                (
+                    used(
+                        None,
+                        Err(UseError::Selection(DispatchError::InvalidConfig {
+                            role: Role::Hub,
+                            file: "/w/.winterrc".into(),
+                            reason: "bad".into(),
+                        })),
+                    ),
+                    &[],
+                    ReleaseAccess::Online,
+                    "",
+                ),
+            ];
+            for (report, inherited, access, want) in cases {
+                let reply = use_reply(&report, inherited, access, WAIT);
+                assert!(reply.stdout.is_empty() && reply.exit_code == 1);
+                let stderr = text(reply.stderr);
+                if want.is_empty() {
+                    assert!(stderr.starts_with("winter: cannot use hub: "), "{stderr}");
+                    assert!(stderr.contains("/w/.winterrc"), "{stderr}");
+                } else {
+                    assert_eq!(stderr, want);
+                }
+            }
         }
 
         fn selection() -> Selection {
