@@ -16,6 +16,8 @@ mod install;
 mod legacy_fixture;
 #[path = "service/legacy_leases.rs"]
 mod legacy_leases;
+#[path = "service/list.rs"]
+mod list;
 #[path = "service/process_adapter.rs"]
 mod process_adapter;
 #[path = "service/refused_entries.rs"]
