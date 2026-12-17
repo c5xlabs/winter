@@ -18,15 +18,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use winter_platform::{
     CacheView, CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest,
     GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallRequest, InstallScope,
-    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource,
+    Launch, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource,
     Prepared, Process, ReleaseAccess, ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request,
-    Route, UnixProcess, VersionCache, available_reply, capture_failure_reply, classify,
-    control_reply, dispatch_failure_reply, install_capture_failure_reply, install_reply,
-    invalid_offline_reply, invalid_release_repo_reply, inventory_reply, legacy_failure_reply,
-    list_available, list_local, manage_capture_failure_reply, manage_failure_reply,
-    note_closed_standard_streams, prepare_dispatch, rehearsal_reply, release_access,
-    replace_selected, run_install, run_legacy, standard_stream_was_closed, terminate_by_signal,
-    usage_reply, which, which_reply, xdg_homes,
+    Route, RunRequest, UnixProcess, VersionCache, available_reply, capture_failure_reply, classify,
+    control_reply, dispatch_failure_reply, fetch_warning_notice, install_capture_failure_reply,
+    install_reply, invalid_offline_reply, invalid_release_repo_reply, inventory_reply,
+    legacy_failure_reply, list_available, list_local, manage_capture_failure_reply,
+    manage_failure_reply, note_closed_standard_streams, prepare_dispatch, prepare_run,
+    rehearsal_reply, release_access, replace_selected, run_install, run_legacy,
+    standard_stream_was_closed, terminate_by_signal, usage_reply, which, which_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};
@@ -167,6 +167,7 @@ fn run(argv: Vec<OsString>, launched: SystemTime, identity: CliIdentity, host: H
         Route::Foundation(Request::Control(control)) => control_reply(control, identity).into(),
         Route::Foundation(Request::Install(request)) => install(request, offline, host),
         Route::Foundation(Request::Manage(request)) => manage(request, offline, host),
+        Route::Foundation(Request::Run(request)) => one_off(request, verbose, offline, host),
         #[cfg(feature = "dev-sample")]
         Route::Foundation(Request::Sample(request)) => {
             match run_sample(request, (host.environment)(), host.process) {
@@ -221,6 +222,76 @@ fn modern(request: DispatchRequest, verbose: bool, offline: bool, host: Host) ->
         return unwritten().into();
     }
     failure(error)
+}
+
+/// Runs an exact release named on the command line, fetching it into the version cache first
+/// when it is absent and release access is allowed. Reads no selection, catalog or rehearsal
+/// variable, and saves nothing; the handoff is that of [`modern`].
+fn one_off(request: RunRequest, verbose: bool, offline: bool, host: Host) -> Outcome {
+    let role = request.role;
+    let refused = |error| Outcome::from(capture_failure_reply(Some(role), error));
+    let inherited = (host.environment)();
+    let access = match release_access(offline, &inherited) {
+        Ok(access) => access,
+        Err(error) => return invalid_offline_reply(error).into(),
+    };
+    let cwd = match (host.cwd)() {
+        Ok(cwd) => cwd,
+        Err(error) => return refused(CaptureError::WorkingDirectory(error)),
+    };
+    let homes = match xdg_homes(&inherited) {
+        Ok(homes) => homes,
+        Err(error) => return refused(error),
+    };
+    let env = DispatchEnv {
+        cwd,
+        config_home: homes.config_home,
+        cache_home: homes.cache_home,
+        target: TARGET,
+        inherited,
+    };
+    let source = match access {
+        ReleaseAccess::Online => Some((host.releases)(&env.inherited, None)),
+        ReleaseAccess::Offline => None,
+    };
+    let source = source.as_deref().map(|client| client as &dyn ReleaseSource);
+    let Launch { prepared, warning } = prepare_run(request, &env, host.view, host.cache, source);
+    let notice = warning
+        .as_ref()
+        .map(fetch_warning_notice)
+        .unwrap_or_default();
+    let failure = |error| {
+        let mut reply = dispatch_failure_reply(error, &env.inherited, access);
+        let mut stderr = notice.clone();
+        stderr.append(&mut reply.stderr);
+        reply.stderr = stderr;
+        Outcome::from(reply)
+    };
+    let Prepared {
+        request,
+        selection,
+        entry,
+    } = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return failure(error),
+    };
+    if !notice.is_empty()
+        && host
+            .diagnostics
+            .write_all(&notice)
+            .and_then(|()| host.diagnostics.flush())
+            .is_err()
+    {
+        return unwritten().into();
+    }
+    let mut process = Announcing::new(verbose, host.process, host.diagnostics);
+    // `entry` is held across the replacement, which releases it by closing its descriptor.
+    let error = replace_selected(request, selection, &mut process);
+    drop(entry);
+    if process.failed {
+        return unwritten().into();
+    }
+    Outcome::from(dispatch_failure_reply(error, &env.inherited, access))
 }
 
 /// Answers a management command. It captures the snapshot, the working directory and the XDG
@@ -563,8 +634,9 @@ mod tests {
             .join(TARGET)
     }
 
-    /// Caches hub 1.0.0 under `/cache`, and records each look, hold and release of it.
-    struct View<'a>(&'a Log);
+    /// Caches hub 1.0.0 under `/cache`, and records each look, hold and release of it. When
+    /// `.1`, the first look finds it absent, as before a fetch.
+    struct View<'a>(&'a Log, bool);
 
     impl<'a> CacheView for View<'a> {
         fn versions(
@@ -583,8 +655,16 @@ mod tests {
 
         fn inspect(&self, home: &Path, wanted: &Release) -> Result<Entry, CacheError> {
             let version = wanted.version.as_str();
-            self.0.push(format!("inspect {:?} {version}", wanted.role));
-            if home != Path::new("/cache") || wanted.role != Role::Hub || version != "1.0.0" {
+            self.0.push(format!(
+                "inspect {} {:?} {version}",
+                home.display(),
+                wanted.role
+            ));
+            if self.1
+                || home != Path::new("/cache")
+                || wanted.role != Role::Hub
+                || version != "1.0.0"
+            {
                 return Ok(Entry::Absent);
             }
             Ok(Entry::Ready(release("/cache").join("winter-hub")))
@@ -689,7 +769,8 @@ mod tests {
     const ABSENT: &str = "3.0.0";
 
     /// Records each release and cache home, and finds every release present but [`ABSENT`].
-    struct Cache<'a>(&'a Log);
+    /// When `.1`, it fetches hub 1.0.0 instead, without syncing its directory.
+    struct Cache<'a>(&'a Log, bool);
 
     impl VersionCache for Cache<'_> {
         fn install(
@@ -704,6 +785,11 @@ mod tests {
                 release.version.as_str(),
                 cache_home.display()
             ));
+            if self.1 && release.version.as_str() == "1.0.0" {
+                return Ok(InstallOutcome::Fetched {
+                    sync_warning: Some(io::Error::other("sync-cause")),
+                });
+            }
             if release.version.as_str() != ABSENT {
                 return Ok(InstallOutcome::AlreadyPresent);
             }
@@ -717,7 +803,7 @@ mod tests {
         }
     }
 
-    /// The cache double only takes the source along; its catalog lists hub 2.0.0 and 1.0.0.
+    /// The online source: it has no release to give. Its catalog lists hub 2.0.0 and 1.0.0.
     struct UnusedSource(Rc<RefCell<Vec<String>>>);
 
     impl ReleaseCatalog for UnusedSource {
@@ -734,7 +820,9 @@ mod tests {
 
     impl ReleaseSource for UnusedSource {
         fn checksum(&self, _: &Release) -> Result<[u8; 32], SourceError> {
-            panic!("the source was called");
+            Err(SourceError::UnknownVersion {
+                repository: "c5xlabs/winter-fleet".to_owned(),
+            })
         }
 
         fn download(&self, _: &Release, _: &mut dyn Write) -> Result<String, SourceError> {
@@ -756,6 +844,8 @@ mod tests {
         fail: Option<LegacyError>,
         launched: SystemTime,
         unwritable: bool,
+        /// Hub 1.0.0 is absent until the cache fetches it.
+        fetched: bool,
     }
 
     impl Default for Scenario {
@@ -766,6 +856,7 @@ mod tests {
                 fail: None,
                 launched: UNIX_EPOCH + Duration::new(1_700_000_000, 5_000),
                 unwritable: false,
+                fetched: false,
             }
         }
     }
@@ -810,8 +901,8 @@ mod tests {
                 });
                 Box::new(UnusedSource(log.0.clone())) as Box<dyn ReleaseClient>
             };
-            let cache = Cache(&log);
-            let view = View(&log);
+            let cache = Cache(&log, self.fetched);
+            let view = View(&log, self.fetched);
             let host = Host {
                 cwd: &mut cwd,
                 environment: &mut environment,
@@ -884,6 +975,16 @@ mod tests {
             (&["list", "fleet"], 2),
             (&["list", "hub", "extra"], 2),
             (&["--winter=x", "list"], 2),
+            (&["run", "--help"], 0),
+            (&["--offline", "run", "hub", "1.0.0", "-h", "--", "x"], 0),
+            (&["run", "hub", "1.0.0"], 2),
+            (&["run", "hub", "--"], 2),
+            (&["run", "--"], 2),
+            (&["run", "hub", "latest", "--"], 2),
+            (&["run", "hub", "v1.0.0", "--"], 2),
+            (&["run", "fleet", "1.0.0", "--"], 2),
+            (&["run", "hub", "1.0.0", "extra", "--"], 2),
+            (&["--winter=x", "run", "hub", "1.0.0", "--"], 2),
         ] {
             let scenario = Scenario {
                 cwd: None,
@@ -1206,7 +1307,7 @@ mod tests {
             let ran = Scenario::default().run(args);
             assert_eq!(count(&ran, "environment"), 1, "{args:?}");
             assert_eq!(count(&ran, "cwd"), 1, "{args:?}");
-            assert_eq!(count(&ran, "inspect Hub 1.0.0"), 1, "{args:?}");
+            assert_eq!(count(&ran, "inspect /cache Hub 1.0.0"), 1, "{args:?}");
             assert!(
                 ran.events.iter().all(|e| !e.starts_with("releases")
                     && !e.starts_with("catalog")
@@ -1244,7 +1345,7 @@ mod tests {
                 "releases",
                 "catalog Hub",
                 "versions /cache Hub",
-                "inspect Hub 1.0.0"
+                "inspect /cache Hub 1.0.0"
             ]
         );
         assert_eq!(
@@ -1676,6 +1777,134 @@ mod tests {
                 .iter()
                 .any(|(key, value)| key == "WINTER_OFFLINE" && value == "not-a-setting")
         );
+    }
+
+    /// The replacement the recorder saw, its only one.
+    fn replaced_once(ran: &Ran) -> &ExecRequest {
+        let [exec] = &ran.replaced[..] else {
+            panic!("expected one replacement: {:?}", ran.events);
+        };
+        exec
+    }
+
+    #[test]
+    fn run_hands_the_exact_release_its_tail_and_reads_no_selection() {
+        let mut scenario = Scenario::default();
+        scenario
+            .env
+            .push(("WINTER_HUB_RELEASE_REPO".into(), "not a repository".into()));
+        let inherited = scenario.env.clone();
+
+        let ran = scenario.run(&["run", "hub", "1.0.0", "--", "--", "--help", "--offline", ""]);
+
+        assert_eq!(count(&ran, "cwd"), 1);
+        assert_eq!(count(&ran, "environment"), 1);
+        assert!(
+            ran.events.iter().all(|event| !event.starts_with("read ")),
+            "{:?}",
+            ran.events
+        );
+        // Online: the official source is built, never a fork's, and a hit fetches nothing.
+        assert_eq!(count(&ran, "releases"), 1);
+        assert!(!ran.events.iter().any(|event| event.starts_with("cache ")));
+        assert_eq!(
+            ran.events
+                .iter()
+                .filter(|event| !matches!(event.as_str(), "cwd" | "environment" | "releases"))
+                .collect::<Vec<_>>(),
+            [
+                "inspect /cache Hub 1.0.0",
+                "hold /cache",
+                "replace",
+                "unhold"
+            ]
+        );
+        let exec = replaced_once(&ran);
+        assert_eq!(exec.executable, release("/cache").join("winter-hub"));
+        assert_eq!(exec.args, ["--", "--help", "--offline", ""]);
+        let mut expected = inherited;
+        expected.push(("WINTER_INVOKED_AS".into(), "winter hub".into()));
+        assert_eq!(exec.env, expected);
+        // The recorder fails as a missing file does, which is not retried.
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        assert!(ran.outcome.reply.stdout.is_empty());
+        assert!(
+            stderr(&ran).starts_with("winter: cannot run hub 1.0.0 (from command line): "),
+            "{}",
+            stderr(&ran)
+        );
+        assert!(ran.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn an_offline_run_builds_no_client_and_a_miss_exits_127() {
+        let ran = Scenario::default().run(&["--offline", "run", "hub", "1.0.0", "--"]);
+        assert_eq!(count(&ran, "releases"), 0);
+        assert_eq!(replaced_once(&ran).args, Vec::<OsString>::new());
+
+        let ran = with(&[("WINTER_OFFLINE", "1")]).run(&["run", "hub", "2.0.0", "--"]);
+        assert_eq!(count(&ran, "releases"), 0);
+        assert!(ran.replaced.is_empty());
+        assert!(!ran.events.iter().any(|event| event.starts_with("cache ")));
+        assert_eq!(ran.outcome.reply.exit_code, 127);
+        assert_eq!(
+            stderr(&ran),
+            format!(
+                "winter: cannot run hub: version 2.0.0 (from command line) is not cached; \
+                 expected {}\nwinter: run `winter install hub 2.0.0` without --offline or \
+                 WINTER_OFFLINE to fetch it\n",
+                Path::new("/cache/winter/versions/hub/2.0.0")
+                    .join(TARGET)
+                    .display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_acquisition_replaces_nothing() {
+        let ran = Scenario::default().run(&["run", "hub", ABSENT, "--"]);
+        assert!(ran.replaced.is_empty());
+        assert_eq!(count(&ran, "cache Hub 3.0.0 in /cache"), 1);
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        assert!(
+            stderr(&ran).starts_with("winter: cannot run hub 3.0.0 (from command line): "),
+            "{}",
+            stderr(&ran)
+        );
+    }
+
+    const WARNING: &str = "winter: warning: installed hub 1.0.0 but could not sync the cache \
+                           directory: sync-cause\n";
+
+    #[test]
+    fn a_fetch_warning_is_written_once_before_the_replacement_with_no_install_row() {
+        let scenario = Scenario {
+            fetched: true,
+            ..Scenario::default()
+        };
+        let ran = scenario.run(&["-v", "run", "hub", "1.0.0", "--"]);
+        assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1);
+        replaced_once(&ran);
+        let verbose = format!(
+            "winter: executing {}\n",
+            release("/cache").join("winter-hub").display()
+        );
+        assert_eq!(ran.diagnostics, format!("{WARNING}{verbose}"));
+        assert!(ran.outcome.reply.stdout.is_empty());
+        assert!(!stderr(&ran).contains("warning"), "{}", stderr(&ran));
+    }
+
+    #[test]
+    fn an_unwritable_fetch_warning_stops_the_handoff() {
+        let scenario = Scenario {
+            fetched: true,
+            unwritable: true,
+            ..Scenario::default()
+        };
+        let ran = scenario.run(&["run", "hub", "1.0.0", "--"]);
+        assert!(ran.replaced.is_empty());
+        assert_eq!(ran.outcome.reply, unwritten());
+        assert_eq!(count(&ran, "unhold"), 1);
     }
 
     #[test]

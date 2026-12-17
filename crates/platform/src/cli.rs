@@ -19,8 +19,8 @@ use crate::legacy::{LegacyError, LegacyRequest};
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
 use crate::selection::Version;
 use crate::versions::{
-    AvailableError, AvailableRow, CacheError, DiscoveryError, Installation, Management,
-    RoleInventory,
+    AvailableError, AvailableRow, CacheError, DiscoveryError, FetchWarning, Installation,
+    Management, RoleInventory, RunRequest,
 };
 
 /// Identity of the executable hosting the platform.
@@ -40,6 +40,8 @@ pub enum Control {
     WhichHelp,
     /// The help of the `list` subcommand.
     ListHelp,
+    /// The help of the `run` subcommand.
+    RunHelp,
 }
 
 /// A parsed command-line request.
@@ -50,6 +52,8 @@ pub enum Request {
     Install(InstallRequest),
     /// Inspect or change the selected and cached component releases.
     Manage(Management),
+    /// Run an exact release, whatever is selected.
+    Run(RunRequest),
     /// Development only: hand the raw tail to the sample executable.
     #[cfg(feature = "dev-sample")]
     Sample(SampleRequest),
@@ -160,6 +164,7 @@ fn command(identity: &CliIdentity) -> Command {
         .subcommand(install_command())
         .subcommand(which_command())
         .subcommand(list_command())
+        .subcommand(run_command())
         .after_help(after_help)
 }
 
@@ -204,6 +209,33 @@ fn list_command() -> Command {
                 .action(ArgAction::SetTrue)
                 .requires("role")
                 .help("List the releases published for ROLE and this machine instead"),
+        )
+}
+
+/// The `run` subcommand: a role and an exact version, then `--` and the component's arguments.
+/// The parser reads only the tokens before the delimiter.
+fn run_command() -> Command {
+    Command::new("run")
+        .about("Run an exact component release, installing it first when it is not cached")
+        .override_usage("winter run <ROLE> <VERSION> -- [ARG]...")
+        .arg(
+            Arg::new("role")
+                .value_name("ROLE")
+                .value_parser(role_parser())
+                .required(true)
+                .hide_possible_values(true)
+                .help("workspace, hub or runner"),
+        )
+        .arg(
+            Arg::new("version")
+                .value_name("VERSION")
+                .value_parser(Version::parse)
+                .required(true)
+                .help("The exact release version, MAJOR.MINOR.PATCH[-PRERELEASE]"),
+        )
+        .after_help(
+            "Every ARG after the required `--` is handed to the component unchanged.\n\
+             No selection or default is read or saved. Offline, only a cached release runs.",
         )
 }
 
@@ -356,6 +388,10 @@ fn select_route(
         reject_override(command, source_override.is_some(), &token)?;
         return list_route(command, &args[position..]);
     }
+    if token == "run" {
+        reject_override(command, source_override.is_some(), &token)?;
+        return run_route(command, args.split_off(position));
+    }
     if command.find_subcommand(&token).is_some() {
         reject_override(command, source_override.is_some(), &token)?;
         return answer(control(
@@ -430,6 +466,54 @@ fn list_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, Usage
     Ok(Route::Foundation(request))
 }
 
+/// Reads the `run` subcommand, `tokens` starting at its name. Only the tokens before the first
+/// `--` are parsed; every token after it is the component's, unread. Without the delimiter only
+/// the help is answered.
+fn run_route(command: &mut Command, mut tokens: Vec<OsString>) -> Result<Route, UsageError> {
+    let delimiter = tokens.iter().position(|token| token == "--");
+    let tail = match delimiter {
+        Some(index) => {
+            let tail = tokens.split_off(index + 1);
+            tokens.pop();
+            Some(tail)
+        }
+        None => None,
+    };
+    let matches = match command.try_get_matches_from_mut(&tokens) {
+        Ok(matches) => matches,
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => {
+            return Ok(Route::Foundation(Request::Control(Control::RunHelp)));
+        }
+        Err(err) => return Err(UsageError(err.render().to_string())),
+    };
+    let Some(args) = tail else {
+        let run = command
+            .find_subcommand_mut("run")
+            .expect("the subcommand is registered");
+        let message = "the component arguments must follow '--', even when there are none";
+        return Err(UsageError(
+            run.error(ErrorKind::MissingRequiredArgument, message)
+                .render()
+                .to_string(),
+        ));
+    };
+    let matches = matches
+        .subcommand_matches("run")
+        .expect("the route is the run subcommand");
+    let role = *matches
+        .get_one::<Role>("role")
+        .expect("run requires a role");
+    let version = matches
+        .get_one::<Version>("version")
+        .expect("run requires a version")
+        .clone();
+    Ok(Route::Foundation(Request::Run(RunRequest {
+        role,
+        version,
+        args,
+    })))
+}
+
 /// Lets the root parser read an option prefix that names no legacy command.
 fn inspect(
     command: &mut Command,
@@ -500,6 +584,7 @@ pub fn control_reply(request: Control, identity: CliIdentity) -> Reply {
         Control::InstallHelp => trimmed(subcommand_help(identity, "install")),
         Control::WhichHelp => trimmed(subcommand_help(identity, "which")),
         Control::ListHelp => trimmed(subcommand_help(identity, "list")),
+        Control::RunHelp => trimmed(subcommand_help(identity, "run")),
     };
     Reply {
         stdout: stdout.into_bytes(),
@@ -552,6 +637,7 @@ pub fn manage_failure_reply(
         | DispatchError::InvalidManifest { selection, .. }
         | DispatchError::IncompatibleHandoff { selection, .. }
         | DispatchError::Cache { selection, .. }
+        | DispatchError::Install { selection, .. }
         | DispatchError::Replacement { selection, .. } => Some(selection),
         DispatchError::NoSelection { .. } | DispatchError::InvalidConfig { .. } => None,
     };
@@ -572,7 +658,7 @@ pub fn manage_failure_reply(
         Some(selection) => format!(
             "winter: cannot {action} {role} {} (from {}): {}\n",
             selection.version.as_str(),
-            selection.source.file().display(),
+            selection.source.describe(),
             detail.trim_end()
         ),
         None => format!("winter: cannot {action} {role}: {}\n", detail.trim_end()),
@@ -599,6 +685,7 @@ fn source_kind(source: &SelectionSource) -> &'static str {
         SelectionSource::Pin { .. } => "pin",
         SelectionSource::Directory { .. } => "directory",
         SelectionSource::UserDefault { .. } => "default",
+        SelectionSource::Argument => "argument",
     }
 }
 
@@ -638,8 +725,11 @@ pub fn inventory_reply(report: &[RoleInventory]) -> Reply {
                 line.extend_from_slice(b" default");
             }
             if let Some(source) = &row.selected {
-                line.extend(format!(" selected {} ", source_kind(source)).into_bytes());
-                line.extend_from_slice(source.file().as_os_str().as_bytes());
+                line.extend(format!(" selected {}", source_kind(source)).into_bytes());
+                if let Some(file) = source.file() {
+                    line.push(b' ');
+                    line.extend_from_slice(file.as_os_str().as_bytes());
+                }
             }
             line.push(b'\n');
             stdout.extend(line);
@@ -726,6 +816,18 @@ pub fn available_reply(role: Role, result: &Result<Vec<AvailableRow>, AvailableE
     }
 }
 
+/// The notice that a release fetched for a launch was published but may not be durable yet,
+/// worded as the install outcome words it. It is written before the launch goes on.
+pub fn fetch_warning_notice(warning: &FetchWarning) -> Vec<u8> {
+    format!(
+        "winter: warning: installed {} {} but could not sync the cache directory: {}\n",
+        warning.release.role.name(),
+        warning.release.version.as_str(),
+        warning.error
+    )
+    .into_bytes()
+}
+
 /// Renders the reply for a failed sample handoff.
 #[cfg(feature = "dev-sample")]
 pub fn launch_failure_reply(error: LaunchError) -> Reply {
@@ -759,7 +861,7 @@ pub fn dispatch_failure_reply(
             "{} {} (from {})",
             selection.role.name(),
             selection.version.as_str(),
-            selection.source.file().display()
+            selection.source.describe()
         )
     };
     let (subject, detail, exit_code) = match &error {
@@ -775,7 +877,7 @@ pub fn dispatch_failure_reply(
             format!(
                 "version {} (from {}) is not cached; expected {}",
                 selection.version.as_str(),
-                selection.source.file().display(),
+                selection.source.describe(),
                 dir.display()
             ),
             127,
@@ -784,6 +886,7 @@ pub fn dispatch_failure_reply(
             (role.name().to_owned(), error.to_string(), 126)
         }
         DispatchError::InvalidManifest { selection, .. }
+        | DispatchError::Install { selection, .. }
         | DispatchError::Replacement { selection, .. } => {
             (selected(selection), error.to_string(), 126)
         }
@@ -1809,6 +1912,94 @@ mod tests {
             assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
         }
 
+        fn one_off(role: Role, version: &str, args: Vec<OsString>) -> Route {
+            Route::Foundation(Request::Run(RunRequest {
+                role,
+                version: Version::parse(version).unwrap(),
+                args,
+            }))
+        }
+
+        #[test]
+        fn run_parses_only_the_prefix_and_keeps_every_later_token() {
+            for role in Role::ALL {
+                let classification =
+                    run(&["--offline", "-v", "run", role.name(), "1.2.3-rc.1", "--"]).unwrap();
+                assert!(classification.offline && classification.verbose);
+                assert_eq!(classification.route, one_off(role, "1.2.3-rc.1", vec![]));
+            }
+            let tail = [
+                "--",
+                "--help",
+                "-h",
+                "--offline",
+                "-v",
+                "--version",
+                "",
+                "--winter=x",
+                "ws",
+                "--",
+            ];
+            let mut args = vec!["run", "hub", "1.0.0", "--"];
+            args.extend(tail);
+            assert_eq!(route(&args), one_off(Role::Hub, "1.0.0", os_args(&tail)));
+
+            let mut full = argv(&["run", "runner", "2.0.0", "--"]);
+            let native_tail = vec![native(b"\xff"), native(b"--\xfe"), native(b""), "--".into()];
+            full.extend(native_tail.clone());
+            assert_eq!(
+                classify(full, &ID).unwrap().route,
+                one_off(Role::Runner, "2.0.0", native_tail)
+            );
+        }
+
+        #[test]
+        fn run_without_the_delimiter_is_help_or_a_usage_error() {
+            for args in [
+                &["run", "--help"][..],
+                &["run", "-h"],
+                &["run", "hub", "--help"],
+                &["run", "hub", "1.0.0", "-h"],
+                &["--offline", "run", "-h", "--", "x"],
+                &["-v", "run", "hub", "1.0.0", "--help", "--"],
+            ] {
+                assert_eq!(route(args), answered(Control::RunHelp), "{args:?}");
+            }
+            assert_usage(&["run", "hub", "1.0.0"], "'--'");
+            assert_usage(&["run", "hub", "1.0.0", "x"], "x");
+            assert_usage(&["run"], "<ROLE>");
+            assert_usage(&["run", "--"], "<ROLE>");
+            assert_usage(&["run", "hub", "--"], "<VERSION>");
+            assert_usage(&["run", "hub", "latest", "--"], "latest");
+            assert_usage(&["run", "hub", "v1.0.0", "--"], "v1.0.0");
+            assert_usage(&["run", "hub", "1.0", "--"], "1.0");
+            assert_usage(&["run", "fleet", "1.0.0", "--"], "fleet");
+            assert_usage(&["run", "Hub", "1.0.0", "--"], "Hub");
+            assert_usage(&["run", "hub", "1.0.0", "extra", "--"], "extra");
+            assert_usage(&["run", "hub", "1.0.0", "--local", "--"], "--local");
+            assert_usage(&["run", "hub", "1.0.0", "--force", "--"], "--force");
+            assert_usage(&["--winter=x", "run", "hub", "1.0.0", "--"], "run");
+            assert_usage(&["--opt", "run", "hub", "1.0.0", "--"], "--opt");
+        }
+
+        #[test]
+        fn run_is_listed_in_the_help_and_has_its_own() {
+            let root = String::from_utf8(help_for(argv(&[])).stdout).unwrap();
+            let (_, commands) = root.split_once("Commands:\n").expect("a commands section");
+            assert!(commands.contains("\n  run "), "{root}");
+            assert!(!is_legacy_command(OsStr::new("run")));
+
+            let reply = help_for(argv(&["run", "--help"]));
+            assert!(reply.stderr.is_empty() && reply.exit_code == 0);
+            let text = String::from_utf8(reply.stdout).unwrap();
+            assert!(
+                text.contains("Usage: winter run <ROLE> <VERSION> -- [ARG]..."),
+                "{text}"
+            );
+            assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
+            assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
+        }
+
         #[cfg(not(feature = "dev-sample"))]
         #[test]
         fn production_does_not_support_sample() {
@@ -1895,6 +2086,93 @@ mod tests {
                 assert!(text.starts_with("winter: development sample handoff failed:"));
                 assert!(text.contains(SAMPLE_PATH_ENV), "{text}");
             }
+        }
+    }
+
+    mod one_off {
+        use super::*;
+        use crate::install::Release;
+
+        fn argument(version: &str) -> Selection {
+            Selection {
+                role: Role::Runner,
+                version: Version::parse(version).unwrap(),
+                source: SelectionSource::Argument,
+            }
+        }
+
+        #[test]
+        fn a_named_version_is_from_the_command_line_and_has_no_file() {
+            assert_eq!(SelectionSource::Argument.file(), None);
+            assert_eq!(SelectionSource::Argument.describe(), "command line");
+            let pin = SelectionSource::Pin {
+                file: "/w/.winter/config.toml".into(),
+            };
+            assert_eq!(pin.file(), Some(Path::new("/w/.winter/config.toml")));
+            assert_eq!(pin.describe(), "/w/.winter/config.toml");
+        }
+
+        #[test]
+        fn failures_name_the_command_line_and_keep_the_exit_codes_of_dispatch() {
+            let missing = dispatch_failure_reply(
+                DispatchError::NotCached {
+                    selection: argument("2.0.0"),
+                    dir: "/c/winter/versions/runner/2.0.0/t".into(),
+                },
+                &[("WINTER_RUNNER_RELEASE_REPO".into(), "x".into())],
+                ReleaseAccess::Offline,
+            );
+            assert_eq!(missing.exit_code, 127);
+            assert!(missing.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(missing.stderr).unwrap(),
+                "winter: cannot run runner: version 2.0.0 (from command line) is not cached; \
+                 expected /c/winter/versions/runner/2.0.0/t\nwinter: run `env -u \
+                 WINTER_RUNNER_RELEASE_REPO winter install runner 2.0.0` without --offline or \
+                 WINTER_OFFLINE to fetch it\n"
+            );
+            let release = Release {
+                role: Role::Runner,
+                version: Version::parse("2.0.0").unwrap(),
+                target: "t",
+            };
+            let failed = dispatch_failure_reply(
+                DispatchError::Install {
+                    selection: argument("2.0.0"),
+                    source: Box::new(InstallError::Source {
+                        release,
+                        cause: SourceError::UnknownVersion {
+                            repository: "c5xlabs/winter-fleet".into(),
+                        },
+                    }),
+                },
+                &[],
+                ReleaseAccess::Online,
+            );
+            assert_eq!(failed.exit_code, 126);
+            let text = String::from_utf8(failed.stderr).unwrap();
+            assert!(
+                text.starts_with("winter: cannot run runner 2.0.0 (from command line): "),
+                "{text}"
+            );
+            assert_eq!(text.lines().count(), 1, "{text}");
+        }
+
+        #[test]
+        fn a_fetch_warning_names_the_release_and_cause_once() {
+            let warning = FetchWarning {
+                release: Release {
+                    role: Role::Hub,
+                    version: Version::parse("1.0.0-rc.1").unwrap(),
+                    target: "t",
+                },
+                error: io::Error::other("disk"),
+            };
+            assert_eq!(
+                fetch_warning_notice(&warning),
+                b"winter: warning: installed hub 1.0.0-rc.1 but could not sync the cache \
+                  directory: disk\n"
+            );
         }
     }
 

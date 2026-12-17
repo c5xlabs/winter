@@ -23,7 +23,7 @@ use winter_platform::{Limits, Role};
 use super::refused_entries::Refusal;
 use super::{Inputs, args, inputs, isolated};
 
-const WORKSPACE: &str = "c5xlabs/winter-workspace";
+pub(super) const WORKSPACE: &str = "c5xlabs/winter-workspace";
 const FLEET: &str = "c5xlabs/winter-fleet";
 const SCRIPT: &[u8] = b"#!/bin/sh\necho \"stand-in workspace $*\"\n";
 /// The workspace role rehearsed from `repo`.
@@ -64,10 +64,10 @@ fn outside_cache(root: &Path) -> Tree {
 /// The launcher in a fresh tree, with both release bases at its own fixture source.
 ///
 /// Dropping it checks that no launch wrote outside the fixture cache, selection files included.
-struct Installer {
+pub(super) struct Installer {
     input: Inputs,
-    fixture: RuntimeFixture,
-    source: FixtureReleaseSource,
+    pub(super) fixture: RuntimeFixture,
+    pub(super) source: FixtureReleaseSource,
     written: RefCell<Tree>,
 }
 
@@ -84,7 +84,7 @@ impl Drop for Installer {
 }
 
 impl Installer {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let fixture = isolated();
         let written = RefCell::new(outside_cache(fixture.path()));
         Self {
@@ -96,18 +96,24 @@ impl Installer {
     }
 
     /// Publishes `executable` at `version` in `repo`, running [`SCRIPT`].
-    fn publish(&self, repo: &str, version: &str, executable: &str) {
+    pub(super) fn publish(&self, repo: &str, version: &str, executable: &str) {
         self.publish_as(repo, version, executable, SCRIPT, ArchiveVariant::Valid);
     }
 
     /// Publishes a stand-in that answers with `label` and its arguments.
-    fn publish_labelled(&self, repo: &str, version: &str, executable: &str, label: &str) {
+    pub(super) fn publish_labelled(
+        &self,
+        repo: &str,
+        version: &str,
+        executable: &str,
+        label: &str,
+    ) {
         let script = format!("#!/bin/sh\necho \"{label} $*\"\n");
         let bytes = script.as_bytes();
         self.publish_as(repo, version, executable, bytes, ArchiveVariant::Valid);
     }
 
-    fn publish_as(
+    pub(super) fn publish_as(
         &self,
         repo: &str,
         version: &str,
@@ -127,20 +133,24 @@ impl Installer {
     }
 
     /// An online launch against the fixture source with `inputs`.
-    fn call(&self, arguments: &[&str], inputs: &[OnlineInput]) -> Invocation {
+    pub(super) fn call(&self, arguments: &[&str], inputs: &[OnlineInput]) -> Invocation {
         let mut call = self.online(&self.input.cli, inputs);
         call.args = args(arguments);
         call
     }
 
-    fn online(&self, executable: impl Into<PathBuf>, inputs: &[OnlineInput]) -> Invocation {
+    pub(super) fn online(
+        &self,
+        executable: impl Into<PathBuf>,
+        inputs: &[OnlineInput],
+    ) -> Invocation {
         let mut call = online_invocation(&self.fixture, executable, &self.source, inputs);
         call.timeout = PATIENCE + Duration::from_secs(10);
         call
     }
 
     /// Runs `command` as a shell would, with the built launcher first on `PATH` as `winter`.
-    fn shell(&self, command: &str, inputs: &[OnlineInput]) -> Observation {
+    pub(super) fn shell(&self, command: &str, inputs: &[OnlineInput]) -> Observation {
         let bin = self.fixture.path().join("bin");
         let launcher = bin.join("winter");
         if !launcher.exists() {
@@ -154,17 +164,17 @@ impl Installer {
         invoke(call).unwrap()
     }
 
-    fn run(&self, arguments: &[&str], inputs: &[OnlineInput]) -> Observation {
+    pub(super) fn run(&self, arguments: &[&str], inputs: &[OnlineInput]) -> Observation {
         invoke(self.call(arguments, inputs)).unwrap()
     }
 
     /// Runs the launcher and checks its whole stdout and exit code; returns its stderr.
-    fn expect(&self, arguments: &[&str], code: i32, stdout: &str) -> String {
+    pub(super) fn expect(&self, arguments: &[&str], code: i32, stdout: &str) -> String {
         self.expect_with(&[], arguments, code, stdout)
     }
 
     /// [`expect`](Self::expect) with `inputs` added to the launcher's environment.
-    fn expect_with(
+    pub(super) fn expect_with(
         &self,
         inputs: &[OnlineInput],
         arguments: &[&str],
@@ -175,7 +185,13 @@ impl Installer {
     }
 
     /// [`expect`](Self::expect) with `home`, a cache home in the fixture tree, as `XDG_CACHE_HOME`.
-    fn expect_in(&self, home: &Path, arguments: &[&str], code: i32, stdout: &str) -> String {
+    pub(super) fn expect_in(
+        &self,
+        home: &Path,
+        arguments: &[&str],
+        code: i32,
+        stdout: &str,
+    ) -> String {
         assert!(home.starts_with(self.fixture.path()), "{}", home.display());
         let mut call = self.call(arguments, &[]);
         call.env.insert("XDG_CACHE_HOME".into(), home.into());
@@ -183,7 +199,7 @@ impl Installer {
     }
 
     /// Writes a file of the tree outside the cache, which the drop check then expects.
-    fn write(&self, name: &str, content: &str) -> PathBuf {
+    pub(super) fn write(&self, name: &str, content: &str) -> PathBuf {
         let file = self.fixture.path().join(name);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, content).unwrap();
@@ -191,17 +207,17 @@ impl Installer {
         file
     }
 
-    fn cache(&self) -> PathBuf {
+    pub(super) fn cache(&self) -> PathBuf {
         self.fixture.path().join("cache")
     }
 
     /// The cache home a rehearsal from `repo` installs into and reports.
-    fn fork_home(&self, repo: &str) -> PathBuf {
+    pub(super) fn fork_home(&self, repo: &str) -> PathBuf {
         self.cache().join("winter/rehearsals").join(repo)
     }
 
     /// The directory of a role's version in the cache at `home`.
-    fn version_dir(home: &Path, role: &str, version: &str) -> PathBuf {
+    pub(super) fn version_dir(home: &Path, role: &str, version: &str) -> PathBuf {
         home.join("winter/versions").join(role).join(version)
     }
 }

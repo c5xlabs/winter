@@ -1,6 +1,7 @@
 //! Version discovery, ordering, guarded acquisition and narrow local coordination ports.
 
 use std::cmp::Ordering;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -300,11 +301,24 @@ pub fn prepare_dispatch(
     let entry = view
         .hold(&env.cache_home, &release)
         .map_err(|cause| unheld(cause, &selection, env))?;
+    handoff(selection, &release, entry, req, env)
+}
+
+/// Builds the handoff of `selection` from `entry`, which has to be the held entry of `release`
+/// and is kept in the result. The executable the manifest names has to be the one checked under
+/// the guard.
+fn handoff(
+    selection: Selection,
+    release: &Release,
+    entry: Box<dyn HeldEntry>,
+    req: DispatchRequest,
+    env: &DispatchEnv,
+) -> Result<Prepared, DispatchError> {
     let refused = |cause| DispatchError::Cache {
         selection: selection.clone(),
         cause,
     };
-    if entry.release() != &release {
+    if entry.release() != release {
         return Err(refused(CacheError::Changed));
     }
     let request = prepare(&selection, req, env, entry.manifest())?;
@@ -318,6 +332,82 @@ pub fn prepare_dispatch(
         selection,
         entry,
     })
+}
+
+/// A one-off launch of an exact release, whatever is selected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRequest {
+    pub role: Role,
+    pub version: Version,
+    /// Every token after the delimiter, unchanged.
+    pub args: Vec<OsString>,
+}
+
+/// What [`prepare_run`] came to.
+pub struct Launch {
+    /// The handoff, held, or why there is none.
+    pub prepared: Result<Prepared, DispatchError>,
+    /// The warning of a fetch this launch committed, whether or not it was then prepared.
+    pub warning: Option<FetchWarning>,
+}
+
+/// Builds the handoff to exactly `request.version` of `request.role`, fetching it first only
+/// when it is absent from `env.cache_home`.
+///
+/// No selection, catalog or user default is read or written: the version's source is
+/// [`SelectionSource::Argument`]. The entry is acquired through [`ensure_ready`] with `source`,
+/// `None` being offline access, and no other release is ever tried. The handoff is built under
+/// the guard exactly as for [`prepare_dispatch`]. `env.cache_home` must be absolute.
+pub fn prepare_run(
+    request: RunRequest,
+    env: &DispatchEnv,
+    view: &dyn CacheView,
+    cache: &dyn VersionCache,
+    source: Option<&dyn ReleaseSource>,
+) -> Launch {
+    let RunRequest {
+        role,
+        version,
+        args,
+    } = request;
+    let release = Release {
+        role,
+        version: version.clone(),
+        target: env.target,
+    };
+    let selection = Selection {
+        role,
+        version,
+        source: SelectionSource::Argument,
+    };
+    let Readiness { entry, warning } = ensure_ready(&release, &env.cache_home, view, cache, source);
+    let prepared = match entry {
+        Ok(entry) => handoff(
+            selection,
+            &release,
+            entry,
+            DispatchRequest { role, args },
+            env,
+        ),
+        Err(error) => Err(unready(error, selection, env)),
+    };
+    Launch { prepared, warning }
+}
+
+/// The dispatch failure of a release [`ensure_ready`] could not hold.
+fn unready(error: ReadyError, selection: Selection, env: &DispatchEnv) -> DispatchError {
+    match error {
+        ReadyError::Missing { .. } => unheld(CacheError::Missing, &selection, env),
+        ReadyError::Changed { .. } => DispatchError::Cache {
+            selection,
+            cause: CacheError::Changed,
+        },
+        ReadyError::Cache { cause, .. } => unheld(cause, &selection, env),
+        ReadyError::Install(source) => DispatchError::Install {
+            selection,
+            source: Box::new(source),
+        },
+    }
 }
 
 /// A management command: inspects or changes which component releases are selected and cached.

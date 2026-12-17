@@ -162,6 +162,7 @@ Commands run through `cargo dev run -- ...` or `scripts/winter-cli` act on the c
 | `which <role>`               | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                         | Nothing; it takes and drops a shared lock on the selected entry                                                 |
 | `list [<role>]`              | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                         | Nothing                                                                                                         |
 | `list <role> --available`    | The working directory (captured, not searched), the XDG cache (or under `HOME`) and, online, the release collection   | Nothing                                                                                                         |
+| `run <role> <version> --`    | The XDG cache (or under `HOME`); no selection, default or release override                                            | The caller's version cache when the release is absent and online, then as a component                           |
 
 A legacy synchronization also runs `uv` from `PATH`, which has caches of its own. Exercise dispatch and install only
 inside fixture trees with an isolated `HOME`, XDG directories and `PATH`: by test through the

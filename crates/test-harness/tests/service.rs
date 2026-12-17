@@ -18,6 +18,8 @@ mod legacy_fixture;
 mod legacy_leases;
 #[path = "service/list.rs"]
 mod list;
+#[path = "service/one_off.rs"]
+mod one_off;
 #[path = "service/process_adapter.rs"]
 mod process_adapter;
 #[path = "service/refused_entries.rs"]

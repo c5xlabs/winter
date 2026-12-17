@@ -1,5 +1,6 @@
 //! What survives the launcher becoming a component or Python: the process, its inputs and
-//! streams, its end, and the invocation-aware help of a handoff version 1 component.
+//! streams, its end, and the invocation-aware help of a handoff version 1 component. A `run` of
+//! an exact release hands over exactly as the group's own dispatch does.
 
 use std::ffi::OsString;
 use std::fs;
@@ -22,13 +23,18 @@ const STDIN: &[u8] = b"in\0\xff\n\r";
 #[derive(Clone, Copy, Debug)]
 enum Route {
     Modern(&'static str),
+    /// `winter run <role> 1.0.0 -- ...`, against a selection of another, uncached release.
+    Run(&'static str),
     Legacy,
 }
 
-const ROUTES: [Route; 4] = [
+const ROUTES: [Route; 7] = [
     Route::Modern("workspace"),
     Route::Modern("hub"),
     Route::Modern("runner"),
+    Route::Run("workspace"),
+    Route::Run("hub"),
+    Route::Run("runner"),
     Route::Legacy,
 ];
 
@@ -44,14 +50,21 @@ fn tail() -> Vec<OsString> {
         "--help".into(),
         "--".into(),
         "-v".into(),
+        "--offline".into(),
+        "--".into(),
     ]
 }
 
 /// Selects and caches a recording component for `role`.
 fn component(tree: &Legacy, input: &Inputs, role: &str) -> PathBuf {
+    cached(tree, input, role, "1.0.0")
+}
+
+/// Caches a recording component for `role` at 1.0.0 and selects `selected`.
+fn cached(tree: &Legacy, input: &Inputs, role: &str, selected: &str) -> PathBuf {
     fs::write(
         tree.root.join(".winterrc"),
-        format!("[versions]\n{role} = \"1.0.0\"\n"),
+        format!("[versions]\n{role} = \"{selected}\"\n"),
     )
     .unwrap();
     write_cached_component(
@@ -63,13 +76,26 @@ fn component(tree: &Legacy, input: &Inputs, role: &str) -> PathBuf {
     .unwrap()
 }
 
+/// Caches the component `route` launches; a `run` finds another, uncached release selected.
+fn prepare_route(tree: &Legacy, input: &Inputs, route: Route) {
+    match route {
+        Route::Modern(role) => {
+            component(tree, input, role);
+        }
+        Route::Run(role) => {
+            cached(tree, input, role, "9.9.9");
+        }
+        Route::Legacy => {}
+    }
+}
+
 /// A launch by `route` of `tail`, with native values among its inherited variables.
 fn launch(tree: &Legacy, input: &Inputs, route: Route) -> Invocation {
-    let group = match route {
-        Route::Modern(role) => role,
-        Route::Legacy => "ws",
+    let mut args: Vec<OsString> = match route {
+        Route::Modern(role) => vec![role.into()],
+        Route::Run(role) => ["run", role, "1.0.0", "--"].map(Into::into).to_vec(),
+        Route::Legacy => vec!["ws".into()],
     };
-    let mut args = vec![OsString::from(group)];
     args.extend(tail());
     let mut call = tree.call(input, &args);
     call.env.insert(native(b"PROBE\xfe"), native(b"\xfd a=b"));
@@ -97,7 +123,7 @@ fn assert_handed_over(
 ) {
     let mut env: std::collections::BTreeMap<OsString, OsString> = call_env.into_iter().collect();
     let (program, mut argv, cwd) = match route {
-        Route::Modern(role) => {
+        Route::Modern(role) | Route::Run(role) => {
             env.insert("WINTER_INVOKED_AS".into(), format!("winter {role}").into());
             let release = tree
                 .path("cache/winter/versions")
@@ -150,9 +176,7 @@ fn the_program_is_the_launcher_with_its_inputs_streams_and_exit() {
     };
     for route in ROUTES {
         let tree = Legacy::new(&input);
-        if let Route::Modern(role) = route {
-            component(&tree, &input, role);
-        }
+        prepare_route(&tree, &input, route);
         // The first legacy launch synchronizes, and the others find the venv warm.
         for (number, code) in [0_u8, 1, 37, 255].into_iter().enumerate() {
             let report = tree.path(&format!("tmp/report-{number}"));
@@ -179,7 +203,7 @@ fn the_program_is_the_launcher_with_its_inputs_streams_and_exit() {
             assert_eq!(record.pid, observed.spawned_pid, "{route:?}");
             assert_handed_over(&tree, route, env, &record);
             // The entry's guard does not survive the replacement.
-            if let Route::Modern(_) = route {
+            if !matches!(route, Route::Legacy) {
                 assert_eq!(descriptor_numbers(&record), ambient, "{route:?}");
             }
         }
@@ -192,11 +216,9 @@ fn the_program_is_the_launcher_with_its_inputs_streams_and_exit() {
 #[test]
 fn a_signal_ends_the_program_the_launcher_became() {
     let input = inputs();
-    for route in [Route::Modern("hub"), Route::Legacy] {
+    for route in [Route::Modern("hub"), Route::Run("hub"), Route::Legacy] {
         let tree = Legacy::new(&input);
-        if let Route::Modern(role) = route {
-            component(&tree, &input, role);
-        }
+        prepare_route(&tree, &input, route);
         for (signal, number) in [
             (TestSignal::Interrupt, libc::SIGINT),
             (TestSignal::Terminate, libc::SIGTERM),
@@ -363,15 +385,15 @@ fn a_started_program_that_fails_speaks_for_itself() {
     let input = inputs();
     let tree = Legacy::new(&input);
     component(&tree, &input, "hub");
-    for group in ["hub", "ws"] {
+    for group in [&["hub"][..], &["run", "hub", "1.0.0", "--"], &["ws"]] {
         for code in [126, 127] {
-            let mut call = tree.call(&input, &[group]);
+            let mut call = tree.call(&input, group);
             set(&mut call, Control::REPORT, tree.path("tmp/report"));
             set(&mut call, Control::STDERR, "own diagnostic\n");
             set(&mut call, Control::EXIT, code.to_string());
             let observed = invoke(call).unwrap();
-            assert_eq!(observed.termination, Termination::Code(code), "{group}");
-            assert_eq!(observed.stderr, b"own diagnostic\n", "{group}");
+            assert_eq!(observed.termination, Termination::Code(code), "{group:?}");
+            assert_eq!(observed.stderr, b"own diagnostic\n", "{group:?}");
             assert!(observed.stdout.is_empty());
         }
     }
