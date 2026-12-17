@@ -16,14 +16,14 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use winter_platform::{
-    CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest,
+    CacheView, CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest,
     GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallRequest, InstallScope,
-    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, OfflineSource, Process,
+    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, OfflineSource, Prepared, Process,
     ReleaseAccess, ReleaseFork, ReleaseSource, Reply, Request, Route, UnixProcess, VersionCache,
     capture_failure_reply, classify, control_reply, dispatch_failure_reply,
     install_capture_failure_reply, install_reply, invalid_offline_reply,
     invalid_release_repo_reply, legacy_failure_reply, note_closed_standard_streams,
-    rehearsal_reply, release_access, run_dispatch, run_install, run_legacy,
+    prepare_dispatch, rehearsal_reply, release_access, replace_selected, run_install, run_legacy,
     standard_stream_was_closed, terminate_by_signal, usage_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
@@ -97,6 +97,7 @@ fn main() -> ExitCode {
         diagnostics: &mut stderr,
         releases: &mut releases,
         cache: &cache,
+        view: &cache,
     };
     let outcome = run(std::env::args_os().collect(), launched, identity, host);
     let code = write_reply(&outcome.reply, &mut stdout, &mut stderr);
@@ -123,6 +124,8 @@ struct Host<'a> {
     /// fork. An offline route never calls it.
     releases: &'a mut ReleaseSources<'a>,
     cache: &'a dyn VersionCache,
+    /// The read side of the same cache, which dispatch holds its entry through.
+    view: &'a dyn CacheView,
 }
 
 type ReleaseSources<'a> =
@@ -191,12 +194,24 @@ fn modern(request: DispatchRequest, verbose: bool, offline: bool, host: Host) ->
         target: TARGET,
         inherited,
     };
+    let failure = |error| Outcome::from(dispatch_failure_reply(error, &env.inherited, access));
+    let prepared = prepare_dispatch(request, &env, host.files, host.view);
+    let Prepared {
+        request,
+        selection,
+        entry,
+    } = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return failure(error),
+    };
     let mut process = Announcing::new(verbose, host.process, host.diagnostics);
-    match run_dispatch(request, &env, host.files, &mut process) {
-        Ok(never) => match never {},
-        Err(_) if process.failed => unwritten().into(),
-        Err(error) => dispatch_failure_reply(error, &env.inherited, access).into(),
+    // `entry` is held across the replacement, which releases it by closing its descriptor.
+    let error = replace_selected(request, selection, &mut process);
+    drop(entry);
+    if process.failed {
+        return unwritten().into();
     }
+    failure(error)
 }
 
 /// Installs component releases into the version cache, or into a fork's own cache when the
@@ -369,9 +384,13 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
     use std::path::Path;
     use std::process::ExitStatus;
+    use std::rc::Rc;
     use std::time::Duration;
 
-    use winter_platform::{InstallError, InstallOutcome, Release, SourceError};
+    use winter_platform::{
+        CacheError, Entry, HeldEntry, InstallError, InstallOutcome, Release, Role, SourceError,
+        Version,
+    };
 
     use super::*;
 
@@ -443,7 +462,7 @@ mod tests {
 
     /// Every host effect, recorded in the order it happened.
     #[derive(Default)]
-    struct Log(RefCell<Vec<String>>);
+    struct Log(Rc<RefCell<Vec<String>>>);
 
     impl Log {
         fn push(&self, event: impl Into<String>) {
@@ -455,7 +474,7 @@ mod tests {
         }
     }
 
-    /// Selects hub 1.0.0 from `/work/.winterrc` and caches it under `/cache`.
+    /// Selects hub 1.0.0 from `/work/.winterrc`.
     struct Files<'a>(&'a Log);
 
     impl ConfigFiles for Files<'_> {
@@ -463,13 +482,6 @@ mod tests {
             self.0.push(format!("read {}", path.display()));
             if path == Path::new("/work/.winterrc") {
                 return Ok(b"[versions]\nhub = \"1.0.0\"\n".to_vec());
-            }
-            if path == release("/cache").join("component.toml") {
-                let manifest = format!(
-                    "role = \"hub\"\nversion = \"1.0.0\"\ntarget = \"{TARGET}\"\n\
-                     handoff = 1\nexecutable = \"winter-hub\"\n"
-                );
-                return Ok(manifest.into_bytes());
             }
             Err(io::ErrorKind::NotFound.into())
         }
@@ -479,6 +491,71 @@ mod tests {
         Path::new(cache)
             .join("winter/versions/hub/1.0.0")
             .join(TARGET)
+    }
+
+    /// Caches hub 1.0.0 under `/cache`, and records each look, hold and release of it.
+    struct View<'a>(&'a Log);
+
+    impl<'a> CacheView for View<'a> {
+        fn versions(&self, _: &Path, _: Role, _: &'static str) -> Result<Vec<Version>, CacheError> {
+            panic!("dispatch enumerates nothing")
+        }
+
+        fn inspect(&self, _: &Path, _: &Release) -> Result<Entry, CacheError> {
+            panic!("dispatch holds without inspecting")
+        }
+
+        fn hold(&self, home: &Path, wanted: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
+            self.0.push(format!("hold {}", home.display()));
+            if home != Path::new("/cache") || wanted.version.as_str() != "1.0.0" {
+                return Err(CacheError::Missing);
+            }
+            Ok(Box::new(Held {
+                release: wanted.clone(),
+                executable: release("/cache").join("winter-hub"),
+                log: self.0.0.clone(),
+            }))
+        }
+    }
+
+    struct Held {
+        release: Release,
+        executable: PathBuf,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl HeldEntry for Held {
+        fn release(&self) -> &Release {
+            &self.release
+        }
+
+        fn executable(&self) -> &Path {
+            &self.executable
+        }
+
+        fn manifest(&self) -> &dyn ConfigFiles {
+            &Manifest
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push("unhold".to_owned());
+        }
+    }
+
+    /// The held entry's manifest.
+    struct Manifest;
+
+    impl ConfigFiles for Manifest {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            assert_eq!(path, release("/cache").join("component.toml"));
+            let manifest = format!(
+                "role = \"hub\"\nversion = \"1.0.0\"\ntarget = \"{TARGET}\"\n\
+                 handoff = 1\nexecutable = \"winter-hub\"\n"
+            );
+            Ok(manifest.into_bytes())
+        }
     }
 
     /// Records what it is given, then answers with `fail` or a request for `/venv/winter`.
@@ -637,6 +714,7 @@ mod tests {
                 Box::new(UnusedSource) as Box<dyn ReleaseSource>
             };
             let cache = Cache(&log);
+            let view = View(&log);
             let host = Host {
                 cwd: &mut cwd,
                 environment: &mut environment,
@@ -650,6 +728,7 @@ mod tests {
                 },
                 releases: &mut releases,
                 cache: &cache,
+                view: &view,
             };
             let argv = std::iter::once("winter")
                 .chain(args.iter().copied())
@@ -754,9 +833,32 @@ mod tests {
         let mut expected = inherited;
         expected.push(("WINTER_INVOKED_AS".into(), "winter hub".into()));
         assert_eq!(exec.env, expected);
+        assert_eq!(count(&ran, "hold /cache"), 1);
+        assert!(
+            ran.events
+                .iter()
+                .all(|event| !event.ends_with("component.toml")),
+            "{:?}",
+            ran.events
+        );
         // The recorder fails as a missing file does.
         assert_eq!(ran.outcome.reply.exit_code, 126);
         assert!(ran.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn modern_holds_the_entry_across_one_replacement_and_releases_it_when_that_fails() {
+        let ran = Scenario::default().run(&["hub"]);
+        let held = ran
+            .events
+            .iter()
+            .position(|event| event == "hold /cache")
+            .unwrap();
+        assert_eq!(ran.events[held..], ["hold /cache", "replace", "unhold"]);
+        assert_eq!(ran.replaced.len(), 1);
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        let text = stderr(&ran);
+        assert!(text.contains("cannot replace the process"), "{text}");
     }
 
     #[test]

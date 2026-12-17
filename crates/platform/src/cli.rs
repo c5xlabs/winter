@@ -18,6 +18,7 @@ use crate::legacy::{LegacyError, LegacyRequest};
 #[cfg(feature = "dev-sample")]
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
 use crate::selection::Version;
+use crate::versions::CacheError;
 
 /// Identity of the executable hosting the platform.
 #[derive(Clone, Copy, Debug)]
@@ -486,6 +487,14 @@ pub fn dispatch_failure_reply(
             format!("{error}; this launcher supports {HANDOFF}"),
             126,
         ),
+        DispatchError::Cache { selection, cause } => {
+            let retry = if matches!(cause, CacheError::Changed) {
+                "; retry"
+            } else {
+                ""
+            };
+            (selected(selection), format!("{error}{retry}"), 126)
+        }
     };
     let mut stderr = format!("winter: cannot run {subject}: {}\n", detail.trim_end());
     if let DispatchError::NotCached { selection, .. } = &error {
@@ -687,6 +696,7 @@ mod tests {
 
     use super::*;
     use crate::dispatch::SelectionSource;
+    use crate::versions::EntryFault;
 
     const ID: CliIdentity = CliIdentity {
         version: "9.8.7-test",
@@ -1810,7 +1820,7 @@ mod tests {
         };
         let selected = "winter: cannot run runner 1.9.2 (from /src/pin.toml): ";
         let role = "winter: cannot run runner: ";
-        let cases: [(DispatchError, u8, &str, &[&str]); 6] = [
+        let cases: [(DispatchError, u8, &str, &[&str]); 8] = [
             (
                 DispatchError::NoSelection {
                     role: Role::Runner,
@@ -1867,6 +1877,24 @@ mod tests {
                 126,
                 selected,
                 &["/cache/bin", "not found"],
+            ),
+            (
+                DispatchError::Cache {
+                    selection: selection(),
+                    cause: CacheError::Invalid(EntryFault::UnsafePath("/cache/link".into())),
+                },
+                126,
+                selected,
+                &["unsafe entry path /cache/link"],
+            ),
+            (
+                DispatchError::Cache {
+                    selection: selection(),
+                    cause: CacheError::Changed,
+                },
+                126,
+                selected,
+                &["cache entry changed; retry"],
             ),
         ];
         for (error, exit_code, prefix, body) in cases {

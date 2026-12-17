@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::process::{ExecRequest, Process};
 use crate::selection::{ConfigFiles, Search, Version, read_table};
+use crate::versions::CacheError;
 
 /// The only handoff version this launcher supports.
 pub(crate) const HANDOFF: u32 = 1;
@@ -108,6 +109,13 @@ pub enum DispatchError {
     },
     #[error("unsupported handoff version {handoff}")]
     IncompatibleHandoff { selection: Selection, handoff: u32 },
+    /// The cached entry cannot be held, or what is held is not what would be run.
+    #[error("{cause}")]
+    Cache {
+        selection: Selection,
+        #[source]
+        cause: CacheError,
+    },
     #[error("cannot replace the process with {}: {source}", executable.display())]
     Replacement {
         selection: Selection,
@@ -286,14 +294,26 @@ pub fn run_dispatch(
 ) -> Result<Infallible, DispatchError> {
     let selection = resolve(req.role, env, files)?;
     let request = prepare(&selection, req, env, files)?;
+    Err(replace_selected(request, selection, process))
+}
+
+/// Replaces the process with the component `selection` chose. Returns only when that failed, with
+/// why.
+pub fn replace_selected(
+    request: ExecRequest,
+    selection: Selection,
+    process: &mut dyn Process,
+) -> DispatchError {
     let executable = request.executable.clone();
-    process
-        .replace(request)
-        .map_err(|source| DispatchError::Replacement {
-            selection,
-            executable,
-            source,
-        })
+    let source = match process.replace(request) {
+        Ok(never) => match never {},
+        Err(source) => source,
+    };
+    DispatchError::Replacement {
+        selection,
+        executable,
+        source,
+    }
 }
 
 #[cfg(test)]

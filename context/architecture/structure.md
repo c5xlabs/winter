@@ -25,23 +25,25 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   defaults ports. Entry, removal and defaults guards encapsulate adapter-owned handles; publication distinguishes a
   committed warning from a rejected write. It also owns `resolve_wanted`, the exact version a request names, and
   `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it, and
-  `commit_default`, which saves or removes a user default, locking in the order entry `SH` → `config.toml.lock` `EX`. No
-  command route uses these yet. The catalog port has no host adapter yet. User defaults has one: the private child
-  `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock, the reread, the key edit and the
-  publishing rename, and a private commit seam for the file sync, the rename and the parent sync. `selection.rs` judges
-  what it reads and writes.
+  `commit_default`, which saves or removes a user default, locking in the order entry `SH` → `config.toml.lock` `EX`. It
+  owns `prepare_dispatch` too, which modern dispatch takes: it holds the selected release through `CacheView` alone, so
+  it can fetch nothing, then builds the handoff from the held entry. No command route uses the rest yet. The catalog
+  port has no host adapter yet. User defaults has one: the private child `versions/defaults.rs::HostUserDefaults` owns
+  the `winter/` directory, the lock, the reread, the key edit and the publishing rename, and a private commit seam for
+  the file sync, the rename and the parent sync. `selection.rs` judges what it reads and writes.
 - `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
-  version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement, the lock,
-  the staging sweep, the download, the extraction, the manifest rewrite and the publishing rename, and a private
-  durability seam for the staged sync, the rename and the parent sync. Its child `install/cache/view.rs` implements
-  `CacheView` on the same adapter: enumeration, inspection and a shared-locked hold, read by directory descriptor
-  without following links or creating anything. Its retirement adapter owns exclusive removal guards, detachment and
-  cleanup of retired entries; it coordinates with installation through the target lock and with cache holds through the
-  entry-directory lock. The release source's host adapter is `install/github.rs::GitHubReleases`: HTTPS fetching from
-  release hosts, the role table, redirects, proxy and the release lookup. It is the only code that names `ureq`,
-  `rustls` or `rustls-native-certs`. `install.rs::OfflineSource` is the source of an offline install: it refuses every
-  request with `SourceError::Offline` before any connection.
+  version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement (the shared
+  entry check of `install/cache/view.rs`, applied to an existing entry and to the staged one before it is published),
+  the lock, the staging sweep, the download, the extraction, the manifest rewrite and the publishing rename, and a
+  private durability seam for the staged sync, the rename and the parent sync. Its child `install/cache/view.rs`
+  implements `CacheView` on the same adapter: enumeration, inspection and a shared-locked hold, read by directory
+  descriptor without following links or creating anything. Its retirement adapter owns exclusive removal guards,
+  detachment and cleanup of retired entries; it coordinates with installation through the target lock and with cache
+  holds through the entry-directory lock. The release source's host adapter is `install/github.rs::GitHubReleases`:
+  HTTPS fetching from release hosts, the role table, redirects, proxy and the release lookup. It is the only code that
+  names `ureq`, `rustls` or `rustls-native-certs`. `install.rs::OfflineSource` is the source of an offline install: it
+  refuses every request with `SourceError::Offline` before any connection.
 - `process.rs` also owns ending the launcher by a signal and the record of the standard streams closed at entry, which a
   replacement closes again. `main.rs` takes that record from a load-time initializer, before the Rust runtime reopens
   them, and fails its own writes to them.
@@ -56,18 +58,18 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 
 Each step of a dispatch has one owner. A route's rules are the doc comments on the items named here.
 
-| Step               | Owner                                                      | Owns                                                                                                                          |
-| ------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Classification     | `cli.rs::classify`                                         | The `Route` (`Foundation`, `Modern` or `Legacy`), `Classification.verbose` and `.offline`, from tokens alone                  |
-| Release access     | `capture.rs::release_access`                               | `ReleaseAccess` from the leading `--offline` and `WINTER_OFFLINE` in the snapshot, for dispatch and install only              |
-| Version selection  | `dispatch.rs::resolve`, reading through `selection.rs`     | The `Selection` of a `Role` and the `SelectionSource` file that supplied it; `selection.rs` reads every file that selects one |
-| Version cache      | `dispatch.rs::prepare`                                     | The cached release's directory, the validation of its `component.toml`, and `WINTER_INVOKED_AS`                               |
-| Install            | `install.rs::run_install` and `install/cache.rs`           | Which releases a request installs; the entry judgement, fetch, unpacking and publication of one release                       |
-| Legacy selection   | `legacy.rs::select`                                        | The `LegacySelection`: the target workspace, the selected source and the original working directory                           |
-| Legacy setup       | `legacy.rs::prepare_launch`, behind the `LegacySetup` port | The order of lease, synchronization and bootstrap write, and the legacy CLI's environment                                     |
-| Process descriptor | `process.rs::ExecRequest`                                  | The executable, arguments, working directory, whole environment and descriptors of a replacement                              |
-| Composition root   | `crates/cli/src/main.rs`                                   | `Host`, the one bundle of host effects, and which of them each route's function (`install`, `modern`, `legacy`) uses          |
-| Rendering and exit | `cli.rs` and `capture.rs` reply functions, `main.rs`       | See [Errors and replies](#errors-and-replies)                                                                                 |
+| Step               | Owner                                                      | Owns                                                                                                                                |
+| ------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Classification     | `cli.rs::classify`                                         | The `Route` (`Foundation`, `Modern` or `Legacy`), `Classification.verbose` and `.offline`, from tokens alone                        |
+| Release access     | `capture.rs::release_access`                               | `ReleaseAccess` from the leading `--offline` and `WINTER_OFFLINE` in the snapshot, for dispatch and install only                    |
+| Version selection  | `dispatch.rs::resolve`, reading through `selection.rs`     | The `Selection` of a `Role` and the `SelectionSource` file that supplied it; `selection.rs` reads every file that selects one       |
+| Version cache      | `versions.rs::prepare_dispatch` and `dispatch.rs::prepare` | The hold on the cached entry and the executable it must name; the release's directory, its `component.toml` and `WINTER_INVOKED_AS` |
+| Install            | `install.rs::run_install` and `install/cache.rs`           | Which releases a request installs; the entry judgement, fetch, unpacking and publication of one release                             |
+| Legacy selection   | `legacy.rs::select`                                        | The `LegacySelection`: the target workspace, the selected source and the original working directory                                 |
+| Legacy setup       | `legacy.rs::prepare_launch`, behind the `LegacySetup` port | The order of lease, synchronization and bootstrap write, and the legacy CLI's environment                                           |
+| Process descriptor | `process.rs::ExecRequest`                                  | The executable, arguments, working directory, whole environment and descriptors of a replacement                                    |
+| Composition root   | `crates/cli/src/main.rs`                                   | `Host`, the one bundle of host effects, and which of them each route's function (`install`, `modern`, `legacy`) uses                |
+| Rendering and exit | `cli.rs` and `capture.rs` reply functions, `main.rs`       | See [Errors and replies](#errors-and-replies)                                                                                       |
 
 - **Target and selected source.** The target workspace and its permission come from the original working directory;
   `--winter=PATH` changes only `LegacySelection.selected_cli`, which implementation runs. `legacy.rs` owns the rule.
@@ -96,6 +98,7 @@ none adds an offline variable to the environment it hands over.
 | Launch instant                 | The `launched` argument of `run`, rendered into `LegacyEnv.launch_time`                                             | `SystemTime::now()` at entry to `main`          |
 | Selection files and manifests  | `ConfigFiles`                                                                                                       | `HostFiles`                                     |
 | Version cache                  | `Host.cache`, a `VersionCache`; its adapter reads manifests through `ConfigFiles` and has a private durability port | `install/cache.rs::HostVersionCache`            |
+| Version cache, read side       | `Host.view`, a `CacheView`, which dispatch holds its entry through; the same object as `Host.cache`                 | `install/cache.rs::HostVersionCache`            |
 | Legacy source lookups          | `LegacyFiles`, private; extends `ConfigFiles` and changes nothing                                                   | `HostFiles`                                     |
 | Dependency synchronizer        | `Synchronizer`, private                                                                                             | `legacy/uv.rs::UvSynchronizer`                  |
 | Legacy setup as a whole        | `LegacySetup`                                                                                                       | `HostLegacySetup`, which composes the two above |
@@ -118,8 +121,10 @@ snapshot.
 - **Foundation.** A control or a usage error uses no member of `Host`. The sample handoff uses the environment snapshot
   and the process port, and writes nothing. The install request writes only through `Host.cache`, within the Install
   boundary.
-- **Modern.** `resolve` and `prepare` hold only a `ConfigFiles`, whose one method reads. A modern dispatch writes
-  nothing before the replacement.
+- **Modern.** `resolve` and `prepare` hold only a `ConfigFiles`, whose one method reads, and `prepare` is given the held
+  entry's own. `prepare_dispatch` takes a shared lock on the entry directory through `CacheView`, which creates nothing,
+  and is given neither the install port nor a release source. A modern dispatch writes nothing before the replacement,
+  and the replacement closes the descriptor that holds the lock.
 - **Legacy.** Selection holds only a `LegacyFiles`, so a refused selection has written nothing. Every write belongs to
   one `legacy/` child:
   - `venv.rs` creates the lease file beside the venv, with its parent directories, and removes and publishes the sync
@@ -131,7 +136,8 @@ snapshot.
 - **Install and retirement.** `HostVersionCache` alone writes or retires a cached release, and only under the cache home
   it is given. A release is fetched under `<target>.lock`, which stays, into a `.staging-<target>-<digits>` directory
   that only a lock holder creates and that a later lock holder can sweep when the parent and lock are safely pinned. The
-  one rename of the staged entry publishes it, and an entry judged anything but absent is never rewritten or removed by
+  lock and the directories above it are made and opened by descriptor, following no link below the cache home. The one
+  rename of the staged entry publishes it, and an entry judged anything but absent is never rewritten or removed by
   install. Retirement detaches an entry by rename under the exclusive entry-directory lock, and retains the target lock
   through cleanup; a post-rename sync failure is a committed warning, not a rejected removal. Install also sweeps
   matching abandoned removal staging under the target lock, without following links outside the staging tree. The
@@ -157,7 +163,7 @@ formats itself is the verbose line and the diagnostic for a reply it could not w
 | `UsageError`                                | `cli.rs`                                      | `usage_reply`                                                           | clap's own rendering                                                                               |
 | `InvalidOffline`                            | `capture.rs::release_access`                  | `invalid_offline_reply`, exit 2                                         | `winter: invalid WINTER_OFFLINE; use 0 or 1`                                                       |
 | `CaptureError`                              | `main.rs`, `capture.rs::xdg_homes`            | `capture_failure_reply`                                                 | `winter: cannot run <group>:` or `winter: cannot run legacy workspace:`                            |
-| `DispatchError`                             | `dispatch.rs`, `selection.rs`                 | `dispatch_failure_reply`                                                | `winter: cannot run <group>:`, with the version and its source file once one is selected           |
+| `DispatchError`                             | `dispatch.rs`, `selection.rs`, `versions.rs`  | `dispatch_failure_reply`                                                | `winter: cannot run <group>:`, with the version and its source file once one is selected           |
 | `LegacyError`                               | `legacy.rs` and its children                  | `legacy_failure_reply`                                                  | `winter: cannot run legacy workspace:`                                                             |
 | `LaunchError`                               | `sample.rs`                                   | `launch_failure_reply`                                                  | `winter: development sample handoff failed:`                                                       |
 | `InstallError`, or `InstallFailure::Config` | `install.rs` and its children; `selection.rs` | `install_reply`, led by the source line of `rehearsal_reply` for a fork | `winter: cannot install <role> <version>:`, without the version when its selection file is invalid |

@@ -28,11 +28,14 @@
 //! port, and [`ensure_ready`] holds a validated entry of one release through the [`CacheView`],
 //! [`VersionCache`] and [`ReleaseSource`] ports. [`commit_default`] saves or removes a role's
 //! user default through the [`UserDefaults`] port, holding the entry of the version it saves.
+//! [`prepare_dispatch`] builds a [`Prepared`] handoff from a held entry, so a component is run
+//! only while its checked entry is held; [`run_dispatch`] takes a [`ConfigFiles`] alone and
+//! holds nothing.
 //!
 //! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
-//! ports, [`resolve`], [`prepare`], [`run_dispatch`], [`dispatch_failure_reply`],
-//! [`run_install`] and the capture, dispatch, install and legacy launch contracts exist in every
-//! configuration:
+//! ports, [`resolve`], [`prepare`], [`prepare_dispatch`], [`run_dispatch`],
+//! [`dispatch_failure_reply`], [`run_install`] and the capture, dispatch, install and legacy launch
+//! contracts exist in every configuration:
 //!
 //! ```
 //! use winter_platform::{
@@ -40,13 +43,13 @@
 //!     GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallError, InstallFailure,
 //!     InstallOutcome, InstallReport, InstallRequest, InstallScope, InvalidOffline,
 //!     InvalidReleaseRepo, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits,
-//!     OFFLINE_VARIABLE, OfflineSource, Process, Release, ReleaseAccess, ReleaseFork,
+//!     OFFLINE_VARIABLE, OfflineSource, Prepared, Process, Release, ReleaseAccess, ReleaseFork,
 //!     ReleaseSource, Role, RoleResult, Selection, SelectionSource, SourceError, UnixProcess,
 //!     Version, VersionCache, VersionError, XdgHomes, capture_failure_reply, dispatch_failure_reply,
 //!     install_capture_failure_reply, install_reply, invalid_offline_reply,
 //!     invalid_release_repo_reply, legacy_failure_reply, note_closed_standard_streams, prepare,
-//!     rehearsal_reply, release_access, resolve, run_dispatch, run_install, run_legacy,
-//!     standard_stream_was_closed, terminate_by_signal, xdg_homes,
+//!     prepare_dispatch, rehearsal_reply, release_access, resolve, run_dispatch, run_install,
+//!     run_legacy, standard_stream_was_closed, terminate_by_signal, xdg_homes,
 //! };
 //! ```
 #![cfg_attr(
@@ -81,7 +84,7 @@ pub use cli::{
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,
-    resolve, run_dispatch,
+    replace_selected, resolve, run_dispatch,
 };
 pub use install::{
     Bound, GitHubReleases, HostVersionCache, InstallError, InstallFailure, InstallOutcome,
@@ -99,7 +102,8 @@ pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, Vie
 pub use versions::{
     Access, CacheError, CacheView, CatalogError, CatalogFault, Change, CommitError, Committed,
     DefaultCommit, DefaultError, DiscoveryError, Edit, Entry, EntryFault, FetchWarning, HeldEntry,
-    HostUserDefaults, LockedDefaults, Publication, Published, Readiness, ReadyError,
+    HostUserDefaults, LockedDefaults, Prepared, Publication, Published, Readiness, ReadyError,
     ReleaseCatalog, Removal, Removed, Retirement, Saved, UserDefaults, Wanted, commit_default,
-    compare_versions, ensure_ready, latest_stable, resolve_wanted, sort_published,
+    compare_versions, ensure_ready, latest_stable, prepare_dispatch, resolve_wanted,
+    sort_published,
 };

@@ -263,12 +263,26 @@ pub enum InstallError {
         declared: u32,
         supported: u32,
     },
-    /// An entry that is there and that dispatch would refuse.
+    /// An entry that is there and fails the shared entry check.
     #[error("cache entry {} is invalid ({reason}); remove it to fetch it again", dir.display())]
     InvalidEntry {
         release: Release,
         dir: PathBuf,
         reason: String,
+    },
+    /// An entry whose path the shared entry check will not walk, such as through a link.
+    #[error(
+        "cache entry {} is invalid (unsafe entry path {}); move {} aside, without deleting \
+         anything it points to, to fetch it again",
+        dir.display(),
+        path.display(),
+        path.display()
+    )]
+    UnsafeEntry {
+        release: Release,
+        dir: PathBuf,
+        /// The link, or whatever else stands where a directory or file belongs.
+        path: PathBuf,
     },
     #[error(
         "another install of this release held {} for {} s",
@@ -669,6 +683,15 @@ mod tests {
                     reason: "no manifest".to_owned(),
                 },
                 "cache entry /cache/entry is invalid (no manifest); remove it to fetch it again",
+            ),
+            (
+                InstallError::UnsafeEntry {
+                    release: release(),
+                    dir: "/cache/role/entry".into(),
+                    path: "/cache/role".into(),
+                },
+                "cache entry /cache/role/entry is invalid (unsafe entry path /cache/role); move \
+                 /cache/role aside, without deleting anything it points to, to fetch it again",
             ),
             (
                 InstallError::LockTimeout {

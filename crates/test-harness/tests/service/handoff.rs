@@ -84,6 +84,10 @@ fn launch(tree: &Legacy, input: &Inputs, route: Route) -> Invocation {
     call
 }
 
+fn descriptor_numbers(record: &Record) -> Vec<i32> {
+    record.descriptors.iter().map(|open| open.number).collect()
+}
+
 /// Checks `record` against what `route` hands the program launched by `call`.
 fn assert_handed_over(
     tree: &Legacy,
@@ -137,6 +141,13 @@ fn assert_handed_over(
 #[test]
 fn the_program_is_the_launcher_with_its_inputs_streams_and_exit() {
     let input = inputs();
+    // What a program started without the launcher finds open beyond its standard streams.
+    let ambient = {
+        let tree = Legacy::new(&input);
+        let program = component(&tree, &input, "hub");
+        let observed = invoke(tree.fixture.invocation(program)).unwrap();
+        descriptor_numbers(&Record::decode(&observed.stdout).unwrap())
+    };
     for route in ROUTES {
         let tree = Legacy::new(&input);
         if let Route::Modern(role) = route {
@@ -167,6 +178,10 @@ fn the_program_is_the_launcher_with_its_inputs_streams_and_exit() {
             let record = published(&report);
             assert_eq!(record.pid, observed.spawned_pid, "{route:?}");
             assert_handed_over(&tree, route, env, &record);
+            // The entry's guard does not survive the replacement.
+            if let Route::Modern(_) = route {
+                assert_eq!(descriptor_numbers(&record), ambient, "{route:?}");
+            }
         }
         let synchronized = matches!(route, Route::Legacy);
         assert_eq!(tree.runs().len(), usize::from(synchronized), "{route:?}");
@@ -279,15 +294,18 @@ fn a_handoff_component_names_itself_as_it_was_invoked() {
 }
 
 /// A launcher failure: this code, no output and every line under `prefix` naming `cause`.
-fn assert_refused(call: Invocation, code: i32, prefix: &str, cause: i32) {
+fn assert_refused(call: Invocation, code: i32, prefix: &str, cause: &str) {
     let observed = invoke(call).unwrap();
     let text = String::from_utf8_lossy(&observed.stderr);
     assert_eq!(observed.termination, Termination::Code(code), "{text}");
     assert!(observed.stdout.is_empty(), "something was launched: {text}");
     assert!(observed.survivors.is_empty());
     assert!(text.lines().all(|line| line.starts_with(prefix)), "{text}");
-    let cause = io::Error::from_raw_os_error(cause).to_string();
-    assert!(text.contains(&cause), "{cause}: {text}");
+    assert!(text.contains(cause), "{cause}: {text}");
+}
+
+fn os_error(code: i32) -> String {
+    io::Error::from_raw_os_error(code).to_string()
 }
 
 #[test]
@@ -297,10 +315,12 @@ fn an_unrunnable_target_is_the_launchers_failure() {
     let invalid = "\u{7f}X\u{1}\u{2}\u{3}";
     let modern = Legacy::new(&input);
     let target = component(&modern, &input, "hub");
+    let unusable = format!("unusable executable {}", target.display());
     for (cause, body, mode) in [
-        (libc::ENOENT, None, 0o700),
-        (libc::EACCES, Some("#!/bin/sh\n"), 0o644),
-        (libc::ENOEXEC, Some(invalid), 0o700),
+        (unusable.clone(), None, 0o700),
+        (unusable.clone(), Some("#!/bin/sh\n"), 0o644),
+        // Only the loader can tell, so the replacement is what fails.
+        (os_error(libc::ENOEXEC), Some(invalid), 0o700),
     ] {
         fs::remove_file(&target).unwrap();
         if let Some(body) = body {
@@ -309,7 +329,7 @@ fn an_unrunnable_target_is_the_launchers_failure() {
                 .unwrap();
         }
         let call = modern.call(&input, &["hub"]);
-        assert_refused(call, 126, "winter: cannot run hub 1.0.0", cause);
+        assert_refused(call, 126, "winter: cannot run hub 1.0.0", &cause);
         if body.is_none() {
             // Something to remove in the next round.
             fs::write(&target, "").unwrap();
@@ -327,7 +347,12 @@ fn an_unrunnable_target_is_the_launchers_failure() {
         let tree = Legacy::new(&input);
         let mut call = tree.call(&input, &["ws"]);
         set(&mut call, Control::UV_INSTALL, install);
-        assert_refused(call, code, "winter: cannot run legacy workspace: ", cause);
+        assert_refused(
+            call,
+            code,
+            "winter: cannot run legacy workspace: ",
+            &os_error(cause),
+        );
         assert_eq!(tree.runs().len(), 1, "{install}");
         tree.assert_no_decoy_ran();
     }

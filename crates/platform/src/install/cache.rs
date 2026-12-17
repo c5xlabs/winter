@@ -1,5 +1,6 @@
-//! The host adapter of the version cache: judges an entry, fetches a release under a lock, unpacks
-//! it into staging and publishes it by one rename.
+//! The host adapter of the version cache: judges an entry by the shared entry check, fetches a
+//! release under a lock, unpacks it into staging, checks it the same way and publishes it by one
+//! rename.
 
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -22,6 +23,7 @@ use super::{
 };
 use crate::dispatch::{Fault, HANDOFF, entry_dir, validate};
 use crate::selection::{ConfigFiles, read_table};
+use crate::versions::{CacheError, Entry, EntryFault};
 
 mod view;
 
@@ -29,17 +31,21 @@ static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 
 /// The adapter of [`VersionCache`] over the host filesystem.
 ///
-/// An entry is judged as dispatch would judge it and is never rewritten or removed once it is
-/// anything but absent. A release is fetched under `<target>.lock` into a staging directory that
+/// An entry is judged by the shared entry check, which follows no link below the cache home, and
+/// is never rewritten or removed once it is anything but absent. A release is fetched under `<target>.lock` into a staging directory that
 /// only a holder of that lock creates, and becomes an entry by one rename.
 pub struct HostVersionCache<'a> {
     files: &'a dyn ConfigFiles,
     limits: Limits,
     durability: Box<dyn Durability + 'a>,
+    /// Runs while a judgement has the entry open and unchecked, apart so a test can retire it
+    /// there.
+    judging: Box<dyn Fn() + 'a>,
 }
 
 impl<'a> HostVersionCache<'a> {
-    /// A cache that judges entries through `files` and fetches within `limits`.
+    /// A cache that reads a fetched release's declaration through `files` and fetches within
+    /// `limits`.
     pub fn new(files: &'a dyn ConfigFiles, limits: Limits) -> Self {
         Self::with_durability(files, limits, Box::new(HostDurability))
     }
@@ -53,6 +59,7 @@ impl<'a> HostVersionCache<'a> {
             files,
             limits,
             durability,
+            judging: Box::new(|| {}),
         }
     }
 }
@@ -138,6 +145,27 @@ impl<'r> Place<'r> {
         }
     }
 
+    /// A fault that kept the entry check from answering.
+    fn check_error(&self, path: &Path, error: CacheError) -> InstallError {
+        match error {
+            CacheError::Invalid(EntryFault::UnsafePath(unsafe_path)) => {
+                self.unsafe_entry(unsafe_path)
+            }
+            other => {
+                let (path, cause) = io_fault(other, path);
+                self.cache_error(&path, cause)
+            }
+        }
+    }
+
+    fn unsafe_entry(&self, path: PathBuf) -> InstallError {
+        InstallError::UnsafeEntry {
+            release: self.release.clone(),
+            dir: self.entry.clone(),
+            path,
+        }
+    }
+
     fn staging_prefix(&self) -> String {
         format!(".staging-{}-", self.release.target)
     }
@@ -157,7 +185,7 @@ impl VersionCache for HostVersionCache<'_> {
                 // it before deciding that an interrupted observation was corruption.
                 match OpenOptions::new()
                     .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                     .open(&place.lock)
                 {
                     Ok(file) => {
@@ -180,7 +208,6 @@ impl VersionCache for HostVersionCache<'_> {
         let sum = source
             .checksum(release)
             .map_err(|cause| source_failure(&place, cause))?;
-        fs::create_dir_all(&place.root).map_err(|error| place.cache_error(&place.root, error))?;
         let lock = self.take_lock(&place)?;
         let fetched = match self.judge(&place) {
             Ok(Judgement::Present) => {
@@ -196,61 +223,36 @@ impl VersionCache for HostVersionCache<'_> {
 }
 
 impl HostVersionCache<'_> {
-    /// Judges the entry through the reads and validation dispatch uses.
+    /// Judges the entry by the shared entry check.
     fn judge(&self, place: &Place) -> Result<Judgement, InstallError> {
-        let entry = &place.entry;
-        match fs::symlink_metadata(entry) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Judgement::Absent),
-            Err(error) => return Err(place.cache_error(entry, error)),
-        }
-        let invalid = |reason: String| InstallError::InvalidEntry {
-            release: place.release.clone(),
-            dir: entry.clone(),
-            reason,
-        };
-        match fs::metadata(entry) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Err(invalid("not a directory".to_owned())),
-            Err(error) => return Err(invalid(error.to_string())),
-        }
-        let file = entry.join("component.toml");
-        let Some(manifest) = read_table(self.files, &file).map_err(invalid)? else {
-            return Err(invalid("component.toml is missing".to_owned()));
-        };
         let release = place.release;
-        match validate(
-            &manifest,
-            release.role.name(),
-            release.version.as_str(),
-            release.target,
-        ) {
-            Ok(_) => Ok(Judgement::Present),
-            Err(Fault::Handoff(declared)) if declared > HANDOFF => {
+        let found = self
+            .inspect_entry(&place.home, release, &*self.judging)
+            .map_err(|error| place.check_error(&place.entry, error))?;
+        match found {
+            Entry::Absent => Ok(Judgement::Absent),
+            Entry::Ready(_) => Ok(Judgement::Present),
+            Entry::Invalid(EntryFault::Handoff(declared)) if declared > HANDOFF => {
                 Err(InstallError::NeedsNewerWinter {
                     release: release.clone(),
-                    entry: Some(entry.clone()),
+                    entry: Some(place.entry.clone()),
                     declared,
                     supported: HANDOFF,
                 })
             }
-            Err(Fault::Handoff(declared)) => Err(invalid(format!(
-                "handoff {declared} is not supported; expected {HANDOFF}"
-            ))),
-            Err(Fault::Invalid(reason)) => Err(invalid(reason)),
+            Entry::Invalid(EntryFault::UnsafePath(path)) => Err(place.unsafe_entry(path)),
+            Entry::Invalid(fault) => Err(InstallError::InvalidEntry {
+                release: release.clone(),
+                dir: place.entry.clone(),
+                reason: fault.to_string(),
+            }),
         }
     }
 
     /// Takes the exclusive lock, polling until `lock_wait` has passed.
     fn take_lock(&self, place: &Place) -> Result<LockHeld, InstallError> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o644)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&place.lock)
-            .map_err(|error| place.cache_error(&place.lock, error))?;
+        let file = view::installer_lock(&place.home, place.release)
+            .map_err(|error| place.check_error(&place.lock, error))?;
         self.wait_lock(place, file)
     }
 
@@ -310,6 +312,9 @@ impl HostVersionCache<'_> {
         self.extract(place, &archive, &staged)?;
         fs::remove_file(&archive).map_err(|error| place.cache_error(&archive, error))?;
         self.write_manifest(place, &staged)?;
+        view::check_staged(&staged, place.release)
+            .map_err(|error| place.check_error(&staged, error))?
+            .map_err(|fault| place.unusable(fault.to_string()))?;
         self.durability
             .sync_dirs(&staged)
             .map_err(|error| place.cache_error(&staged, error))?;
@@ -616,12 +621,16 @@ fn sweep_if_free(place: &Place) {
 
 fn sweep(place: &Place, lock: &File) -> Result<(), (PathBuf, io::Error)> {
     match view::installer_sweep(&place.home, place.release, lock) {
-        Ok(())
-        | Err(crate::versions::CacheError::Invalid(crate::versions::EntryFault::UnsafePath(_))) => {
-            Ok(())
-        }
-        Err(crate::versions::CacheError::Io(path, error)) => Err((path, error)),
-        Err(error) => Err((place.root.clone(), io::Error::other(error.to_string()))),
+        Ok(()) | Err(CacheError::Invalid(EntryFault::UnsafePath(_))) => Ok(()),
+        Err(error) => Err(io_fault(error, &place.root)),
+    }
+}
+
+/// The path and cause of a cache fault, laid to `fallback` when the fault names no I/O path.
+fn io_fault(error: CacheError, fallback: &Path) -> (PathBuf, io::Error) {
+    match error {
+        CacheError::Io(path, cause) => (path, cause),
+        other => (fallback.to_owned(), io::Error::other(other.to_string())),
     }
 }
 
@@ -864,6 +873,10 @@ mod tests {
     }
 
     fn archive_with(extra: &[(&str, u32)]) -> Vec<u8> {
+        archive_declaring("handoff = 1\nexecutable = \"winter-hub\"\n", extra)
+    }
+
+    fn archive_declaring(declaration: &str, extra: &[(&str, u32)]) -> Vec<u8> {
         let root = format!("winter-hub-{TARGET}");
         let mut tar =
             tar::Builder::new(XzWriter::new(Vec::new(), XzOptions::with_preset(0)).unwrap());
@@ -887,7 +900,7 @@ mod tests {
             &format!("{root}/component.toml"),
             tar::EntryType::Regular,
             0o644,
-            b"handoff = 1\nexecutable = \"winter-hub\"\n",
+            declaration.as_bytes(),
         );
         for (name, mode) in extra {
             add(
@@ -1025,14 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn retirement_during_manifest_read_is_rejudged_under_target_lock() {
-        struct RetireOnRead;
-        impl ConfigFiles for RetireOnRead {
-            fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-                fs::remove_dir_all(path.parent().unwrap())?;
-                Err(io::Error::from(io::ErrorKind::NotFound))
-            }
-        }
+    fn retirement_during_the_first_judgement_is_rejudged_under_target_lock() {
         let _gate = leasing();
         let home = tempfile::tempdir().unwrap();
         let root = versions_dir(home.path());
@@ -1048,7 +1054,10 @@ mod tests {
                 unreachable!()
             }
         }
-        let cache = HostVersionCache::new(&RetireOnRead, Limits::DEFAULT);
+        let mut cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+        let entry = root.join(TARGET);
+        // Retired once; the judgement under the lock finds no directory to open.
+        cache.judging = Box::new(move || fs::remove_dir_all(&entry).unwrap());
         assert!(matches!(
             cache.install(&release(), home.path(), &Offline),
             Err(InstallError::Source {
@@ -1071,6 +1080,78 @@ mod tests {
             Err(InstallError::InvalidEntry { .. })
         ));
         assert_eq!(*source.calls.borrow(), 0);
+    }
+
+    #[test]
+    fn a_linked_lock_is_refused_without_following_it() {
+        use std::os::unix::fs::symlink;
+        let _gate = leasing();
+        // An absent entry takes the lock to fetch; an invalid one reopens it to rejudge.
+        for entry_present in [false, true] {
+            for target_present in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                let root = versions_dir(home.path());
+                fs::create_dir_all(&root).unwrap();
+                if entry_present {
+                    fs::create_dir(root.join(TARGET)).unwrap();
+                }
+                let outside = home.path().join("outside");
+                // Held, so that following the link would time out instead.
+                let held = target_present.then(|| {
+                    let file = File::create(&outside).unwrap();
+                    assert!(try_flock(&file).unwrap());
+                    file
+                });
+                let lock = root.join(format!("{TARGET}.lock"));
+                symlink(&outside, &lock).unwrap();
+                let limits = Limits {
+                    lock_wait: std::time::Duration::from_millis(50),
+                    ..Limits::DEFAULT
+                };
+                let source = source();
+                let result = HostVersionCache::new(&HostFiles, limits).install(
+                    &release(),
+                    home.path(),
+                    &source,
+                );
+                assert!(
+                    matches!(&result, Err(InstallError::Cache { path, .. }) if *path == lock),
+                    "{result:?}"
+                );
+                // Only the checksum of an absent entry precedes the lock.
+                assert_eq!(*source.calls.borrow(), u32::from(!entry_present));
+                assert_eq!(outside.exists(), target_present);
+                assert_eq!(root.join(TARGET).exists(), entry_present);
+                drop(held);
+            }
+        }
+    }
+
+    #[test]
+    fn a_staged_entry_the_shared_check_refuses_is_not_published() {
+        let _gate = leasing();
+        let home = tempfile::tempdir().unwrap();
+        // The executable is there and runnable, but the manifest naming it is over the
+        // size the entry check reads.
+        let declaration = format!(
+            "handoff = 1\nexecutable = \"{}winter-hub\"\n",
+            "./".repeat(600_000)
+        );
+        let source = Source {
+            bytes: archive_declaring(&declaration, &[]),
+            calls: RefCell::new(0),
+        };
+        let failing = Failing::default();
+        let result = install(home.path(), &failing, &source);
+        assert!(
+            matches!(&result, Err(InstallError::Unusable { reason, .. }) if reason.contains("larger than")),
+            "{result:?}"
+        );
+        assert!(failing.steps.borrow().is_empty());
+        assert_eq!(
+            listing(&versions_dir(home.path())),
+            [format!("{TARGET}.lock")]
+        );
     }
 
     #[test]

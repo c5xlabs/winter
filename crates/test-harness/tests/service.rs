@@ -18,6 +18,8 @@ mod legacy_fixture;
 mod legacy_leases;
 #[path = "service/process_adapter.rs"]
 mod process_adapter;
+#[path = "service/refused_entries.rs"]
+mod refused_entries;
 #[path = "service/scope_child.rs"]
 mod scope_child;
 #[path = "service/stand_ins.rs"]

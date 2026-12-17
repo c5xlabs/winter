@@ -20,6 +20,7 @@ use winter_test_harness::{
 
 use winter_platform::{Limits, Role};
 
+use super::refused_entries::Refusal;
 use super::{Inputs, args, inputs, isolated};
 
 const WORKSPACE: &str = "c5xlabs/winter-workspace";
@@ -469,8 +470,14 @@ fn concurrent_installs_of_one_missing_release_download_it_once() {
     thread::sleep(Duration::from_millis(300));
     // Every process is past its checksum and none has finished or begun another download, so the
     // seven others are waiting on the lock the downloading process holds.
-    for process in &running {
-        assert!(!process.has_exited().unwrap(), "an install finished early");
+    let mut running = running;
+    if let Some(early) = running.iter().position(|run| run.has_exited().unwrap()) {
+        let result = running.swap_remove(early).finish().unwrap();
+        panic!(
+            "an install finished early: {:?}: {}",
+            result.termination,
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
     assert_eq!(installer.source.count(&archive), 1);
     hold.release();
@@ -749,6 +756,27 @@ fn a_present_release_needs_no_reachable_source() {
     installer.write("cwd/.winterrc", "[versions]\nworkspace = \"1.0.0\"\n");
     installer.expect_with(&offline, &["workspace", "hi"], 0, "stand-in workspace hi\n");
     assert_eq!(installer.source.requests().len(), requests);
+}
+
+#[test]
+fn an_entry_dispatch_refuses_fails_its_install_without_a_request() {
+    for refusal in Refusal::ALL {
+        let installer = Installer::new();
+        installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
+        let aside = installer.cache().join("aside");
+        let program = &installer.input.process_fixture;
+        let entry = refusal.plant(&installer.cache(), &aside, "workspace", program);
+
+        let named = ["install", "workspace", "1.0.0"];
+        let stderr = installer.expect(&named, 1, "workspace 1.0.0 failed\n");
+
+        assert!(
+            stderr.contains(entry.to_str().unwrap()),
+            "{refusal:?}: {stderr}"
+        );
+        assert!(stderr.contains(refusal.cause()), "{refusal:?}: {stderr}");
+        assert!(installer.source.requests().is_empty(), "{refusal:?}");
+    }
 }
 
 #[test]

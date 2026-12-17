@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winter_test_harness::{
-    FailureKind, Invocation, Observation, Record, ReplyStream, RuntimeFixture, StandIn,
-    Termination, UvEnd, enable_legacy, invoke, live_processes, start, write_cached_component,
-    write_legacy_source, write_script, write_stub_uv,
+    Control, FailureKind, FixtureReleaseSource, Invocation, Observation, Record, ReplyStream,
+    RuntimeFixture, StandIn, Termination, UvEnd, enable_legacy, invoke, live_processes,
+    online_invocation, start, write_cached_component, write_legacy_source, write_script,
+    write_stub_uv,
 };
 
 use super::process_adapter::DESCRIPTORS;
+use super::refused_entries::Refusal;
 use super::{Inputs, inputs, isolated};
 
 const ROLES: [&str; 3] = ["workspace", "hub", "runner"];
@@ -487,6 +489,30 @@ fn explicit_groups_never_fall_back_to_python() {
 }
 
 #[test]
+fn an_entry_the_check_refuses_launches_and_requests_nothing() {
+    let input = inputs();
+    for refusal in Refusal::ALL {
+        let workspace = Workspace::new(StandIn::Script(""));
+        select(&workspace.root.join(".winterrc"), "hub");
+        let tree = workspace.fixture.path();
+        let (home, aside) = (tree.join("cache"), tree.join("tmp/aside"));
+        refusal.plant(&home, &aside, "hub", &input.process_fixture);
+        let source = FixtureReleaseSource::new().unwrap();
+        let mut call = online_invocation(&workspace.fixture, &input.cli, &source, &[]);
+        call.args = vec!["hub".into()];
+
+        refused(
+            call,
+            126,
+            &["winter: cannot run hub 1.0.0", refusal.cause()],
+        );
+
+        assert!(source.requests().is_empty(), "{refusal:?}");
+        assert!(!workspace.synchronized() && !workspace.decoy_ran());
+    }
+}
+
+#[test]
 fn an_invalid_offline_setting_dispatches_nothing() {
     let input = inputs();
     let workspace = Workspace::new(StandIn::Link(&input.process_fixture));
@@ -675,22 +701,32 @@ fn redirected(mut call: Invocation, redirections: &str) -> Observation {
 #[test]
 fn closed_standard_streams_reach_the_program_closed() {
     let input = inputs();
-    // Both stand-ins are `/bin/sh` itself, given the probe with `-c`: a shell reading a script
-    // file may reopen a closed stream.
-    let shell = StandIn::Link(Path::new("/bin/sh"));
-    let workspace = Workspace::new(shell);
+    // The component is the process fixture, which notes its streams before its runtime reopens
+    // them. Python's stand-in is `/bin/sh` itself, given the probe with `-c`: a shell reading a
+    // script file may reopen a closed stream.
+    let workspace = Workspace::new(StandIn::Link(Path::new("/bin/sh")));
     select(&workspace.root.join(".winterrc"), "hub");
-    cache(&workspace.fixture.path().join("cache"), "hub", shell);
+    cache(
+        &workspace.fixture.path().join("cache"),
+        "hub",
+        StandIn::Copy(&input.process_fixture),
+    );
     let states = workspace.fixture.path().join("tmp/states");
-    let probe = |before: &[&str], after: &[&str]| {
-        let mut args: Vec<OsString> = before.iter().map(Into::into).collect();
-        args.extend(["-c", DESCRIPTORS, "probe"].map(OsString::from));
-        args.push(states.clone().into());
-        args.extend(after.iter().map(OsString::from));
-        args
+    let component = || {
+        let mut call = workspace.call(&input, &["hub"]);
+        call.env
+            .insert(Control::STREAMS.into(), states.clone().into());
+        call
     };
     // A legacy launch from an option prefix forwards the vector as it is.
-    for args in [probe(&["hub"], &[]), probe(&[], &["ws"])] {
+    let python = || {
+        let mut args: Vec<OsString> = ["-c", DESCRIPTORS, "probe"].map(OsString::from).into();
+        args.push(states.clone().into());
+        args.push("ws".into());
+        workspace.call(&input, &args)
+    };
+    let launches: [&dyn Fn() -> Invocation; 2] = [&component, &python];
+    for launch in launches {
         for (redirections, closed) in [
             ("", &[][..]),
             ("<&-", &[0][..]),
@@ -698,8 +734,10 @@ fn closed_standard_streams_reach_the_program_closed() {
             ("2>&-", &[2]),
             ("<&- >&- 2>&-", &[0, 1, 2]),
         ] {
-            let result = redirected(workspace.call(&input, &args), redirections);
-            let case = format!("{:?} {redirections}: {}", args[0], error_text(&result));
+            let call = launch();
+            let route = call.args[0].clone();
+            let result = redirected(call, redirections);
+            let case = format!("{route:?} {redirections}: {}", error_text(&result));
             assert_eq!(result.termination, Termination::Code(0), "{case}");
             let expected: String = [0, 1, 2, 7]
                 .map(|n| {

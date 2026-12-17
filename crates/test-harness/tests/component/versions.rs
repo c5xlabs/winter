@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use winter_platform::{
     CacheError, CacheView, CatalogError, CatalogFault, Change, CommitError, Committed, ConfigFiles,
-    DefaultCommit, DefaultError, DiscoveryError, DispatchEnv, Edit, Entry, EntryFault, HeldEntry,
-    InstallError, InstallOutcome, LockedDefaults, Publication, Published, Readiness, ReadyError,
-    Release, ReleaseCatalog, ReleaseSource, Removal, Removed, Retirement, Role, Saved,
-    SelectionSource, SourceError, UserDefaults, Version, VersionCache, Wanted, commit_default,
-    ensure_ready, resolve_wanted,
+    DefaultCommit, DefaultError, DiscoveryError, DispatchEnv, DispatchError, DispatchRequest, Edit,
+    Entry, EntryFault, HeldEntry, InstallError, InstallOutcome, LockedDefaults, Prepared,
+    Publication, Published, Readiness, ReadyError, Release, ReleaseCatalog, ReleaseSource, Removal,
+    Removed, Retirement, Role, Saved, SelectionSource, SourceError, UserDefaults, Version,
+    VersionCache, Wanted, commit_default, ensure_ready, prepare_dispatch, resolve_wanted,
 };
 
 use super::MemoryFiles;
@@ -1096,5 +1096,237 @@ fn every_fetch_warning_survives_however_the_commit_ends() {
         let commit = world.commit(Role::Hub, None, first());
         assert_eq!(warned(&commit), warnings);
         assert_eq!(commit.result.is_ok(), lost.is_empty() && failing.is_empty());
+    }
+}
+
+/// How the cache differs from one that holds the selected release as it should.
+#[derive(Clone, Copy, Debug)]
+enum Flaw {
+    None,
+    Absent,
+    Faulty(fn() -> EntryFault),
+    Unreadable,
+    LostHold(fn() -> CacheError),
+    OtherRole,
+    OtherVersion,
+    OtherTarget,
+    OtherExecutable,
+    OtherManifest,
+}
+
+/// A cache view of [`release`] with one [`Flaw`], counting the guards it hands out and takes
+/// back.
+struct Holds {
+    flaw: Flaw,
+    taken: Cell<usize>,
+    dropped: Rc<Cell<usize>>,
+}
+
+impl Holds {
+    fn new(flaw: Flaw) -> Self {
+        Self {
+            flaw,
+            taken: Cell::new(0),
+            dropped: Rc::default(),
+        }
+    }
+
+    /// Prepares a `hub` dispatch that selects [`release`] through `files`.
+    fn prepare(&self, files: &MemoryFiles) -> Result<Prepared, DispatchError> {
+        let env = DispatchEnv {
+            cwd: "/work".into(),
+            config_home: "/xdg".into(),
+            cache_home: "/cache".into(),
+            target: release().target,
+            inherited: Vec::new(),
+        };
+        let request = DispatchRequest {
+            role: Role::Hub,
+            args: vec!["x".into()],
+        };
+        prepare_dispatch(request, &env, files, self)
+    }
+}
+
+const HELD_DIR: &str = "/cache/winter/versions/hub/2.0.0/target";
+
+fn selected_hub() -> MemoryFiles {
+    MemoryFiles::default().with("/work/.winterrc", selecting("hub", "2.0.0"))
+}
+
+struct Entered {
+    release: Release,
+    executable: PathBuf,
+    manifest: MemoryFiles,
+    dropped: Rc<Cell<usize>>,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        self.dropped.set(self.dropped.get() + 1);
+    }
+}
+
+impl HeldEntry for Entered {
+    fn release(&self) -> &Release {
+        &self.release
+    }
+    fn executable(&self) -> &Path {
+        &self.executable
+    }
+    fn manifest(&self) -> &dyn ConfigFiles {
+        &self.manifest
+    }
+}
+
+impl CacheView for Holds {
+    fn versions(&self, _: &Path, _: Role, _: &'static str) -> Result<Vec<Version>, CacheError> {
+        panic!("dispatch enumerates nothing")
+    }
+    fn inspect(&self, _: &Path, _: &Release) -> Result<Entry, CacheError> {
+        panic!("dispatch holds without inspecting")
+    }
+    fn hold(&self, _: &Path, wanted: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
+        match self.flaw {
+            Flaw::Absent => return Err(CacheError::Missing),
+            Flaw::Faulty(fault) => return Err(CacheError::Invalid(fault())),
+            Flaw::Unreadable => {
+                return Err(CacheError::Io(HELD_DIR.into(), io::Error::other("denied")));
+            }
+            _ => {}
+        }
+        let mut held = wanted.clone();
+        let mut executable = Path::new(HELD_DIR).join("winter-hub");
+        let mut role = "hub";
+        match self.flaw {
+            Flaw::LostHold(error) => return Err(error()),
+            Flaw::OtherRole => held.role = Role::Runner,
+            Flaw::OtherVersion => held.version = version("2.0.1"),
+            Flaw::OtherTarget => held.target = "other",
+            Flaw::OtherExecutable => executable = Path::new(HELD_DIR).join("other"),
+            Flaw::OtherManifest => role = "runner",
+            _ => {}
+        }
+        self.taken.set(self.taken.get() + 1);
+        let manifest = format!(
+            "role = \"{role}\"\nversion = \"2.0.0\"\ntarget = \"target\"\nhandoff = 1\n\
+             executable = \"winter-hub\"\n"
+        );
+        Ok(Box::new(Entered {
+            release: held,
+            executable,
+            manifest: MemoryFiles::default().with(&format!("{HELD_DIR}/component.toml"), manifest),
+            dropped: self.dropped.clone(),
+        }))
+    }
+}
+
+#[test]
+fn a_prepared_dispatch_reads_the_guarded_manifest_alone_and_holds_until_dropped() {
+    let cache = Holds::new(Flaw::None);
+    let files = selected_hub();
+    let prepared = cache.prepare(&files).ok().unwrap();
+    assert_eq!(
+        prepared.request.executable,
+        Path::new(HELD_DIR).join("winter-hub")
+    );
+    assert_eq!(prepared.request.args, ["x"]);
+    assert_eq!(prepared.selection.version, version("2.0.0"));
+    assert!(files.reads().iter().all(|path| !path.starts_with("/cache")));
+    assert_eq!((cache.taken.get(), cache.dropped.get()), (1, 0));
+    drop(prepared);
+    assert_eq!(cache.dropped.get(), 1);
+}
+
+#[test]
+fn a_dispatch_is_prepared_from_nothing_but_the_entry_it_selected() {
+    type Expected = fn(&DispatchError) -> bool;
+    let changed: Expected = |error| {
+        matches!(
+            error,
+            DispatchError::Cache {
+                cause: CacheError::Changed,
+                ..
+            }
+        )
+    };
+    let unsafe_path: Expected = |error| {
+        matches!(
+            error,
+            DispatchError::Cache {
+                cause: CacheError::Invalid(EntryFault::UnsafePath(_)),
+                ..
+            }
+        )
+    };
+    let cases: [(Flaw, Expected); 13] = [
+        (Flaw::OtherRole, changed),
+        (Flaw::OtherVersion, changed),
+        (Flaw::OtherTarget, changed),
+        (Flaw::OtherExecutable, changed),
+        (Flaw::LostHold(|| CacheError::Changed), changed),
+        (
+            Flaw::LostHold(|| CacheError::Busy("/entry".into())),
+            |error| {
+                matches!(
+                    error,
+                    DispatchError::Cache {
+                        cause: CacheError::Busy(_),
+                        ..
+                    }
+                )
+            },
+        ),
+        (Flaw::OtherManifest, |error| {
+            matches!(error, DispatchError::InvalidManifest { .. })
+        }),
+        (
+            Flaw::Absent,
+            |error| matches!(error, DispatchError::NotCached { dir, .. } if dir == Path::new(HELD_DIR)),
+        ),
+        (
+            Flaw::Faulty(|| EntryFault::Manifest("torn".into())),
+            |error| {
+                matches!(
+                    error,
+                    DispatchError::InvalidManifest { file, reason, .. }
+                        if reason == "torn" && file == &Path::new(HELD_DIR).join("component.toml")
+                )
+            },
+        ),
+        (Flaw::Faulty(|| EntryFault::Handoff(2)), |error| {
+            matches!(error, DispatchError::IncompatibleHandoff { handoff: 2, .. })
+        }),
+        (
+            Flaw::Faulty(|| EntryFault::UnsafePath("/entry".into())),
+            unsafe_path,
+        ),
+        (
+            Flaw::Faulty(|| EntryFault::Executable("/entry".into())),
+            |error| {
+                matches!(
+                    error,
+                    DispatchError::Cache {
+                        cause: CacheError::Invalid(EntryFault::Executable(_)),
+                        ..
+                    }
+                )
+            },
+        ),
+        (Flaw::Unreadable, |error| {
+            matches!(
+                error,
+                DispatchError::Cache {
+                    cause: CacheError::Io(..),
+                    ..
+                }
+            )
+        }),
+    ];
+    for (flaw, expected) in cases {
+        let cache = Holds::new(flaw);
+        let error = cache.prepare(&selected_hub()).err().unwrap();
+        assert!(expected(&error), "{flaw:?}: {error:?}");
+        assert_eq!(cache.taken.get(), cache.dropped.get(), "{flaw:?}");
     }
 }
