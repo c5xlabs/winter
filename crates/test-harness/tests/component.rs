@@ -17,6 +17,8 @@ use winter_platform::{
 mod cache_view;
 #[path = "component/list.rs"]
 mod list;
+#[path = "component/one_off.rs"]
+mod one_off;
 #[path = "component/release_source.rs"]
 mod release_source;
 #[path = "component/retirement.rs"]
@@ -50,6 +52,7 @@ fn reply(args: Vec<OsString>) -> Reply {
         Ok(Request::Control(control)) => control_reply(control, ID),
         Ok(Request::Install(_)) => panic!("unexpected install request"),
         Ok(Request::Manage(_)) => panic!("unexpected management request"),
+        Ok(Request::Run(_)) => panic!("unexpected run request"),
         #[cfg(feature = "dev-sample")]
         Ok(Request::Sample(_)) => panic!("unexpected sample request"),
         Err(error) => usage_reply(error),

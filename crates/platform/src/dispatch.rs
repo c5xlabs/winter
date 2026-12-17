@@ -49,12 +49,26 @@ pub enum SelectionSource {
     Directory { file: PathBuf },
     /// The user-selected default.
     UserDefault { file: PathBuf },
+    /// The exact version named on the command line by `winter run`; no file is read.
+    Argument,
 }
 
 impl SelectionSource {
-    pub(crate) fn file(&self) -> &Path {
+    /// The file the selection was read from, or `None` for a version named on the command line.
+    pub(crate) fn file(&self) -> Option<&Path> {
         match self {
-            Self::Pin { file } | Self::Directory { file } | Self::UserDefault { file } => file,
+            Self::Pin { file } | Self::Directory { file } | Self::UserDefault { file } => {
+                Some(file)
+            }
+            Self::Argument => None,
+        }
+    }
+
+    /// Where the selection came from, as a diagnostic names it: its file, or `command line`.
+    pub(crate) fn describe(&self) -> String {
+        match self.file() {
+            Some(file) => file.display().to_string(),
+            None => "command line".to_owned(),
         }
     }
 }
@@ -115,6 +129,13 @@ pub enum DispatchError {
         selection: Selection,
         #[source]
         cause: CacheError,
+    },
+    /// The release named on the command line was absent and could not be installed.
+    #[error("{source}")]
+    Install {
+        selection: Selection,
+        #[source]
+        source: Box<crate::install::InstallError>,
     },
     #[error("cannot replace the process with {}: {source}", executable.display())]
     Replacement {

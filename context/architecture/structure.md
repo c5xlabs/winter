@@ -60,20 +60,21 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 
 Each step of a dispatch has one owner. A route's rules are the doc comments on the items named here.
 
-| Step               | Owner                                                      | Owns                                                                                                                                |
-| ------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Classification     | `cli.rs::classify`                                         | The `Route` (`Foundation`, `Modern` or `Legacy`), `Classification.verbose` and `.offline`, from tokens alone                        |
-| Release access     | `capture.rs::release_access`                               | `ReleaseAccess` from the leading `--offline` and `WINTER_OFFLINE` in the snapshot, for dispatch and install only                    |
-| Version selection  | `dispatch.rs::resolve`, reading through `selection.rs`     | The `Selection` of a `Role` and the `SelectionSource` file that supplied it; `selection.rs` reads every file that selects one       |
-| Version cache      | `versions.rs::prepare_dispatch` and `dispatch.rs::prepare` | The hold on the cached entry and the executable it must name; the release's directory, its `component.toml` and `WINTER_INVOKED_AS` |
-| Install            | `install.rs::run_install` and `install/cache.rs`           | Which releases a request installs; the entry judgement, fetch, unpacking and publication of one release                             |
-| Legacy selection   | `legacy.rs::select`                                        | The `LegacySelection`: the target workspace, the selected source and the original working directory                                 |
-| Legacy setup       | `legacy.rs::prepare_launch`, behind the `LegacySetup` port | The order of lease, synchronization and bootstrap write, and the legacy CLI's environment                                           |
-| Process descriptor | `process.rs::ExecRequest`                                  | The executable, arguments, working directory, whole environment and descriptors of a replacement                                    |
-| Management         | `versions.rs::which`, through `prepare_dispatch`           | `which`: the executable dispatch would run, from the effective selection and a hold dropped before it returns                       |
-| Management         | `versions.rs::list_local` and `list_available`             | `list`: the local inventory from one observation, or the published releases of one role annotated by inspection                     |
-| Composition root   | `crates/cli/src/main.rs`                                   | `Host`, the one bundle of host effects, and which of them each route's function (`install`, `manage`, `modern`, `legacy`) uses      |
-| Rendering and exit | `cli.rs` and `capture.rs` reply functions, `main.rs`       | See [Errors and replies](#errors-and-replies)                                                                                       |
+| Step               | Owner                                                      | Owns                                                                                                                                      |
+| ------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Classification     | `cli.rs::classify`                                         | The `Route` (`Foundation`, `Modern` or `Legacy`), `Classification.verbose` and `.offline`, from tokens alone                              |
+| Release access     | `capture.rs::release_access`                               | `ReleaseAccess` from the leading `--offline` and `WINTER_OFFLINE` in the snapshot, for dispatch and install only                          |
+| Version selection  | `dispatch.rs::resolve`, reading through `selection.rs`     | The `Selection` of a `Role` and the `SelectionSource` file that supplied it; `selection.rs` reads every file that selects one             |
+| Version cache      | `versions.rs::prepare_dispatch` and `dispatch.rs::prepare` | The hold on the cached entry and the executable it must name; the release's directory, its `component.toml` and `WINTER_INVOKED_AS`       |
+| Install            | `install.rs::run_install` and `install/cache.rs`           | Which releases a request installs; the entry judgement, fetch, unpacking and publication of one release                                   |
+| Legacy selection   | `legacy.rs::select`                                        | The `LegacySelection`: the target workspace, the selected source and the original working directory                                       |
+| Legacy setup       | `legacy.rs::prepare_launch`, behind the `LegacySetup` port | The order of lease, synchronization and bootstrap write, and the legacy CLI's environment                                                 |
+| Process descriptor | `process.rs::ExecRequest`                                  | The executable, arguments, working directory, whole environment and descriptors of a replacement                                          |
+| Management         | `versions.rs::which`, through `prepare_dispatch`           | `which`: the executable dispatch would run, from the effective selection and a hold dropped before it returns                             |
+| Management         | `versions.rs::list_local` and `list_available`             | `list`: the local inventory from one observation, or the published releases of one role annotated by inspection                           |
+| One-off launch     | `versions.rs::prepare_run`, through `ensure_ready`         | `run`: the handoff of the exact release named on the command line, `SelectionSource::Argument`, acquired without any selection read       |
+| Composition root   | `crates/cli/src/main.rs`                                   | `Host`, the one bundle of host effects, and which of them each route's function (`install`, `manage`, `one_off`, `modern`, `legacy`) uses |
+| Rendering and exit | `cli.rs` and `capture.rs` reply functions, `main.rs`       | See [Errors and replies](#errors-and-replies)                                                                                             |
 
 - **Target and selected source.** The target workspace and its permission come from the original working directory;
   `--winter=PATH` changes only `LegacySelection.selected_cli`, which implementation runs. `legacy.rs` owns the rule.
@@ -127,7 +128,9 @@ snapshot.
   boundary. `which` reads through `Host.files` and holds through `Host.view` only, and writes, installs and runs
   nothing. `list` reads through `Host.files` and inspects through `Host.view` only; `list --available` reads no
   selection and, online, the catalog of a client built without a fork. Neither holds, writes, installs, requests an
-  asset or runs anything.
+  asset or runs anything. `run` reads no selection: it inspects and holds through `Host.view`, installs an absent
+  release only through `Host.cache` from the official source, within the Install boundary, and then replaces the process
+  as a modern dispatch does. It saves no default and renders no install row.
 - **Modern.** `resolve` and `prepare` hold only a `ConfigFiles`, whose one method reads, and `prepare` is given the held
   entry's own. `prepare_dispatch` takes a shared lock on the entry directory through `CacheView`, which creates nothing,
   and is given neither the install port nor a release source. A modern dispatch writes nothing before the replacement,
@@ -200,9 +203,10 @@ launcher then ends by that signal, provided the reply was written.
 
 ## Conventions
 
-- `cli.rs::command` builds the clap `Command`. `install`, `which` and `list` are its registered subcommands, names no
-  legacy command has; `which` and `list` are a `Request::Manage`. The component groups, legacy forwarding and `init`
-  appear in it as help text only: a registered subcommand would take precedence over a legacy command name.
+- `cli.rs::command` builds the clap `Command`. `install`, `which`, `list` and `run` are its registered subcommands,
+  names no legacy command has; `which` and `list` are a `Request::Manage` and `run` a `Request::Run`, whose parser reads
+  only the tokens before the first `--`. The component groups, legacy forwarding and `init` appear in it as help text
+  only: a registered subcommand would take precedence over a legacy command name.
 - `cli.rs::classify` is the one parser. It discards argv[0] and leaves each route's tail unread; the raw `sample` tail
   never reaches clap.
 - `crates/cli/build.rs` exports the compile target, which `main.rs` injects into dispatch. It also adds the ad-hoc
