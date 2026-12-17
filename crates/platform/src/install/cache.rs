@@ -985,14 +985,42 @@ mod tests {
     fn generated_staging_is_reclaimed_by_normal_sweep() {
         let _gate = leasing();
         let home = tempfile::tempdir().unwrap();
+        // macOS temporary directories commonly have a /var -> /private/var ancestor.
+        // The safe sweep deliberately refuses paths containing any symlink.
+        let home_dir = home.path().canonicalize().unwrap();
         let release = release();
-        let place = Place::new(&release, home.path());
+        let place = Place::new(&release, &home_dir);
         fs::create_dir_all(&place.root).unwrap();
         let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
         let lock = cache.take_lock(&place).unwrap();
         let staging = allocate_staging(&place).unwrap();
         fs::write(staging.join("leftover"), b"data").unwrap();
         sweep(&place, &lock.0).unwrap();
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn sweep_refuses_symlink_ancestor_but_reclaims_through_real_path() {
+        use std::os::unix::fs::symlink;
+        let _gate = leasing();
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        let linked = root.join("linked");
+        symlink(&real, &linked).unwrap();
+        let release = release();
+        let linked_place = Place::new(&release, &linked);
+        fs::create_dir_all(&linked_place.root).unwrap();
+        let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+        let lock = cache.take_lock(&linked_place).unwrap();
+        let staging = allocate_staging(&linked_place).unwrap();
+        fs::write(staging.join("leftover"), b"data").unwrap();
+
+        sweep(&linked_place, &lock.0).unwrap();
+        assert!(staging.join("leftover").is_file());
+        let real_place = Place::new(&release, &real);
+        sweep(&real_place, &lock.0).unwrap();
         assert!(!staging.exists());
     }
 
