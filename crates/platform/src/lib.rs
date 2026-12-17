@@ -33,6 +33,10 @@
 //! holds nothing. [`which`] answers a [`Management::Which`] request with the executable that
 //! dispatch would run, holding its entry only while it checks it; [`which_reply`],
 //! [`manage_failure_reply`] and [`manage_capture_failure_reply`] render its outcome.
+//! [`list_local`] answers a local [`Management::List`] from one shared observation of the
+//! selection files and one inspection per cached version, and [`list_available`] from the
+//! [`ReleaseCatalog`] and the cache alone; [`inventory_reply`] and [`available_reply`] render
+//! them.
 //!
 //! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
 //! ports, [`resolve`], [`prepare`], [`prepare_dispatch`], [`run_dispatch`],
@@ -81,9 +85,10 @@ pub use capture::{
 #[cfg(feature = "dev-sample")]
 pub use cli::launch_failure_reply;
 pub use cli::{
-    Classification, CliIdentity, Control, Reply, Request, Route, UsageError, classify,
-    control_reply, dispatch_failure_reply, install_reply, invalid_release_repo_reply,
-    legacy_failure_reply, manage_failure_reply, rehearsal_reply, usage_reply, which_reply,
+    Classification, CliIdentity, Control, Reply, Request, Route, UsageError, available_reply,
+    classify, control_reply, dispatch_failure_reply, install_reply, invalid_release_repo_reply,
+    inventory_reply, legacy_failure_reply, manage_failure_reply, rehearsal_reply, usage_reply,
+    which_reply,
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,
@@ -103,10 +108,11 @@ pub use process::{
 pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
 pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, ViewFiles};
 pub use versions::{
-    Access, CacheError, CacheView, CatalogError, CatalogFault, Change, CommitError, Committed,
-    DefaultCommit, DefaultError, DiscoveryError, Edit, Entry, EntryFault, FetchWarning, HeldEntry,
-    HostUserDefaults, LockedDefaults, Management, Prepared, Publication, Published, Readiness,
-    ReadyError, ReleaseCatalog, Removal, Removed, Retirement, Saved, UserDefaults, Wanted,
-    commit_default, compare_versions, ensure_ready, latest_stable, prepare_dispatch,
-    resolve_wanted, sort_published, which,
+    Access, AvailableError, AvailableRow, CacheError, CacheView, CatalogError, CatalogFault,
+    Change, CommitError, Committed, DefaultCommit, DefaultError, DiscoveryError, Edit, Entry,
+    EntryFault, FetchWarning, HeldEntry, HostUserDefaults, Installation, ListError, Listing,
+    LocalRow, LockedDefaults, Management, Prepared, Publication, Published, Readiness, ReadyError,
+    ReleaseCatalog, Removal, Removed, Retirement, RoleInventory, Saved, UserDefaults, Wanted,
+    commit_default, compare_versions, ensure_ready, latest_stable, list_available, list_local,
+    prepare_dispatch, resolve_wanted, sort_published, which,
 };

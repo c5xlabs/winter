@@ -325,13 +325,25 @@ pub fn prepare_dispatch(
 pub enum Management {
     /// Name the executable an ordinary invocation of the role would run.
     Which(Role),
+    /// Report the local inventory of one role or of every role, or, with `available`, the
+    /// releases published for one role.
+    List { role: Option<Role>, available: bool },
 }
 
 impl Management {
-    /// The role the command is about.
-    pub fn role(&self) -> Role {
+    /// The role the command is about, or `None` when it is about every role.
+    pub fn role(&self) -> Option<Role> {
         match self {
-            Self::Which(role) => *role,
+            Self::Which(role) => Some(*role),
+            Self::List { role, .. } => *role,
+        }
+    }
+
+    /// The verb of the command's failure lines.
+    pub fn action(&self) -> &'static str {
+        match self {
+            Self::Which(_) => "locate",
+            Self::List { .. } => "list",
         }
     }
 }
@@ -360,6 +372,199 @@ pub fn which(
     } = prepare_dispatch(request, env, files, view)?;
     drop(entry);
     Ok(request.executable)
+}
+
+/// Whether a listed version is cached, by one inspection of its entry.
+#[derive(Debug)]
+pub enum Installation {
+    Installed,
+    /// No entry is published for it.
+    Missing,
+    /// The entry is there and cannot be used, or could not be read.
+    Invalid(CacheError),
+}
+
+/// One version of a role's local inventory, with the default and the effective selection
+/// attached independently.
+#[derive(Debug)]
+pub struct LocalRow {
+    pub version: Version,
+    pub installation: Installation,
+    /// The user default names this version, whether or not it is the effective one.
+    pub default: bool,
+    /// The source of the effective selection, when it names this version.
+    pub selected: Option<SelectionSource>,
+}
+
+/// A role's local inventory: its rows in descending version order.
+#[derive(Debug)]
+pub struct Listing {
+    pub rows: Vec<LocalRow>,
+    /// Some file selects a version of the role.
+    pub selected: bool,
+    /// The cache holds at least one entry of the role for this target, usable or not.
+    pub installed: bool,
+}
+
+/// Why a role's local inventory could not be listed.
+#[derive(Debug, thiserror::Error)]
+pub enum ListError {
+    #[error(transparent)]
+    Selection(DispatchError),
+    #[error(transparent)]
+    Cache(CacheError),
+}
+
+/// One role of a [`list_local`] report.
+#[derive(Debug)]
+pub struct RoleInventory {
+    pub role: Role,
+    pub listing: Result<Listing, ListError>,
+}
+
+/// The local inventory of `role`, or of every role in role order: workspace, hub, runner.
+///
+/// One [`ViewFiles`] over `files` serves every role, so each selection file is read at most once
+/// for the whole report. Per role, the union of the cached entries of `env.target`, the
+/// effective version and the default is inspected once per version. The default is never
+/// inferred from the winner. A failed role keeps no rows and does not stop the others. Nothing
+/// is fetched, installed, held, written or run.
+pub fn list_local(
+    role: Option<Role>,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    view: &dyn CacheView,
+) -> Vec<RoleInventory> {
+    let observed = ViewFiles::new(files);
+    let roles = match role {
+        Some(role) => vec![role],
+        None => Role::ALL.to_vec(),
+    };
+    roles
+        .into_iter()
+        .map(|role| RoleInventory {
+            role,
+            listing: inventory(role, observed.role(role, env), env, view),
+        })
+        .collect()
+}
+
+fn inventory(
+    role: Role,
+    seen: RoleView,
+    env: &DispatchEnv,
+    view: &dyn CacheView,
+) -> Result<Listing, ListError> {
+    let effective = seen.effective.map_err(ListError::Selection)?;
+    let default = seen.default.map_err(ListError::Selection)?;
+    let cached = view
+        .versions(&env.cache_home, role, env.target)
+        .map_err(ListError::Cache)?;
+    let installed = !cached.is_empty();
+    let mut versions = cached;
+    versions.extend(effective.iter().map(|s| s.version.clone()));
+    versions.extend(default.iter().cloned());
+    versions.sort_by(|a, b| compare_versions(b, a));
+    versions.dedup();
+    let rows = versions
+        .into_iter()
+        .map(|version| {
+            let release = Release {
+                role,
+                version,
+                target: env.target,
+            };
+            LocalRow {
+                installation: inspection(view, &env.cache_home, &release),
+                default: default.as_ref() == Some(&release.version),
+                selected: effective
+                    .as_ref()
+                    .filter(|s| s.version == release.version)
+                    .map(|s| s.source.clone()),
+                version: release.version,
+            }
+        })
+        .collect();
+    Ok(Listing {
+        rows,
+        selected: effective.is_some(),
+        installed,
+    })
+}
+
+fn inspection(view: &dyn CacheView, home: &Path, release: &Release) -> Installation {
+    match view.inspect(home, release) {
+        Ok(Entry::Ready(_)) => Installation::Installed,
+        Ok(Entry::Absent) => Installation::Missing,
+        Ok(Entry::Invalid(fault)) => Installation::Invalid(CacheError::Invalid(fault)),
+        Err(error) => Installation::Invalid(error),
+    }
+}
+
+/// One published release of a [`list_available`] report.
+#[derive(Debug)]
+pub struct AvailableRow {
+    pub published: Published,
+    /// `Missing` when no entry of it is cached.
+    pub installation: Installation,
+}
+
+impl AvailableRow {
+    /// A release flagged as a prerelease or whose version has a prerelease suffix.
+    pub fn is_prerelease(&self) -> bool {
+        self.published.prerelease || self.published.version.as_str().contains('-')
+    }
+}
+
+/// Why the published releases of a role could not be listed.
+#[derive(Debug, thiserror::Error)]
+pub enum AvailableError {
+    #[error(transparent)]
+    Discovery(DiscoveryError),
+    #[error(transparent)]
+    Cache(CacheError),
+}
+
+/// The releases of `role` published for `target`, in descending version order, each annotated
+/// by local inspection.
+///
+/// Reads `catalog` once and the cache under `cache_home`; no selection file is read. Only the
+/// versions both published and enumerated in the cache are inspected, once each. A `None`
+/// catalog is offline access, which fails. No asset is requested and nothing is written.
+pub fn list_available(
+    role: Role,
+    target: &'static str,
+    cache_home: &Path,
+    catalog: Option<&dyn ReleaseCatalog>,
+    view: &dyn CacheView,
+) -> Result<Vec<AvailableRow>, AvailableError> {
+    let catalog = catalog.ok_or(AvailableError::Discovery(DiscoveryError::OfflineCatalog))?;
+    let mut published = catalog
+        .releases(role, target)
+        .map_err(|error| AvailableError::Discovery(DiscoveryError::Catalog(error)))?;
+    sort_published(&mut published);
+    let cached = view
+        .versions(cache_home, role, target)
+        .map_err(AvailableError::Cache)?;
+    Ok(published
+        .into_iter()
+        .map(|published| {
+            let installation = if cached.contains(&published.version) {
+                let release = Release {
+                    role,
+                    version: published.version.clone(),
+                    target,
+                };
+                inspection(view, cache_home, &release)
+            } else {
+                Installation::Missing
+            };
+            AvailableRow {
+                published,
+                installation,
+            }
+        })
+        .collect())
 }
 
 /// The dispatch failure of an entry that could not be held.
@@ -779,6 +984,84 @@ mod tests {
             assert!(compare_versions(&version("1.11.0-rc.1"), &latest).is_gt());
             rows.rotate_left(1);
         }
+    }
+
+    /// Caches `cached` of every role, records each inspection, and finds only `1.0.0` ready.
+    struct Listed {
+        cached: Vec<&'static str>,
+        inspected: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl CacheView for Listed {
+        fn versions(&self, _: &Path, _: Role, _: &'static str) -> Result<Vec<Version>, CacheError> {
+            Ok(self.cached.iter().map(|s| version(s)).collect())
+        }
+        fn inspect(&self, _: &Path, release: &Release) -> Result<Entry, CacheError> {
+            let v = release.version.as_str();
+            self.inspected.borrow_mut().push(v.to_owned());
+            Ok(match v {
+                "1.0.0" => Entry::Ready("/x".into()),
+                _ if self.cached.contains(&v) => Entry::Invalid(EntryFault::Handoff(9)),
+                _ => Entry::Absent,
+            })
+        }
+        fn hold(&self, _: &Path, _: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
+            panic!("a listing holds nothing")
+        }
+    }
+
+    struct NoFiles;
+    impl ConfigFiles for NoFiles {
+        fn read(&self, _: &Path) -> io::Result<Vec<u8>> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+
+    #[test]
+    fn listings_order_versions_descending_and_inspect_each_once() {
+        let env = DispatchEnv {
+            cwd: "/w".into(),
+            config_home: "/c".into(),
+            cache_home: "/k".into(),
+            target: "t",
+            inherited: vec![],
+        };
+        let view = Listed {
+            cached: vec!["1.0.0", "1.10.0", "1.9.0"],
+            inspected: Default::default(),
+        };
+        let report = list_local(None, &env, &NoFiles, &view);
+        let roles: Vec<_> = report.iter().map(|r| r.role).collect();
+        assert_eq!(roles, Role::ALL);
+        let listing = report[1].listing.as_ref().unwrap();
+        let versions: Vec<_> = listing.rows.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, ["1.10.0", "1.9.0", "1.0.0"]);
+        assert!(!listing.selected && listing.installed);
+        assert_eq!(
+            view.inspected.borrow().len(),
+            9,
+            "three roles, three versions each"
+        );
+
+        let view = Listed {
+            cached: vec!["1.0.0"],
+            inspected: Default::default(),
+        };
+        let catalog = Catalog(Ok(vec![
+            row("1.0.0", false),
+            row("2.0.0-rc.1", true),
+            row("1.9.0", false),
+        ]));
+        let rows = list_available(Role::Hub, "t", Path::new("/k"), Some(&catalog), &view).unwrap();
+        let versions: Vec<_> = rows.iter().map(|r| r.published.version.as_str()).collect();
+        assert_eq!(versions, ["2.0.0-rc.1", "1.9.0", "1.0.0"]);
+        assert!(matches!(rows[2].installation, Installation::Installed));
+        assert!(matches!(rows[1].installation, Installation::Missing));
+        assert_eq!(*view.inspected.borrow(), ["1.0.0"]);
+        assert!(matches!(
+            list_available(Role::Hub, "t", Path::new("/k"), None, &view),
+            Err(AvailableError::Discovery(DiscoveryError::OfflineCatalog))
+        ));
     }
 
     #[test]

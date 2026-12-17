@@ -114,16 +114,13 @@ pub fn capture_failure_reply(role: Option<Role>, error: CaptureError) -> Reply {
 
 /// Renders the reply for a failed capture of a management command, exit 126.
 pub fn manage_capture_failure_reply(request: &Management, error: CaptureError) -> Reply {
-    let action = match request {
-        Management::Which(_) => "locate",
+    let subject = match request.role() {
+        Some(role) => format!("{} {}", request.action(), role.name()),
+        None => request.action().to_owned(),
     };
     Reply {
         stdout: Vec::new(),
-        stderr: format!(
-            "winter: cannot {action} {}: {error}\n",
-            request.role().name()
-        )
-        .into_bytes(),
+        stderr: format!("winter: cannot {subject}: {error}\n").into_bytes(),
         exit_code: 126,
     }
 }
@@ -279,6 +276,25 @@ mod tests {
             String::from_utf8(reply.stderr).unwrap(),
             "winter: cannot locate runner: cannot read the working directory: gone-cause\n"
         );
+    }
+
+    #[test]
+    fn a_list_capture_failure_names_its_role_only_when_it_has_one() {
+        for (role, want) in [
+            (None, "winter: cannot list: "),
+            (Some(Role::Hub), "winter: cannot list hub: "),
+        ] {
+            let request = Management::List {
+                role,
+                available: false,
+            };
+            let reply = manage_capture_failure_reply(
+                &request,
+                CaptureError::WorkingDirectory(io::Error::other("gone")),
+            );
+            assert_eq!(reply.exit_code, 126);
+            assert!(String::from_utf8(reply.stderr).unwrap().starts_with(want));
+        }
     }
 
     #[test]

@@ -27,10 +27,12 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it, and
   `commit_default`, which saves or removes a user default, locking in the order entry `SH` → `config.toml.lock` `EX`. It
   owns `prepare_dispatch` too, which modern dispatch takes: it holds the selected release through `CacheView` alone, so
-  it can fetch nothing, then builds the handoff from the held entry. No command route uses the rest yet. The catalog
-  port has no host adapter yet. User defaults has one: the private child `versions/defaults.rs::HostUserDefaults` owns
-  the `winter/` directory, the lock, the reread, the key edit and the publishing rename, and a private commit seam for
-  the file sync, the rename and the parent sync. `selection.rs` judges what it reads and writes.
+  it can fetch nothing, then builds the handoff from the held entry. It owns `list_local`, which reads every role
+  through one `ViewFiles` and inspects each version once, and `list_available`, which reads the catalog and the cache
+  only. The catalog's host adapter is `install/github/catalog.rs` on `GitHubReleases`. The user defaults port has one
+  host adapter: the private child `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock, the
+  reread, the key edit and the publishing rename, and a private commit seam for the file sync, the rename and the parent
+  sync. `selection.rs` judges what it reads and writes.
 - `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
   version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement (the shared
@@ -69,6 +71,7 @@ Each step of a dispatch has one owner. A route's rules are the doc comments on t
 | Legacy setup       | `legacy.rs::prepare_launch`, behind the `LegacySetup` port | The order of lease, synchronization and bootstrap write, and the legacy CLI's environment                                           |
 | Process descriptor | `process.rs::ExecRequest`                                  | The executable, arguments, working directory, whole environment and descriptors of a replacement                                    |
 | Management         | `versions.rs::which`, through `prepare_dispatch`           | `which`: the executable dispatch would run, from the effective selection and a hold dropped before it returns                       |
+| Management         | `versions.rs::list_local` and `list_available`             | `list`: the local inventory from one observation, or the published releases of one role annotated by inspection                     |
 | Composition root   | `crates/cli/src/main.rs`                                   | `Host`, the one bundle of host effects, and which of them each route's function (`install`, `manage`, `modern`, `legacy`) uses      |
 | Rendering and exit | `cli.rs` and `capture.rs` reply functions, `main.rs`       | See [Errors and replies](#errors-and-replies)                                                                                       |
 
@@ -93,20 +96,20 @@ and XDG directories, access first. Install captures the working directory only w
 errors, legacy and sample never read `WINTER_OFFLINE`; every route loses the leading `--offline` in classification, and
 none adds an offline variable to the environment it hands over.
 
-| Seam                           | Port                                                                                                                | Host adapter                                    |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| Working directory, environment | `Host.cwd` and `Host.environment`, captured into `DispatchEnv`/`LegacyEnv`                                          | `std::env`                                      |
-| Launch instant                 | The `launched` argument of `run`, rendered into `LegacyEnv.launch_time`                                             | `SystemTime::now()` at entry to `main`          |
-| Selection files and manifests  | `ConfigFiles`                                                                                                       | `HostFiles`                                     |
-| Version cache                  | `Host.cache`, a `VersionCache`; its adapter reads manifests through `ConfigFiles` and has a private durability port | `install/cache.rs::HostVersionCache`            |
-| Version cache, read side       | `Host.view`, a `CacheView`, which dispatch holds its entry through; the same object as `Host.cache`                 | `install/cache.rs::HostVersionCache`            |
-| Legacy source lookups          | `LegacyFiles`, private; extends `ConfigFiles` and changes nothing                                                   | `HostFiles`                                     |
-| Dependency synchronizer        | `Synchronizer`, private                                                                                             | `legacy/uv.rs::UvSynchronizer`                  |
-| Legacy setup as a whole        | `LegacySetup`                                                                                                       | `HostLegacySetup`, which composes the two above |
-| Release source                 | `Host.releases`, building a `ReleaseSource` from the snapshot and any `ReleaseFork`; online install only            | `install/github.rs::GitHubReleases`             |
-| Process replacement            | `Process`                                                                                                           | `UnixProcess`, wrapped by `main.rs::Announcing` |
-| User defaults                  | `UserDefaults`; its adapter has a private commit port. No `Host` field yet                                          | `versions/defaults.rs::HostUserDefaults`        |
-| Launcher diagnostics           | `Host.diagnostics`                                                                                                  | `main.rs::Inherited` over descriptor 2          |
+| Seam                           | Port                                                                                                                                                                 | Host adapter                                    |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| Working directory, environment | `Host.cwd` and `Host.environment`, captured into `DispatchEnv`/`LegacyEnv`                                                                                           | `std::env`                                      |
+| Launch instant                 | The `launched` argument of `run`, rendered into `LegacyEnv.launch_time`                                                                                              | `SystemTime::now()` at entry to `main`          |
+| Selection files and manifests  | `ConfigFiles`                                                                                                                                                        | `HostFiles`                                     |
+| Version cache                  | `Host.cache`, a `VersionCache`; its adapter reads manifests through `ConfigFiles` and has a private durability port                                                  | `install/cache.rs::HostVersionCache`            |
+| Version cache, read side       | `Host.view`, a `CacheView`, which dispatch holds its entry through; the same object as `Host.cache`                                                                  | `install/cache.rs::HostVersionCache`            |
+| Legacy source lookups          | `LegacyFiles`, private; extends `ConfigFiles` and changes nothing                                                                                                    | `HostFiles`                                     |
+| Dependency synchronizer        | `Synchronizer`, private                                                                                                                                              | `legacy/uv.rs::UvSynchronizer`                  |
+| Legacy setup as a whole        | `LegacySetup`                                                                                                                                                        | `HostLegacySetup`, which composes the two above |
+| Release source and catalog     | `Host.releases`, building one client, both `ReleaseSource` and `ReleaseCatalog`, from the snapshot and any `ReleaseFork`; online install and `list --available` only | `install/github.rs::GitHubReleases`             |
+| Process replacement            | `Process`                                                                                                                                                            | `UnixProcess`, wrapped by `main.rs::Announcing` |
+| User defaults                  | `UserDefaults`; its adapter has a private commit port. No `Host` field yet                                                                                           | `versions/defaults.rs::HostUserDefaults`        |
+| Launcher diagnostics           | `Host.diagnostics`                                                                                                                                                   | `main.rs::Inherited` over descriptor 2          |
 
 The private ports are injected inside the platform: `prepare_launch` takes them as parameters, and `HostLegacySetup`
 passes the host ones. `venv.rs` and `bootstrap.rs` have no port; tests run them against a temporary directory.
@@ -122,7 +125,9 @@ snapshot.
 - **Foundation.** A control or a usage error uses no member of `Host`. The sample handoff uses the environment snapshot
   and the process port, and writes nothing. The install request writes only through `Host.cache`, within the Install
   boundary. `which` reads through `Host.files` and holds through `Host.view` only, and writes, installs and runs
-  nothing.
+  nothing. `list` reads through `Host.files` and inspects through `Host.view` only; `list --available` reads no
+  selection and, online, the catalog of a client built without a fork. Neither holds, writes, installs, requests an
+  asset or runs anything.
 - **Modern.** `resolve` and `prepare` hold only a `ConfigFiles`, whose one method reads, and `prepare` is given the held
   entry's own. `prepare_dispatch` takes a shared lock on the entry directory through `CacheView`, which creates nothing,
   and is given neither the install port nor a release source. A modern dispatch writes nothing before the replacement,
@@ -172,7 +177,9 @@ formats itself is the verbose line and the diagnostic for a reply it could not w
 | Install `CaptureError`                      | `main.rs`, `capture.rs::xdg_homes`            | `install_capture_failure_reply`                                         | `winter: cannot install:`                                                                          |
 | `InvalidReleaseRepo`                        | `install.rs`                                  | `invalid_release_repo_reply`                                            | `winter: cannot install <role> <version>:`                                                         |
 | Management `DispatchError`                  | `versions.rs::which` and what it calls        | `manage_failure_reply`, exit 1                                          | `winter: cannot locate <role>:`, with the version and its source file once one is selected         |
-| Management `CaptureError`                   | `main.rs`, `capture.rs::xdg_homes`            | `manage_capture_failure_reply`                                          | `winter: cannot locate <role>:`                                                                    |
+| Management `CaptureError`                   | `main.rs`, `capture.rs::xdg_homes`            | `manage_capture_failure_reply`                                          | `winter: cannot locate <role>:`, or `winter: cannot list [<role>]:`                                |
+| `ListError`, an invalid listed entry        | `versions.rs::list_local`                     | `inventory_reply`, exit 1, keeping every other row                      | `winter: cannot list <role>:`, or `winter: cannot list <role> <version>:`                          |
+| `AvailableError`                            | `versions.rs::list_available`                 | `available_reply`, exit 1, nothing on stdout                            | `winter: cannot list <role>:`, naming the repository and page of a catalog failure                 |
 
 A `DispatchError::NotCached`, and an install failing with `SourceError::Offline`, gain a line naming the exact `winter
 install <role> <version>` that fills the cache searched; offline it says to run it without `--offline` or
@@ -193,9 +200,9 @@ launcher then ends by that signal, provided the reply was written.
 
 ## Conventions
 
-- `cli.rs::command` builds the clap `Command`. `install` and `which` are its registered subcommands, names no legacy
-  command has; `which` is a `Request::Manage`. The component groups, legacy forwarding and `init` appear in it as help
-  text only: a registered subcommand would take precedence over a legacy command name.
+- `cli.rs::command` builds the clap `Command`. `install`, `which` and `list` are its registered subcommands, names no
+  legacy command has; `which` and `list` are a `Request::Manage`. The component groups, legacy forwarding and `init`
+  appear in it as help text only: a registered subcommand would take precedence over a legacy command name.
 - `cli.rs::classify` is the one parser. It discards argv[0] and leaves each route's tail unread; the raw `sample` tail
   never reaches clap.
 - `crates/cli/build.rs` exports the compile target, which `main.rs` injects into dispatch. It also adds the ad-hoc

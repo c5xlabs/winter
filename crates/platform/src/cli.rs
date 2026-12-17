@@ -9,7 +9,7 @@ use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::capture::{OFFLINE_VARIABLE, ReleaseAccess};
-use crate::dispatch::{DispatchError, DispatchRequest, HANDOFF, Role, Selection};
+use crate::dispatch::{DispatchError, DispatchRequest, HANDOFF, Role, Selection, SelectionSource};
 use crate::install::{
     InstallError, InstallFailure, InstallOutcome, InstallReport, InstallRequest,
     InvalidReleaseRepo, ReleaseFork, SourceError, repo_variable,
@@ -18,7 +18,10 @@ use crate::legacy::{LegacyError, LegacyRequest};
 #[cfg(feature = "dev-sample")]
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
 use crate::selection::Version;
-use crate::versions::{CacheError, Management};
+use crate::versions::{
+    AvailableError, AvailableRow, CacheError, DiscoveryError, Installation, Management,
+    RoleInventory,
+};
 
 /// Identity of the executable hosting the platform.
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +38,8 @@ pub enum Control {
     InstallHelp,
     /// The help of the `which` subcommand.
     WhichHelp,
+    /// The help of the `list` subcommand.
+    ListHelp,
 }
 
 /// A parsed command-line request.
@@ -154,6 +159,7 @@ fn command(identity: &CliIdentity) -> Command {
         )
         .subcommand(install_command())
         .subcommand(which_command())
+        .subcommand(list_command())
         .after_help(after_help)
 }
 
@@ -178,6 +184,26 @@ fn which_command() -> Command {
                 .required(true)
                 .hide_possible_values(true)
                 .help("workspace, hub or runner"),
+        )
+}
+
+/// The `list` subcommand: an optional role, and `--available` only with one.
+fn list_command() -> Command {
+    Command::new("list")
+        .about("List installed versions by role, or the releases published for one role")
+        .arg(
+            Arg::new("role")
+                .value_name("ROLE")
+                .value_parser(role_parser())
+                .hide_possible_values(true)
+                .help("workspace, hub or runner; omit it to list every role"),
+        )
+        .arg(
+            Arg::new("available")
+                .long("available")
+                .action(ArgAction::SetTrue)
+                .requires("role")
+                .help("List the releases published for ROLE and this machine instead"),
         )
 }
 
@@ -326,6 +352,10 @@ fn select_route(
         reject_override(command, source_override.is_some(), &token)?;
         return which_route(command, &args[position..]);
     }
+    if token == "list" {
+        reject_override(command, source_override.is_some(), &token)?;
+        return list_route(command, &args[position..]);
+    }
     if command.find_subcommand(&token).is_some() {
         reject_override(command, source_override.is_some(), &token)?;
         return answer(control(
@@ -376,6 +406,25 @@ fn which_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, Usag
             Request::Manage(Management::Which(role))
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::WhichHelp),
+        Err(err) => return Err(UsageError(err.render().to_string())),
+    };
+    Ok(Route::Foundation(request))
+}
+
+/// Reads the `list` subcommand, its optional role and `--available`, `tokens` starting at its
+/// name.
+fn list_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageError> {
+    let request = match command.try_get_matches_from_mut(tokens) {
+        Ok(matches) => {
+            let matches = matches
+                .subcommand_matches("list")
+                .expect("the list subcommand matched");
+            Request::Manage(Management::List {
+                role: matches.get_one::<Role>("role").copied(),
+                available: matches.get_flag("available"),
+            })
+        }
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::ListHelp),
         Err(err) => return Err(UsageError(err.render().to_string())),
     };
     Ok(Route::Foundation(request))
@@ -450,6 +499,7 @@ pub fn control_reply(request: Control, identity: CliIdentity) -> Reply {
         Control::Version => command(&identity).render_version(),
         Control::InstallHelp => trimmed(subcommand_help(identity, "install")),
         Control::WhichHelp => trimmed(subcommand_help(identity, "which")),
+        Control::ListHelp => trimmed(subcommand_help(identity, "list")),
     };
     Reply {
         stdout: stdout.into_bytes(),
@@ -492,10 +542,11 @@ pub fn manage_failure_reply(
     inherited: &[(OsString, OsString)],
     access: ReleaseAccess,
 ) -> Reply {
-    let action = match request {
-        Management::Which(_) => "locate",
-    };
-    let role = request.role().name();
+    let action = request.action();
+    let role = request
+        .role()
+        .expect("a failure of one role's selection names it")
+        .name();
     let selection = match &error {
         DispatchError::NotCached { selection, .. }
         | DispatchError::InvalidManifest { selection, .. }
@@ -539,6 +590,139 @@ pub fn manage_failure_reply(
         stdout: Vec::new(),
         stderr: stderr.into_bytes(),
         exit_code: 1,
+    }
+}
+
+/// The word a listing gives the file that selected a version.
+fn source_kind(source: &SelectionSource) -> &'static str {
+    match source {
+        SelectionSource::Pin { .. } => "pin",
+        SelectionSource::Directory { .. } => "directory",
+        SelectionSource::UserDefault { .. } => "default",
+    }
+}
+
+fn installation_word(installation: &Installation) -> &'static str {
+    match installation {
+        Installation::Installed => "installed",
+        Installation::Missing => "missing",
+        Installation::Invalid(_) => "invalid",
+    }
+}
+
+/// Renders a local listing, exit 0, or 1 when any role or entry failed.
+///
+/// Each role in turn: one row per version, highest first, as
+/// `<role> <version> <installed|missing|invalid>[ default][ selected <pin|directory|default>
+/// <file>]`; then `<role> - unselected` when no file selects a version, and `<role> none
+/// installed` when the cache holds no entry of it. A failed role has no row and a
+/// `winter: cannot list <role>: <cause>` line on stderr; an invalid entry keeps its row and adds
+/// `winter: cannot list <role> <version>: <cause>`.
+pub fn inventory_reply(report: &[RoleInventory]) -> Reply {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    for inventory in report {
+        let role = inventory.role.name();
+        let listing = match &inventory.listing {
+            Ok(listing) => listing,
+            Err(error) => {
+                stderr.extend(format!("winter: cannot list {role}: {error}\n").into_bytes());
+                continue;
+            }
+        };
+        for row in &listing.rows {
+            let version = row.version.as_str();
+            let mut line =
+                format!("{role} {version} {}", installation_word(&row.installation)).into_bytes();
+            if row.default {
+                line.extend_from_slice(b" default");
+            }
+            if let Some(source) = &row.selected {
+                line.extend(format!(" selected {} ", source_kind(source)).into_bytes());
+                line.extend_from_slice(source.file().as_os_str().as_bytes());
+            }
+            line.push(b'\n');
+            stdout.extend(line);
+            if let Installation::Invalid(cause) = &row.installation {
+                stderr.extend(
+                    format!("winter: cannot list {role} {version}: {cause}\n").into_bytes(),
+                );
+            }
+        }
+        if !listing.selected {
+            stdout.extend(format!("{role} - unselected\n").into_bytes());
+        }
+        if !listing.installed {
+            stdout.extend(format!("{role} none installed\n").into_bytes());
+        }
+    }
+    let exit_code = u8::from(!stderr.is_empty());
+    Reply {
+        stdout,
+        stderr,
+        exit_code,
+    }
+}
+
+/// Renders the published releases of `role`, exit 0, or 1 on any failure.
+///
+/// One row per release, highest first, as `<role> <version> <stable|prerelease>[ installed|
+/// invalid]`, or `<role> none available` for an empty collection. An invalid entry adds a
+/// `winter: cannot list <role> <version>: <cause>` line. A failed listing writes nothing on
+/// stdout: offline it says release information needs online access, and a catalog failure
+/// names the repository, the page and its cause.
+pub fn available_reply(role: Role, result: &Result<Vec<AvailableRow>, AvailableError>) -> Reply {
+    let role = role.name();
+    let rows = match result {
+        Ok(rows) => rows,
+        Err(error) => {
+            let cause = match error {
+                AvailableError::Discovery(DiscoveryError::OfflineCatalog) => {
+                    format!(
+                        "release information requires online access; omit --offline and unset \
+                         {OFFLINE_VARIABLE}"
+                    )
+                }
+                AvailableError::Discovery(DiscoveryError::Catalog(error)) => error.to_string(),
+                error => error.to_string(),
+            };
+            return Reply {
+                stdout: Vec::new(),
+                stderr: format!("winter: cannot list {role}: {cause}\n").into_bytes(),
+                exit_code: 1,
+            };
+        }
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    for row in rows {
+        let version = row.published.version.as_str();
+        let kind = if row.is_prerelease() {
+            "prerelease"
+        } else {
+            "stable"
+        };
+        stdout.push_str(&format!("{role} {version} {kind}"));
+        match &row.installation {
+            Installation::Missing => {}
+            installation => {
+                stdout.push(' ');
+                stdout.push_str(installation_word(installation));
+            }
+        }
+        stdout.push('\n');
+        if let Installation::Invalid(cause) = &row.installation {
+            stderr.push_str(&format!("winter: cannot list {role} {version}: {cause}\n"));
+        }
+    }
+    if rows.is_empty() {
+        stdout.push_str(&format!("{role} none available\n"));
+    }
+    let exit_code = u8::from(!stderr.is_empty());
+    Reply {
+        stdout: stdout.into_bytes(),
+        stderr: stderr.into_bytes(),
+        exit_code,
     }
 }
 
@@ -816,7 +1000,6 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::*;
-    use crate::dispatch::SelectionSource;
     use crate::versions::EntryFault;
 
     const ID: CliIdentity = CliIdentity {
@@ -1546,6 +1729,71 @@ mod tests {
             assert_eq!(usage_reply(classify(full, &ID).unwrap_err()).exit_code, 2);
         }
 
+        fn list(role: Option<Role>, available: bool) -> Route {
+            Route::Foundation(Request::Manage(Management::List { role, available }))
+        }
+
+        #[test]
+        fn list_takes_an_optional_role_and_a_role_scoped_available() {
+            assert_eq!(route(&["list"]), list(None, false));
+            for role in Role::ALL {
+                assert_eq!(route(&["list", role.name()]), list(Some(role), false));
+                assert_eq!(
+                    route(&["list", role.name(), "--available"]),
+                    list(Some(role), true)
+                );
+                assert_eq!(
+                    route(&["list", "--available", role.name()]),
+                    list(Some(role), true)
+                );
+                let classification = run(&["--offline", "-v", "list", role.name()]).unwrap();
+                assert!(classification.verbose && classification.offline);
+                assert_eq!(classification.route, list(Some(role), false));
+            }
+            for args in [
+                &["list", "--help"][..],
+                &["list", "-h"],
+                &["list", "hub", "--available", "--help"],
+                &["--offline", "list", "-h"],
+            ] {
+                assert_eq!(route(args), answered(Control::ListHelp), "{args:?}");
+            }
+        }
+
+        #[test]
+        fn malformed_list_arguments_are_usage_errors() {
+            assert_usage(&["list", "--available"], "--available");
+            assert_usage(&["list", "fleet"], "fleet");
+            assert_usage(&["list", "Hub"], "Hub");
+            assert_usage(&["list", "hub", "extra"], "extra");
+            assert_usage(&["list", "hub", "runner"], "runner");
+            assert_usage(
+                &["list", "hub", "--available", "--available"],
+                "--available",
+            );
+            assert_usage(&["list", "--local"], "--local");
+            assert_usage(&["--winter=x", "list"], "list");
+        }
+
+        #[test]
+        fn list_is_listed_in_the_help_and_has_its_own() {
+            let root = String::from_utf8(help_for(argv(&[])).stdout).unwrap();
+            let (_, commands) = root.split_once("Commands:\n").expect("a commands section");
+            assert!(commands.contains("\n  list "), "{root}");
+            assert!(!is_legacy_command(OsStr::new("list")));
+
+            let reply = help_for(argv(&["list", "--help"]));
+            assert!(reply.stderr.is_empty() && reply.exit_code == 0);
+            let text = String::from_utf8(reply.stdout).unwrap();
+            assert!(
+                text.contains("Usage: winter list [OPTIONS] [ROLE]"),
+                "{text}"
+            );
+            assert!(text.contains("--available"), "{text}");
+            assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
+            assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
+        }
+
         #[test]
         fn which_is_listed_in_the_help_and_has_its_own() {
             let root = String::from_utf8(help_for(argv(&[])).stdout).unwrap();
@@ -1652,8 +1900,179 @@ mod tests {
 
     mod manage {
         use super::*;
+        use crate::versions::{
+            CatalogError, CatalogFault, ListError, Listing, LocalRow, Published,
+        };
 
         const WHICH: Management = Management::Which(Role::Hub);
+
+        fn v(s: &str) -> Version {
+            Version::parse(s).unwrap()
+        }
+
+        fn row(
+            version: &str,
+            installation: Installation,
+            default: bool,
+            selected: Option<SelectionSource>,
+        ) -> LocalRow {
+            LocalRow {
+                version: v(version),
+                installation,
+                default,
+                selected,
+            }
+        }
+
+        fn text(bytes: Vec<u8>) -> String {
+            String::from_utf8(bytes).unwrap()
+        }
+
+        #[test]
+        fn a_local_listing_renders_roles_in_order_with_independent_flags_and_empty_states() {
+            let pin = SelectionSource::Pin {
+                file: "/work/.winter/config.toml".into(),
+            };
+            let user = SelectionSource::UserDefault {
+                file: "/home/me/.config/winter/config.toml".into(),
+            };
+            let report = [
+                RoleInventory {
+                    role: Role::Workspace,
+                    listing: Ok(Listing {
+                        rows: vec![
+                            row("1.10.0", Installation::Installed, true, None),
+                            row("1.9.0", Installation::Installed, false, Some(pin)),
+                        ],
+                        selected: true,
+                        installed: true,
+                    }),
+                },
+                RoleInventory {
+                    role: Role::Hub,
+                    listing: Ok(Listing {
+                        rows: vec![row("2.0.0", Installation::Missing, true, Some(user))],
+                        selected: true,
+                        installed: false,
+                    }),
+                },
+                RoleInventory {
+                    role: Role::Runner,
+                    listing: Ok(Listing {
+                        rows: vec![],
+                        selected: false,
+                        installed: false,
+                    }),
+                },
+            ];
+            let reply = inventory_reply(&report);
+            assert_eq!(
+                text(reply.stdout),
+                "workspace 1.10.0 installed default\n\
+                 workspace 1.9.0 installed selected pin /work/.winter/config.toml\n\
+                 hub 2.0.0 missing default selected default \
+                 /home/me/.config/winter/config.toml\n\
+                 hub none installed\n\
+                 runner - unselected\n\
+                 runner none installed\n"
+            );
+            assert!(reply.stderr.is_empty() && reply.exit_code == 0);
+        }
+
+        #[test]
+        fn a_failed_role_or_entry_exits_1_and_keeps_the_other_rows() {
+            let report = [
+                RoleInventory {
+                    role: Role::Workspace,
+                    listing: Err(ListError::Selection(DispatchError::InvalidConfig {
+                        role: Role::Workspace,
+                        file: "/w/.winterrc".into(),
+                        reason: "bad".into(),
+                    })),
+                },
+                RoleInventory {
+                    role: Role::Hub,
+                    listing: Ok(Listing {
+                        rows: vec![
+                            row(
+                                "2.0.0",
+                                Installation::Invalid(CacheError::Invalid(EntryFault::Handoff(9))),
+                                false,
+                                None,
+                            ),
+                            row("1.0.0", Installation::Installed, false, None),
+                        ],
+                        selected: false,
+                        installed: true,
+                    }),
+                },
+            ];
+            let reply = inventory_reply(&report);
+            assert_eq!(reply.exit_code, 1);
+            assert_eq!(
+                text(reply.stdout),
+                "hub 2.0.0 invalid\nhub 1.0.0 installed\nhub - unselected\n"
+            );
+            assert_eq!(
+                text(reply.stderr),
+                "winter: cannot list workspace: invalid configuration /w/.winterrc: bad\n\
+                 winter: cannot list hub 2.0.0: invalid cache entry: unsupported handoff 9\n"
+            );
+        }
+
+        fn published(version: &str, prerelease: bool, installation: Installation) -> AvailableRow {
+            AvailableRow {
+                published: Published {
+                    version: v(version),
+                    prerelease,
+                },
+                installation,
+            }
+        }
+
+        #[test]
+        fn an_available_listing_marks_kind_and_installation_and_its_empty_state() {
+            let rows = vec![
+                published("2.1.0-rc.1", false, Installation::Missing),
+                published("2.0.1", true, Installation::Missing),
+                published("2.0.0", false, Installation::Installed),
+            ];
+            let reply = available_reply(Role::Hub, &Ok(rows));
+            assert_eq!(
+                text(reply.stdout),
+                "hub 2.1.0-rc.1 prerelease\nhub 2.0.1 prerelease\nhub 2.0.0 stable installed\n"
+            );
+            assert!(reply.stderr.is_empty() && reply.exit_code == 0);
+
+            let reply = available_reply(Role::Runner, &Ok(vec![]));
+            assert_eq!(text(reply.stdout), "runner none available\n");
+            assert_eq!(reply.exit_code, 0);
+        }
+
+        #[test]
+        fn a_failed_available_listing_writes_no_rows_and_names_its_cause() {
+            let offline = Err(AvailableError::Discovery(DiscoveryError::OfflineCatalog));
+            let reply = available_reply(Role::Hub, &offline);
+            assert!(reply.stdout.is_empty() && reply.exit_code == 1);
+            assert_eq!(
+                text(reply.stderr),
+                "winter: cannot list hub: release information requires online access; omit \
+                 --offline and unset WINTER_OFFLINE\n"
+            );
+            let failed = Err(AvailableError::Discovery(DiscoveryError::Catalog(
+                CatalogError {
+                    repository: "c5xlabs/fleet",
+                    page: 2,
+                    cause: CatalogFault::InvalidPage,
+                },
+            )));
+            let reply = available_reply(Role::Hub, &failed);
+            assert!(reply.stdout.is_empty() && reply.exit_code == 1);
+            assert_eq!(
+                text(reply.stderr),
+                "winter: cannot list hub: catalog c5xlabs/fleet, page 2: invalid catalog page\n"
+            );
+        }
 
         fn selection() -> Selection {
             Selection {
