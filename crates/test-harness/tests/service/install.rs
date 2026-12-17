@@ -470,8 +470,14 @@ fn concurrent_installs_of_one_missing_release_download_it_once() {
     thread::sleep(Duration::from_millis(300));
     // Every process is past its checksum and none has finished or begun another download, so the
     // seven others are waiting on the lock the downloading process holds.
-    for process in &running {
-        assert!(!process.has_exited().unwrap(), "an install finished early");
+    let mut running = running;
+    if let Some(early) = running.iter().position(|run| run.has_exited().unwrap()) {
+        let result = running.swap_remove(early).finish().unwrap();
+        panic!(
+            "an install finished early: {:?}: {}",
+            result.termination,
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
     assert_eq!(installer.source.count(&archive), 1);
     hold.release();
