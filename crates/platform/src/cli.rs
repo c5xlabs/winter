@@ -108,7 +108,7 @@ Component commands (run the selected cached release with the arguments after the
 
 Offline (`winter --offline <COMMAND>`, or WINTER_OFFLINE=1 for every command inheriting it):
   contact no release source and use cached releases only; WINTER_OFFLINE accepts 0 or 1.
-  The flag is removed before a component or legacy command receives its arguments
+  The flag is removed before a component or legacy command receives its arguments.
 
 Legacy commands (Python CLI; need `enable-legacy-winter = true` in .winter/config.toml):
   winter [PYTHON-OPTION...] <COMMAND> [ARG...]
@@ -193,8 +193,8 @@ fn control(parsed: Result<ArgMatches, clap::Error>) -> Result<Control, UsageErro
 ///
 /// The route is chosen from an initial `--winter=PATH`, leading `--verbose`/`-v`/`--offline`,
 /// in any order and repeated, and the token after them. Every leading `--offline` is removed
-/// from the arguments a route carries; verbosity stays where it was. When that token is an unrecognized option or `--`, the rest is searched only for
-/// a legacy command name; without one, the root parser reads the whole vector that follows the
+/// from the arguments a route carries; verbosity stays where it was. When that token is an
+/// unrecognized option or `--`, the rest is searched only for a legacy command name; without one, the root parser reads the whole vector that follows the
 /// source control. The root parser also reads a registered platform command's arguments. No
 /// path is resolved and nothing is looked up.
 pub fn classify(
