@@ -438,6 +438,13 @@ pub enum CommitError {
     Default(#[from] DefaultError),
     #[error(transparent)]
     Ready(#[from] ReadyError),
+    /// A [`Change::First`] found the role already selected and could not hold the winner.
+    #[error("{cause}")]
+    Winner {
+        winner: Box<Selection>,
+        #[source]
+        cause: ReadyError,
+    },
 }
 
 /// Commits `edit` to the user configuration, unless the selection it was based on has changed.
@@ -492,7 +499,13 @@ fn commit(
         Judgement::FirstLost(winner) => {
             drop(locked);
             drop(entry);
-            let entry = hold(&release(&winner.version))?;
+            let entry = match hold(&release(&winner.version)) {
+                Ok(entry) => entry,
+                Err(cause) => {
+                    let winner = Box::new(winner);
+                    return Err(CommitError::Winner { winner, cause });
+                }
+            };
             Ok(Committed {
                 saved: Saved::FirstLost(winner),
                 entry: Some(entry),

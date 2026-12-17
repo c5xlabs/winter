@@ -582,6 +582,8 @@ struct World {
     failing: &'static [&'static str],
     warning: &'static [&'static str],
     lost: &'static [&'static str],
+    /// The role of the last commit, the only one a cache port may be asked for.
+    role: Cell<Role>,
 }
 
 impl World {
@@ -595,6 +597,7 @@ impl World {
             failing: &[],
             warning: &[],
             lost: &[],
+            role: Cell::new(Role::Hub),
         }
     }
 
@@ -610,12 +613,20 @@ impl World {
             target: "target",
             inherited: Vec::new(),
         };
+        self.role.set(role);
         let edit = Edit {
             role,
             expected: expected.map(version),
             change,
         };
         commit_default(&edit, &env, &self.files, self, self, self, Some(&Untouched))
+    }
+
+    /// Records a cache call, which has to name the edited role's release in the cache home.
+    fn cached(&self, call: &str, home: &Path, release: &Release) {
+        assert_eq!(home, Path::new("/xdg/cache"));
+        assert_eq!((release.role, release.target), (self.role.get(), "target"));
+        note(&self.log, format!("{call} {}", release.version.as_str()));
     }
 
     fn log(&self) -> Vec<String> {
@@ -667,12 +678,12 @@ impl CacheView for World {
     fn versions(&self, _: &Path, _: Role, _: &'static str) -> Result<Vec<Version>, CacheError> {
         panic!("a commit enumerates nothing")
     }
-    fn inspect(&self, _: &Path, release: &Release) -> Result<Entry, CacheError> {
-        note(&self.log, format!("inspect {}", release.version.as_str()));
+    fn inspect(&self, home: &Path, release: &Release) -> Result<Entry, CacheError> {
+        self.cached("inspect", home, release);
         Ok(Entry::Absent)
     }
-    fn hold(&self, _: &Path, release: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
-        note(&self.log, format!("hold {}", release.version.as_str()));
+    fn hold(&self, home: &Path, release: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
+        self.cached("hold", home, release);
         if self.lost.contains(&release.version.as_str()) {
             return Err(CacheError::Missing);
         }
@@ -687,11 +698,11 @@ impl VersionCache for World {
     fn install(
         &self,
         release: &Release,
-        _: &Path,
+        home: &Path,
         _: &dyn ReleaseSource,
     ) -> Result<InstallOutcome, InstallError> {
         let version = release.version.as_str();
-        note(&self.log, format!("install {version}"));
+        self.cached("install", home, release);
         if self.failing.contains(&version) {
             return Err(InstallError::ChecksumMismatch {
                 release: release.clone(),
@@ -952,12 +963,18 @@ fn an_unusable_locked_view_or_a_changed_baseline_is_never_stored() {
         ),
     ];
     for (world, role, expected, is, locked) in cases {
-        for change in [
+        let mut changes = vec![
             Change::Set(version("2.0.0")),
             Change::Upgrade(version("2.0.0")),
             Change::Clear,
-        ] {
+        ];
+        // A first run has no baseline to find stale: a role selected since is a lost run.
+        if !is(&DefaultError::Stale) {
+            changes.push(Change::First(version("2.0.0")));
+        }
+        for change in changes {
             let world = world();
+            let expected = expected.filter(|_| !matches!(change, Change::First(_)));
             let clear = change == Change::Clear;
             let error = refused(world.commit(role, expected, change));
             assert!(
@@ -1032,10 +1049,20 @@ fn a_publication_warning_still_commits_and_a_failed_acquisition_never_locks() {
     assert!(matches!(error, CommitError::Ready(ReadyError::Install(_))));
     assert_eq!(world.log(), events(&["inspect 2.0.0, install 2.0.0"]));
 
-    let mut world = World::hub("3.0.0");
+    let mut world = World::new(None);
+    world.files = world.files.with(DIRECTORY_FILE, selecting("hub", "3.0.0"));
     world.failing = &["3.0.0"];
     let error = refused(world.commit(Role::Hub, None, Change::First(version("2.0.0"))));
-    assert!(matches!(error, CommitError::Ready(ReadyError::Install(_))));
+    let CommitError::Winner {
+        winner,
+        cause: ReadyError::Install(_),
+    } = error
+    else {
+        panic!("{error}");
+    };
+    assert_eq!(winner.version, version("3.0.0"));
+    let file = PathBuf::from(DIRECTORY_FILE);
+    assert_eq!(winner.source, SelectionSource::Directory { file });
     assert_eq!(
         world.log(),
         events(&[
