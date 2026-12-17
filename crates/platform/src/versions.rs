@@ -4,9 +4,11 @@ use std::cmp::Ordering;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::dispatch::entry_dir;
 use crate::{
-    ConfigFiles, DispatchEnv, DispatchError, InstallError, InstallOutcome, Release, ReleaseSource,
-    Role, RoleView, Selection, SelectionSource, SourceError, Version, VersionCache, ViewFiles,
+    ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest, InstallError,
+    InstallOutcome, Release, ReleaseSource, Role, RoleView, Selection, SelectionSource,
+    SourceError, Version, VersionCache, ViewFiles, prepare, resolve,
 };
 
 mod defaults;
@@ -266,6 +268,82 @@ fn acquire(
         return Err(changed());
     }
     Ok(held)
+}
+
+/// A handoff to a cached component whose entry is checked and held.
+///
+/// The entry stays held for as long as `entry` lives, so keep it until the replacement has been
+/// attempted.
+pub struct Prepared {
+    pub request: ExecRequest,
+    pub selection: Selection,
+    pub entry: Box<dyn HeldEntry>,
+}
+
+/// Resolves the version of `req.role` and builds its handoff from a held entry of the cache.
+///
+/// The entry is acquired through [`ensure_ready`] with offline access, so nothing is fetched or
+/// written and `cache` installs nothing. `files` supplies the selection alone: the manifest is
+/// the one `view` read under the guard. `env.cache_home` must be absolute.
+pub fn prepare_dispatch(
+    req: DispatchRequest,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    view: &dyn CacheView,
+    cache: &dyn VersionCache,
+) -> Result<Prepared, DispatchError> {
+    let selection = resolve(req.role, env, files)?;
+    let release = Release {
+        role: selection.role,
+        version: selection.version.clone(),
+        target: env.target,
+    };
+    let entry = ensure_ready(&release, &env.cache_home, view, cache, None)
+        .entry
+        .map_err(|error| unready(error, &selection, env))?;
+    let request = prepare(&selection, req, env, entry.manifest())?;
+    let refused = |cause| DispatchError::Cache {
+        selection: selection.clone(),
+        cause,
+    };
+    let executable = std::path::absolute(&request.executable)
+        .map_err(|error| refused(CacheError::Io(request.executable.clone(), error)))?;
+    if executable != entry.executable() {
+        return Err(refused(CacheError::Changed));
+    }
+    Ok(Prepared {
+        request,
+        selection,
+        entry,
+    })
+}
+
+/// The dispatch failure of an entry that could not be acquired offline.
+fn unready(error: ReadyError, selection: &Selection, env: &DispatchEnv) -> DispatchError {
+    let selection = selection.clone();
+    let dir = entry_dir(
+        &env.cache_home,
+        selection.role,
+        &selection.version,
+        env.target,
+    );
+    let cause = match error {
+        ReadyError::Missing { .. } => return DispatchError::NotCached { selection, dir },
+        ReadyError::Changed { .. } => CacheError::Changed,
+        ReadyError::Cache { cause, .. } => cause,
+        ReadyError::Install(_) => unreachable!("nothing is installed without a source"),
+    };
+    match cause {
+        CacheError::Invalid(EntryFault::Manifest(reason)) => DispatchError::InvalidManifest {
+            selection,
+            file: dir.join("component.toml"),
+            reason,
+        },
+        CacheError::Invalid(EntryFault::Handoff(handoff)) => {
+            DispatchError::IncompatibleHandoff { selection, handoff }
+        }
+        cause => DispatchError::Cache { selection, cause },
+    }
 }
 
 #[derive(Debug)]

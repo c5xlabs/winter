@@ -715,7 +715,11 @@ mod selection {
 
 mod dispatch {
     use super::*;
-    use winter_platform::{HostFiles, ReleaseAccess, dispatch_failure_reply, run_dispatch};
+    use winter_platform::{
+        HostFiles, HostVersionCache, Limits, ReleaseAccess, dispatch_failure_reply,
+        prepare_dispatch, run_dispatch,
+    };
+    use winter_test_harness::{HOST_TARGET, StandIn, write_cached_component};
 
     const CACHE: &str = "/cache/winter/versions";
 
@@ -1002,6 +1006,44 @@ mod dispatch {
         }
 
         assert_eq!(snapshot(root), before);
+    }
+
+    #[test]
+    fn a_prepared_dispatch_holds_the_checked_entry_of_the_host_cache() {
+        let _gate = locking();
+        let tree = tempfile::tempdir().unwrap();
+        let cache_home = fs::canonicalize(tree.path()).unwrap().join("cache");
+        let executable =
+            write_cached_component(&cache_home, "hub", "1.0.0", StandIn::Script("")).unwrap();
+        let entry = executable.parent().unwrap().parent().unwrap();
+        let files = selecting(MemoryFiles::default(), "/work/.winterrc", "hub", "1.0.0");
+        let mut env = env("/work", HOST_TARGET);
+        env.cache_home = cache_home;
+        let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+        let request = DispatchRequest {
+            role: Role::Hub,
+            args: vec![],
+        };
+
+        let prepared = prepare_dispatch(request, &env, &files, &cache, &cache)
+            .ok()
+            .unwrap();
+
+        assert_eq!(prepared.request.executable, executable);
+        assert!(
+            files
+                .reads()
+                .iter()
+                .all(|path| !path.starts_with(&env.cache_home))
+        );
+        let directory = fs::File::open(entry).unwrap();
+        let exclusive = || {
+            // SAFETY: flock takes no pointers, and `directory` is open.
+            unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+        };
+        assert!(!exclusive(), "the entry is not held");
+        drop(prepared);
+        assert!(exclusive(), "the guard outlived the handoff");
     }
 }
 

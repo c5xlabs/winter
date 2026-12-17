@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::process::{ExecRequest, Process};
 use crate::selection::{ConfigFiles, Search, Version, read_table};
+use crate::versions::CacheError;
 
 /// The only handoff version this launcher supports.
 pub(crate) const HANDOFF: u32 = 1;
@@ -108,6 +109,13 @@ pub enum DispatchError {
     },
     #[error("unsupported handoff version {handoff}")]
     IncompatibleHandoff { selection: Selection, handoff: u32 },
+    /// The cached entry cannot be held, or what is held is not what would be run.
+    #[error("{cause}")]
+    Cache {
+        selection: Selection,
+        #[source]
+        cause: CacheError,
+    },
     #[error("cannot replace the process with {}: {source}", executable.display())]
     Replacement {
         selection: Selection,

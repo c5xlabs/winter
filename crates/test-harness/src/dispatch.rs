@@ -23,8 +23,7 @@ pub enum StandIn<'a> {
     /// The program at this path, symlinked in under the stand-in's name. Linking the
     /// `winter-process-fixture` binary gives a stand-in that reports a [`Record`] and, unlike a
     /// shell, leaves the environment as it is. A link is what a refusal case and a legacy
-    /// entrypoint take, and an entry whose program is a system binary such as `/bin/sh`,
-    /// which macOS does not run when copied.
+    /// entrypoint take.
     Link(&'a Path),
     /// The program at this path, copied in as an executable regular file, as a valid cache
     /// entry holds its program. [`write_stub_uv`] refuses it.
@@ -165,6 +164,8 @@ impl Control {
     pub const EXIT: &str = "WINTER_FIXTURE_EXIT";
     /// Program: announce [`Control::HELD`], then wait until this file exists.
     pub const HOLD: &str = "WINTER_FIXTURE_HOLD";
+    /// Program: a file that receives which of descriptors 0, 1, 2 and 7 it started with.
+    pub const STREAMS: &str = "WINTER_FIXTURE_STREAMS";
     /// Component: when set, follow handoff version 1 instead of reporting.
     pub const HANDOFF: &str = "WINTER_FIXTURE_HANDOFF";
     /// `uv`: a file that receives its [`Record`].

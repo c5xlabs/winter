@@ -24,19 +24,19 @@ Read [Dispatch ownership](./structure.md#dispatch-ownership) first. Each row nam
 change. A rule that changes what a fixture tree must contain also touches the harness fixture that writes the tree. The
 tests that pin each owner, and the focused run of each, are in [Dispatch tests](../standards/testing.md#dispatch-tests).
 
-| Change                                     | Touch                                                                                                       |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
-| A token's route                            | `cli.rs::select_route` and the `SURFACE` help text; `dispatch.rs::Role` for a component-group token         |
-| A legacy command name                      | `LEGACY_COMMANDS` with its length and `SURFACE` in `cli.rs`, and the name list of its `classification` test |
-| Which file selects a version               | `selection.rs::Search`, `dispatch.rs::resolve` and `SelectionSource`                                        |
-| What a cached release must declare         | `dispatch.rs::validate` and `prepare`, and `write_cached_component` in the harness                          |
-| Legacy target or source selection          | `legacy.rs::select`, through `LegacyFiles` only                                                             |
-| Venv freshness or the lease                | `legacy/venv.rs`                                                                                            |
-| How the synchronizer runs or is cancelled  | `legacy/uv.rs`                                                                                              |
-| A host input a route reads                 | The route's function in `main.rs` and the field of `DispatchEnv` or `LegacyEnv` that carries it             |
-| Offline controls or which routes read them | `cli.rs::classify_with` for the leading flag, `capture.rs::release_access`, and its call in `main.rs`       |
-| A failure                                  | The variant of the module's error enum, and its arm and exit code in the `cli.rs` or `capture.rs` renderer  |
-| What the replacement receives              | The builder of that route's `ExecRequest`, and `UnixProcess` when the replacement itself changes            |
+| Change                                     | Touch                                                                                                                                                          |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A token's route                            | `cli.rs::select_route` and the `SURFACE` help text; `dispatch.rs::Role` for a component-group token                                                            |
+| A legacy command name                      | `LEGACY_COMMANDS` with its length and `SURFACE` in `cli.rs`, and the name list of its `classification` test                                                    |
+| Which file selects a version               | `selection.rs::Search`, `dispatch.rs::resolve` and `SelectionSource`                                                                                           |
+| What a cached release must declare         | `dispatch.rs::validate` and `prepare`, the shared entry check of `install/cache/view.rs` for what must be on disk, and `write_cached_component` in the harness |
+| Legacy target or source selection          | `legacy.rs::select`, through `LegacyFiles` only                                                                                                                |
+| Venv freshness or the lease                | `legacy/venv.rs`                                                                                                                                               |
+| How the synchronizer runs or is cancelled  | `legacy/uv.rs`                                                                                                                                                 |
+| A host input a route reads                 | The route's function in `main.rs` and the field of `DispatchEnv` or `LegacyEnv` that carries it                                                                |
+| Offline controls or which routes read them | `cli.rs::classify_with` for the leading flag, `capture.rs::release_access`, and its call in `main.rs`                                                          |
+| A failure                                  | The variant of the module's error enum, and its arm and exit code in the `cli.rs` or `capture.rs` renderer                                                     |
+| What the replacement receives              | The builder of that route's `ExecRequest`, and `UnixProcess` when the replacement itself changes                                                               |
 
 ## Changing installation
 

@@ -23,7 +23,9 @@
 //! As `winter`, `winter-workspace`, `winter-hub` or `winter-runner` it writes one `Record` of
 //! its arguments, working directory, environment, open descriptors and synchronized source to
 //! stdout, or to `REPORT`'s file; then copies stdin to stdout (`ECHO`), writes `STDERR`'s
-//! bytes, announces itself and waits for `HOLD`'s file, and exits with `EXIT`'s code.
+//! bytes, announces itself and waits for `HOLD`'s file, and exits with `EXIT`'s code. With
+//! `STREAMS` set, it first writes to that file which of descriptors 0, 1, 2 and 7 it was started
+//! with.
 //!
 //! With `HANDOFF` set it is instead a handoff version 1 component. It reads
 //! `WINTER_INVOKED_AS` once and removes it, and uses it, or its own name when unset or empty,
@@ -50,7 +52,10 @@ use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
-use winter_platform::{ExecRequest, Process, UnixProcess, terminate_by_signal};
+use winter_platform::{
+    ExecRequest, Process, UnixProcess, note_closed_standard_streams, standard_stream_was_closed,
+    terminate_by_signal,
+};
 use winter_test_harness::{Control, Descriptor, Record};
 
 const USAGE: u8 = 64;
@@ -64,6 +69,35 @@ const LIFETIME: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(5);
 /// Descriptors above this are not probed.
 const DESCRIPTOR_LIMIT: RawFd = 1024;
+
+/// Runs at load, before the Rust runtime reopens a closed standard stream.
+// SAFETY: both sections hold C function pointers the loader calls before `main`, and this one
+// only queries descriptor flags and sets an atomic.
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(
+    target_vendor = "apple",
+    unsafe(link_section = "__DATA,__mod_init_func")
+)]
+static NOTE_CLOSED_STREAMS: extern "C" fn() = note_closed_standard_streams;
+
+/// Writes to `file` whether each of descriptors 0, 1, 2 and 7 was open when this process
+/// started, as ` 0=open 1=closed …`.
+fn streams(file: &Path) -> io::Result<()> {
+    // SAFETY: querying descriptor flags takes no pointers and fails only when closed. It runs
+    // before this process opens anything.
+    let seventh = unsafe { libc::fcntl(7, libc::F_GETFD) } != -1;
+    let states: String = [0, 1, 2, 7]
+        .map(|number| {
+            let open = match number {
+                7 => seventh,
+                standard => !standard_stream_was_closed(standard),
+            };
+            format!(" {number}={}", if open { "open" } else { "closed" })
+        })
+        .concat();
+    fs::write(file, states)
+}
 
 /// The name this process was started under.
 fn started_as() -> Option<String> {
@@ -146,6 +180,9 @@ fn expire() {
 
 /// The recording stand-in.
 fn program() -> io::Result<u8> {
+    if let Some(file) = set(Control::STREAMS) {
+        streams(Path::new(&file))?;
+    }
     let record = record()?;
     expire();
     match set(Control::REPORT) {
