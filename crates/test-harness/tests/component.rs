@@ -17,6 +17,8 @@ use winter_platform::{
 mod cache_view;
 #[path = "component/release_source.rs"]
 mod release_source;
+#[path = "component/retirement.rs"]
+mod retirement;
 #[path = "component/versions.rs"]
 mod versions;
 

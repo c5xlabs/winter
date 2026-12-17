@@ -48,6 +48,7 @@ tests that pin each owner are in [Dispatch tests](../standards/testing.md#dispat
 | A role's executable or official release repository         | `install/github.rs::role_entry`, the one role table                                                                                                                                                                                                                               |
 | An asset, checksum or release lookup URL                   | `install/github.rs`, and `FixtureReleaseSource` in the harness, which serves the same paths and the release collection, `/repos/{owner}/{repo}/releases`                                                                                                                          |
 | How a fetched release becomes a cache entry                | `install/cache.rs::HostVersionCache`: the lock, staging, extraction and the publishing rename                                                                                                                                                                                     |
+| How an entry is retired or abandoned removal staging swept | `install/cache.rs::HostVersionCache` and its retirement adapter; preserve the target lock, entry-directory lock and rename commit boundary                                                                                                                                        |
 | What an archive must declare                               | `install/cache.rs` (`admit`, `confine`, `write_manifest`), `dispatch.rs::validate` when dispatch reads it too, and `build_fixture_archive` in the harness                                                                                                                         |
 | A size, time or memory bound                               | A field of `install.rs::Limits` and its `DEFAULT`                                                                                                                                                                                                                                 |
 | Which request a fork rehearses, and the variable naming it | `install.rs::ReleaseFork::for_request`, `repo_variable` and `cache_home` (the rehearsal's own cache home), and `rehearsal_reply` in `cli.rs`; the harness spells the variable in `online.rs::release_repo` and the component suite's `fork`                                       |
@@ -55,9 +56,10 @@ tests that pin each owner are in [Dispatch tests](../standards/testing.md#dispat
 | A host input install reads                                 | `main.rs::install`, and the readers of the `host.environment` snapshot: `install/github.rs::Inputs::from_snapshot` and `ReleaseFork::for_request`; a new effect is [Adding an effect](#adding-an-effect). A variable a test sets is an `OnlineInput` in the harness's `online.rs` |
 
 The install adapter's write of a cached release is decided under `decision:component-install/cache-write-boundary`: it
-belongs to `install/cache.rs::HostVersionCache`, the only writer of a cached release. A change to what it writes, where,
-or how it publishes touches that file and the [Install write boundary](./structure.md#write-boundaries). It reuses
-`dispatch.rs::validate` and `selection.rs::read_table` for the manifest and never copies them.
+belongs to `install/cache.rs::HostVersionCache`, the owner of cached release publication and retirement. A change to
+what it writes, where, or how it publishes touches that file and the
+[Install write boundary](./structure.md#write-boundaries). It reuses `dispatch.rs::validate` and
+`selection.rs::read_table` for the manifest and never copies them.
 
 ## Adding an effect
 

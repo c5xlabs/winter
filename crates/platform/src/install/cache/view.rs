@@ -350,7 +350,7 @@ fn locate(home: &Path, names: &[&str]) -> Result<Located, CacheError> {
     let io = |path: &Path, error| CacheError::Io(path.to_owned(), error);
     let mut path = home.to_owned();
     let home_name = c_name(home.as_os_str()).map_err(|error| io(home, error))?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
     // SAFETY: `home_name` is a valid C string.
     let fd = unsafe { libc::open(home_name.as_ptr(), flags) };
     let mut dir = if fd >= 0 {
@@ -649,3 +649,6 @@ mod tests {
         ));
     }
 }
+
+mod retirement;
+pub(super) use retirement::installer_sweep;

@@ -96,6 +96,7 @@ enum Judgement {
 /// Where one release lives and what it is called there.
 struct Place<'r> {
     release: &'r Release,
+    home: PathBuf,
     /// The version directory.
     root: PathBuf,
     entry: PathBuf,
@@ -112,6 +113,7 @@ impl<'r> Place<'r> {
         let lock = root.join(format!("{}.lock", release.target));
         Self {
             release,
+            home: cache_home.to_owned(),
             root,
             entry,
             lock,
@@ -163,10 +165,10 @@ impl VersionCache for HostVersionCache<'_> {
         let lock = self.take_lock(&place)?;
         let fetched = match self.judge(&place) {
             Ok(Judgement::Present) => {
-                sweep(&place).ok();
+                sweep(&place, &lock.0).ok();
                 Ok(InstallOutcome::AlreadyPresent)
             }
-            Ok(Judgement::Absent) => self.fetch(&place, source, sum),
+            Ok(Judgement::Absent) => self.fetch(&place, source, sum, &lock.0),
             Err(error) => Err(error),
         };
         drop(lock);
@@ -252,8 +254,9 @@ impl HostVersionCache<'_> {
         place: &Place,
         source: &dyn ReleaseSource,
         sum: [u8; 32],
+        lock: &File,
     ) -> Result<InstallOutcome, InstallError> {
-        sweep(place).map_err(|(path, error)| place.cache_error(&path, error))?;
+        sweep(place, lock).map_err(|(path, error)| place.cache_error(&path, error))?;
         let staging = place.staging();
         fs::create_dir(&staging).map_err(|error| place.cache_error(&staging, error))?;
         let published = self.stage_and_publish(place, source, sum, &staging);
@@ -550,42 +553,27 @@ fn try_flock(file: &File) -> io::Result<bool> {
 /// Clears dead staging when the lock file is there and free at once. It never creates the lock
 /// file and never fails the install.
 fn sweep_if_free(place: &Place) {
-    let Ok(file) = OpenOptions::new().read(true).open(&place.lock) else {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&place.lock)
+    else {
         return;
     };
     if matches!(try_flock(&file), Ok(true)) {
-        sweep(place).ok();
+        sweep(place, &file).ok();
     }
 }
 
-/// Removes every `.staging-<target>-<pid>` directory of the release. Only a lock holder creates
-/// one, so any found is dead.
-fn sweep(place: &Place) -> Result<(), (PathBuf, io::Error)> {
-    let prefix = place.staging_prefix();
-    let items = match fs::read_dir(&place.root) {
-        Ok(items) => items,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err((place.root.clone(), error)),
-    };
-    for item in items {
-        let item = item.map_err(|error| (place.root.clone(), error))?;
-        let name = item.file_name();
-        let is_staging = name
-            .as_bytes()
-            .strip_prefix(prefix.as_bytes())
-            .is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit));
-        if !is_staging {
-            continue;
+fn sweep(place: &Place, lock: &File) -> Result<(), (PathBuf, io::Error)> {
+    match view::installer_sweep(&place.home, place.release, lock) {
+        Ok(())
+        | Err(crate::versions::CacheError::Invalid(crate::versions::EntryFault::UnsafePath(_))) => {
+            Ok(())
         }
-        let path = item.path();
-        let removed = match item.file_type() {
-            Ok(kind) if kind.is_dir() => fs::remove_dir_all(&path),
-            Ok(_) => fs::remove_file(&path),
-            Err(error) => Err(error),
-        };
-        removed.map_err(|error| (path, error))?;
+        Err(crate::versions::CacheError::Io(path, error)) => Err((path, error)),
+        Err(error) => Err((place.root.clone(), io::Error::other(error.to_string()))),
     }
-    Ok(())
 }
 
 /// Writes what a source streams, hashing it and refusing more than `limit` bytes.
@@ -919,6 +907,22 @@ mod tests {
             bytes: archive(),
             calls: RefCell::new(0),
         }
+    }
+
+    #[test]
+    fn install_keeps_existing_linked_home_compatibility_without_sweeping_it() {
+        use std::os::unix::fs::symlink;
+        let _gate = leasing();
+        let tree = tempfile::tempdir().unwrap();
+        let real = tree.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let linked = tree.path().join("linked");
+        symlink(&real, &linked).unwrap();
+        let staging = versions_dir(&real).join(format!(".staging-{TARGET}-7"));
+        fs::create_dir_all(&staging).unwrap();
+        let result = install(&linked, &Failing::default(), &source()).unwrap();
+        assert!(matches!(result, InstallOutcome::Fetched { .. }));
+        assert!(staging.exists());
     }
 
     #[test]

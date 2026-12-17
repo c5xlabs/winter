@@ -26,20 +26,22 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   committed warning from a rejected write. It also owns `resolve_wanted`, the exact version a request names, and
   `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it, and
   `commit_default`, which saves or removes a user default, locking in the order entry `SH` → `config.toml.lock` `EX`. No
-  command route uses these yet. The catalog, cache observation and retirement ports have no host adapters yet. User
-  defaults has one: the private child `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock,
-  the reread, the key edit and the publishing rename, and a private commit seam for the file sync, the rename and the
-  parent sync. `selection.rs` judges what it reads and writes.
+  command route uses these yet. The catalog port has no host adapter yet. User defaults has one: the private child
+  `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock, the reread, the key edit and the
+  publishing rename, and a private commit seam for the file sync, the rename and the parent sync. `selection.rs` judges
+  what it reads and writes.
 - `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
   version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement, the lock,
   the staging sweep, the download, the extraction, the manifest rewrite and the publishing rename, and a private
   durability seam for the staged sync, the rename and the parent sync. Its child `install/cache/view.rs` implements
   `CacheView` on the same adapter: enumeration, inspection and a shared-locked hold, read by directory descriptor
-  without following links or creating anything. The release source's host adapter is
-  `install/github.rs::GitHubReleases`: HTTPS fetching from release hosts, the role table, redirects, proxy and the
-  release lookup. It is the only code that names `ureq`, `rustls` or `rustls-native-certs`. `install.rs::OfflineSource`
-  is the source of an offline install: it refuses every request with `SourceError::Offline` before any connection.
+  without following links or creating anything. Its retirement adapter owns exclusive removal guards, detachment and
+  cleanup of retired entries; it coordinates with installation through the target lock and with cache holds through the
+  entry-directory lock. The release source's host adapter is `install/github.rs::GitHubReleases`: HTTPS fetching from
+  release hosts, the role table, redirects, proxy and the release lookup. It is the only code that names `ureq`,
+  `rustls` or `rustls-native-certs`. `install.rs::OfflineSource` is the source of an offline install: it refuses every
+  request with `SourceError::Offline` before any connection.
 - `process.rs` also owns ending the launcher by a signal and the record of the standard streams closed at entry, which a
   replacement closes again. `main.rs` takes that record from a load-time initializer, before the Rust runtime reopens
   them, and fails its own writes to them.
@@ -126,11 +128,14 @@ snapshot.
     the selected source's `uv.lock`, uv's cache, and any managed Python installation or build environment it needs.
   - `bootstrap.rs` creates an empty `.winter/config.toml` and its directory under the working directory, for `init` only
     and only when absent.
-- **Install.** `HostVersionCache` alone writes a cached release, and only under the cache home it is given. A release is
-  fetched under `<target>.lock`, which stays, into a `.staging-<target>-<pid>` directory that only a lock holder creates
-  and that the next lock holder removes. The one rename of the staged entry publishes it, and an entry judged anything
-  but absent is never rewritten or removed. The adapter reads an existing entry only through `ConfigFiles`, as dispatch
-  does, and never runs a component.
+- **Install and retirement.** `HostVersionCache` alone writes or retires a cached release, and only under the cache home
+  it is given. A release is fetched under `<target>.lock`, which stays, into a `.staging-<target>-<pid>` directory that
+  only a lock holder creates and that a later lock holder can sweep when the parent and lock are safely pinned. The one
+  rename of the staged entry publishes it, and an entry judged anything but absent is never rewritten or removed by
+  install. Retirement detaches an entry by rename under the exclusive entry-directory lock, and retains the target lock
+  through cleanup; a post-rename sync failure is a committed warning, not a rejected removal. Install also sweeps
+  matching abandoned removal staging under the target lock, without following links outside the staging tree. The
+  adapter never runs a component.
 - **User defaults.** `HostUserDefaults` alone writes a user default, and only at and below the `winter/` directory of
   the config home it is given. It creates that directory and, when absent, the config home and every missing directory
   above it. Inside it, `config.toml.lock` stays and is never truncated, a `.config.toml.tmp-<pid>` file is written only
