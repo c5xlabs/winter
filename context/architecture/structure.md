@@ -32,16 +32,17 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   what it reads and writes.
 - `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
-  version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement, the lock,
-  the staging sweep, the download, the extraction, the manifest rewrite and the publishing rename, and a private
-  durability seam for the staged sync, the rename and the parent sync. Its child `install/cache/view.rs` implements
-  `CacheView` on the same adapter: enumeration, inspection and a shared-locked hold, read by directory descriptor
-  without following links or creating anything. Its retirement adapter owns exclusive removal guards, detachment and
-  cleanup of retired entries; it coordinates with installation through the target lock and with cache holds through the
-  entry-directory lock. The release source's host adapter is `install/github.rs::GitHubReleases`: HTTPS fetching from
-  release hosts, the role table, redirects, proxy and the release lookup. It is the only code that names `ureq`,
-  `rustls` or `rustls-native-certs`. `install.rs::OfflineSource` is the source of an offline install: it refuses every
-  request with `SourceError::Offline` before any connection.
+  version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement (the shared
+  entry check of `install/cache/view.rs`, applied to an existing entry and to the staged one before it is published),
+  the lock, the staging sweep, the download, the extraction, the manifest rewrite and the publishing rename, and a
+  private durability seam for the staged sync, the rename and the parent sync. Its child `install/cache/view.rs`
+  implements `CacheView` on the same adapter: enumeration, inspection and a shared-locked hold, read by directory
+  descriptor without following links or creating anything. Its retirement adapter owns exclusive removal guards,
+  detachment and cleanup of retired entries; it coordinates with installation through the target lock and with cache
+  holds through the entry-directory lock. The release source's host adapter is `install/github.rs::GitHubReleases`:
+  HTTPS fetching from release hosts, the role table, redirects, proxy and the release lookup. It is the only code that
+  names `ureq`, `rustls` or `rustls-native-certs`. `install.rs::OfflineSource` is the source of an offline install: it
+  refuses every request with `SourceError::Offline` before any connection.
 - `process.rs` also owns ending the launcher by a signal and the record of the standard streams closed at entry, which a
   replacement closes again. `main.rs` takes that record from a load-time initializer, before the Rust runtime reopens
   them, and fails its own writes to them.

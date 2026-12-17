@@ -73,17 +73,7 @@ impl CacheView for HostVersionCache<'_> {
     }
 
     fn inspect(&self, home: &Path, release: &Release) -> Result<Entry, CacheError> {
-        validate_target(home, release.target)?;
-        let path = entry_dir(home, release.role, &release.version, release.target);
-        let dir = match locate(home, &entry_names(release))? {
-            Located::Absent => return Ok(Entry::Absent),
-            Located::Unsafe(path) => return Ok(Entry::Invalid(EntryFault::UnsafePath(path))),
-            Located::Dir(dir) => dir,
-        };
-        Ok(match check(&dir, &path, release)? {
-            Ok(checked) => Entry::Ready(path.join(checked.executable)),
-            Err(fault) => Entry::Invalid(fault),
-        })
+        self.inspect_entry(home, release, &|| {})
     }
 
     fn hold(&self, home: &Path, release: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
@@ -92,6 +82,27 @@ impl CacheView for HostVersionCache<'_> {
 }
 
 impl HostVersionCache<'_> {
+    /// Inspects the entry; `opened` runs between opening the directory and checking it.
+    pub(super) fn inspect_entry(
+        &self,
+        home: &Path,
+        release: &Release,
+        opened: &dyn Fn(),
+    ) -> Result<Entry, CacheError> {
+        validate_target(home, release.target)?;
+        let path = entry_dir(home, release.role, &release.version, release.target);
+        let dir = match locate(home, &entry_names(release))? {
+            Located::Absent => return Ok(Entry::Absent),
+            Located::Unsafe(path) => return Ok(Entry::Invalid(EntryFault::UnsafePath(path))),
+            Located::Dir(dir) => dir,
+        };
+        opened();
+        Ok(match check(&dir, &path, release)? {
+            Ok(checked) => Entry::Ready(path.join(checked.executable)),
+            Err(fault) => Entry::Invalid(fault),
+        })
+    }
+
     /// Holds the entry; `opened` runs between opening the directory and locking it.
     fn hold_entry(
         &self,
@@ -137,6 +148,16 @@ impl HostVersionCache<'_> {
             _guard: dir,
         })
     }
+}
+
+/// The shared entry check of a tree not yet published, against the release it is to become.
+pub(super) fn check_staged(
+    staged: &Path,
+    release: &Release,
+) -> Result<Result<(), EntryFault>, CacheError> {
+    let dir = open_at(libc::AT_FDCWD, staged.as_os_str(), DIR_FLAGS)
+        .map_err(|error| CacheError::Io(staged.to_owned(), error))?;
+    Ok(check(&dir, staged, release)?.map(|_| ()))
 }
 
 fn validate_target(home: &Path, target: &str) -> Result<(), CacheError> {

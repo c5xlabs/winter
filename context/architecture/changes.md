@@ -47,9 +47,9 @@ tests that pin each owner are in [Dispatch tests](../standards/testing.md#dispat
 | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A role's executable or official release repository         | `install/github.rs::role_entry`, the one role table                                                                                                                                                                                                                               |
 | An asset, checksum or release lookup URL                   | `install/github.rs`, and `FixtureReleaseSource` in the harness, which serves the same paths and the release collection, `/repos/{owner}/{repo}/releases`                                                                                                                          |
-| How a fetched release becomes a cache entry                | `install/cache.rs::HostVersionCache`: the lock, staging, extraction and the publishing rename                                                                                                                                                                                     |
+| How a fetched release becomes a cache entry                | `install/cache.rs::HostVersionCache`: the lock, staging, extraction and the publishing rename; `install/cache/view.rs`'s shared entry check, which the staged entry passes before that rename and an existing entry is judged by                                                  |
 | How an entry is retired or abandoned removal staging swept | `install/cache.rs::HostVersionCache` and its retirement adapter; preserve the target lock, entry-directory lock and rename commit boundary                                                                                                                                        |
-| What an archive must declare                               | `install/cache.rs` (`admit`, `confine`, `write_manifest`), `dispatch.rs::validate` when dispatch reads it too, and `build_fixture_archive` in the harness                                                                                                                         |
+| What an archive must declare                               | `install/cache.rs` (`admit`, `confine`, `write_manifest`), the shared entry check of `install/cache/view.rs`, `dispatch.rs::validate` when dispatch reads it too, and `build_fixture_archive` in the harness                                                                      |
 | A size, time or memory bound                               | A field of `install.rs::Limits` and its `DEFAULT`                                                                                                                                                                                                                                 |
 | Which request a fork rehearses, and the variable naming it | `install.rs::ReleaseFork::for_request`, `repo_variable` and `cache_home` (the rehearsal's own cache home), and `rehearsal_reply` in `cli.rs`; the harness spells the variable in `online.rs::release_repo` and the component suite's `fork`                                       |
 | Release access offline, or its retry hint                  | `main.rs::install` choosing `OfflineSource` over `Host.releases`; `SourceError::Offline` and `install_hint` in `cli.rs`                                                                                                                                                           |
@@ -58,8 +58,9 @@ tests that pin each owner are in [Dispatch tests](../standards/testing.md#dispat
 The install adapter's write of a cached release is decided under `decision:component-install/cache-write-boundary`: it
 belongs to `install/cache.rs::HostVersionCache`, the owner of cached release publication and retirement. A change to
 what it writes, where, or how it publishes touches that file and the
-[Install write boundary](./structure.md#write-boundaries). It reuses `dispatch.rs::validate` and
-`selection.rs::read_table` for the manifest and never copies them.
+[Install write boundary](./structure.md#write-boundaries). It judges an entry through `install/cache/view.rs`'s shared
+entry check, which reuses `dispatch.rs::validate` and `selection.rs::read_table` for the manifest, and never copies
+them.
 
 ## Adding an effect
 

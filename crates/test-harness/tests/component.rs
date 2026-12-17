@@ -1586,16 +1586,18 @@ mod version_cache {
         "https://example.invalid/fork-owner/fork-repo/releases/download/v1.2.3/a.tar.xz";
 
     /// Serves one archive and records its calls.
-    struct Double {
+    struct Double<'a> {
         bytes: Vec<u8>,
         sum: [u8; 32],
         url: String,
         unknown: bool,
         size_fault: bool,
         calls: RefCell<Vec<&'static str>>,
+        /// Runs during the checksum request, between the two judgements of an install.
+        on_checksum: Option<Box<dyn Fn() + 'a>>,
     }
 
-    impl Double {
+    impl Double<'_> {
         fn of(archive: &FixtureArchive) -> Self {
             Self::serving(archive.archive.clone())
         }
@@ -1608,6 +1610,7 @@ mod version_cache {
                 unknown: false,
                 size_fault: false,
                 calls: RefCell::default(),
+                on_checksum: None,
             }
         }
 
@@ -1616,9 +1619,12 @@ mod version_cache {
         }
     }
 
-    impl ReleaseSource for Double {
+    impl ReleaseSource for Double<'_> {
         fn checksum(&self, _: &Release) -> Result<[u8; 32], SourceError> {
             self.calls.borrow_mut().push("checksum");
+            if let Some(plant) = &self.on_checksum {
+                plant();
+            }
             if self.unknown {
                 return Err(SourceError::UnknownVersion {
                     repository: "fork-owner/fork-repo".to_owned(),
@@ -1881,72 +1887,138 @@ mod version_cache {
         assert!(matches!(outcome, InstallOutcome::AlreadyPresent));
         assert!(source.calls().is_empty());
         assert_eq!(snapshot(&tree.cache), before);
+    }
 
-        // The same release reached through a symbolic link.
-        let linked = Tree::new();
-        let real = Tree::new();
-        write_cached_component(&real.cache, "hub", "1.2.3", StandIn::Script("")).unwrap();
-        fs::create_dir_all(linked.version_dir("hub", "1.2.3")).unwrap();
-        symlink(real.entry(), linked.entry()).unwrap();
-        let outcome = linked.install(Limits::DEFAULT, &hub(), &source).unwrap();
-        assert!(matches!(outcome, InstallOutcome::AlreadyPresent));
-        assert!(source.calls().is_empty());
+    /// An entry the check refuses, by what is wrong with it.
+    const REFUSED: [&str; 10] = [
+        "no manifest",
+        "invalid manifest",
+        "non-directory",
+        "newer handoff",
+        "missing executable",
+        "linked entry",
+        "linked role directory",
+        "linked manifest",
+        "linked executable",
+        "dangling entry link",
+    ];
+
+    /// Puts the hub entry named by `case` into `tree`, with what its links name under `aside`.
+    fn plant_refused(tree: &Tree, aside: &Tree, case: &str) {
+        let entry = tree.entry();
+        let write_valid = |tree: &Tree| {
+            write_cached_component(&tree.cache, "hub", "1.2.3", StandIn::Script("")).unwrap()
+        };
+        let link_aside = |path: PathBuf| {
+            let moved = aside.cache.join("moved");
+            fs::rename(&path, &moved).unwrap();
+            symlink(moved, path).unwrap();
+        };
+        match case {
+            "no manifest" => fs::create_dir_all(entry.join("bin")).unwrap(),
+            "invalid manifest" => {
+                fs::create_dir_all(&entry).unwrap();
+                fs::write(entry.join("component.toml"), "role = [").unwrap();
+            }
+            "non-directory" => {
+                fs::create_dir_all(entry.parent().unwrap()).unwrap();
+                fs::write(&entry, "a file").unwrap();
+            }
+            "newer handoff" => {
+                write_valid(tree);
+                let manifest = entry.join("component.toml");
+                let text = fs::read_to_string(&manifest).unwrap();
+                fs::write(manifest, text.replace("handoff = 1", "handoff = 2")).unwrap();
+            }
+            "missing executable" => {
+                fs::remove_file(write_valid(tree)).unwrap();
+            }
+            "linked entry" => {
+                write_valid(tree);
+                link_aside(entry);
+            }
+            "linked role directory" => {
+                write_valid(tree);
+                link_aside(tree.versions().join("hub"));
+            }
+            "linked manifest" => {
+                write_valid(tree);
+                link_aside(entry.join("component.toml"));
+            }
+            "linked executable" => link_aside(write_valid(tree)),
+            "dangling entry link" => {
+                fs::create_dir_all(entry.parent().unwrap()).unwrap();
+                symlink(aside.entry(), entry).unwrap();
+            }
+            other => panic!("unknown case {other}"),
+        }
+    }
+
+    fn assert_refused(tree: &Tree, case: &str, error: &InstallError) {
+        let entry = tree.entry();
+        match (case, error) {
+            (
+                "newer handoff",
+                InstallError::NeedsNewerWinter {
+                    entry: named,
+                    declared: 2,
+                    ..
+                },
+            ) => assert_eq!(named.as_deref(), Some(entry.as_path())),
+            ("newer handoff", other) => panic!("{other:?}"),
+            (_, InstallError::InvalidEntry { dir, .. }) => assert_eq!(*dir, entry),
+            (_, other) => panic!("{case}: {other:?}"),
+        }
+        assert!(error.to_string().contains(entry.to_str().unwrap()));
     }
 
     #[test]
-    fn an_existing_entry_dispatch_would_refuse_fails_naming_it_and_is_left_alone() {
+    fn an_existing_entry_the_check_refuses_fails_naming_it_and_is_left_alone() {
         let _gate = locking();
-        let manifest = |handoff: &str| {
-            format!(
-                "role = \"hub\"\nversion = \"1.2.3\"\ntarget = \"{HOST_TARGET}\"\n\
-                 handoff = {handoff}\nexecutable = \"winter-hub\"\n"
-            )
-        };
-        for case in [
-            "no manifest",
-            "invalid manifest",
-            "non-directory",
-            "newer handoff",
-        ] {
+        for case in REFUSED {
             let tree = Tree::new();
+            let aside = Tree::new();
             tree.seed_others();
-            let entry = tree.entry();
-            match case {
-                "no manifest" => fs::create_dir_all(entry.join("bin")).unwrap(),
-                "invalid manifest" => {
-                    fs::create_dir_all(&entry).unwrap();
-                    fs::write(entry.join("component.toml"), "role = [").unwrap();
-                }
-                "non-directory" => {
-                    fs::create_dir_all(entry.parent().unwrap()).unwrap();
-                    fs::write(&entry, "a file").unwrap();
-                }
-                _ => {
-                    fs::create_dir_all(&entry).unwrap();
-                    fs::write(entry.join("component.toml"), manifest("2")).unwrap();
-                }
-            }
-            let before = snapshot(&tree.cache);
+            // The other hub release goes aside with the role directory in one case.
+            plant_refused(&tree, &aside, case);
+            let before = (snapshot(&tree.cache), snapshot(&aside.cache));
             let source = Double::of(&archive(ArchiveVariant::Valid));
             let error = tree.install(Limits::DEFAULT, &hub(), &source).unwrap_err();
-            match (case, &error) {
-                (
-                    "newer handoff",
-                    InstallError::NeedsNewerWinter {
-                        entry: named,
-                        declared: 2,
-                        ..
-                    },
-                ) => {
-                    assert_eq!(named.as_deref(), Some(entry.as_path()));
-                }
-                ("newer handoff", other) => panic!("{other:?}"),
-                (_, InstallError::InvalidEntry { dir, .. }) => assert_eq!(*dir, entry),
-                (_, other) => panic!("{case}: {other:?}"),
-            }
-            assert!(error.to_string().contains(entry.to_str().unwrap()));
+            assert_refused(&tree, case, &error);
             assert!(source.calls().is_empty(), "{case}");
-            assert_eq!(snapshot(&tree.cache), before, "{case}");
+            assert_eq!(
+                (snapshot(&tree.cache), snapshot(&aside.cache)),
+                before,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_that_turns_up_before_the_lock_is_judged_the_same_way() {
+        let _gate = locking();
+        for case in REFUSED {
+            let tree = Tree::new();
+            let aside = Tree::new();
+            let planted = RefCell::new(None);
+            let mut source = Double::of(&archive(ArchiveVariant::Valid));
+            source.on_checksum = Some(Box::new(|| {
+                plant_refused(&tree, &aside, case);
+                *planted.borrow_mut() = Some((snapshot(&tree.cache), snapshot(&aside.cache)));
+            }));
+            let error = tree.install(Limits::DEFAULT, &hub(), &source).unwrap_err();
+            assert_refused(&tree, case, &error);
+            assert_eq!(source.calls(), ["checksum"], "{case}");
+            let (mut after, mut after_aside) = (snapshot(&tree.cache), snapshot(&aside.cache));
+            // The lock is the one thing the install adds. A linked directory above it takes
+            // the lock along.
+            let lock = if case == "linked role directory" {
+                after_aside.remove(&aside.cache.join(format!("moved/1.2.3/{HOST_TARGET}.lock")))
+            } else {
+                after.remove(&tree.lock())
+            };
+            assert!(lock.is_some(), "{case}");
+            assert_eq!(Some((after, after_aside)), planted.take(), "{case}");
         }
     }
 

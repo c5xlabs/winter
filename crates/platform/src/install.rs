@@ -263,7 +263,7 @@ pub enum InstallError {
         declared: u32,
         supported: u32,
     },
-    /// An entry that is there and that dispatch would refuse.
+    /// An entry that is there and fails the shared entry check.
     #[error("cache entry {} is invalid ({reason}); remove it to fetch it again", dir.display())]
     InvalidEntry {
         release: Release,
