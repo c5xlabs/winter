@@ -1,0 +1,223 @@
+//! One observation of the official release collection. Only archive metadata survives a page.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer};
+use ureq::http::{HeaderValue, Uri};
+
+use super::{GitHubReleases, has_plain_authority, read_failure, role_entry};
+use crate::{CatalogError, CatalogFault, Published, ReleaseCatalog, Role, Version, sort_published};
+
+const PAGE_BYTES: u64 = 8 * 1024 * 1024;
+const PAGE_SIZE: usize = 100;
+const MAX_PAGES: u32 = 100;
+
+#[derive(Deserialize)]
+struct Row {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<Object<Asset>>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    state: String,
+}
+
+/// Serde structs also accept positional sequences. GitHub requires named fields.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Named<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Named<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a GitHub JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        decoder.deserialize_map(Named(std::marker::PhantomData))
+    }
+}
+
+impl ReleaseCatalog for GitHubReleases {
+    fn releases(&self, role: Role, target: &'static str) -> Result<Vec<Published>, CatalogError> {
+        let entry = role_entry(role);
+        let repository = entry.repository;
+        let archive = format!("{}-{target}.tar.xz", entry.executable);
+        let mut found = BTreeMap::new();
+        for page in 1..=MAX_PAGES {
+            let more = self
+                .catalog_page(repository, page, &archive, &mut found)
+                .map_err(|cause| CatalogError {
+                    repository,
+                    page,
+                    cause,
+                })?;
+            if !more {
+                break;
+            }
+        }
+        let mut releases: Vec<_> = found.into_values().collect();
+        sort_published(&mut releases);
+        Ok(releases)
+    }
+}
+
+impl GitHubReleases {
+    fn catalog_page(
+        &self,
+        repository: &str,
+        page: u32,
+        archive: &str,
+        found: &mut BTreeMap<String, Published>,
+    ) -> Result<bool, CatalogFault> {
+        let (_, api) = self.check_inputs().map_err(CatalogFault::Source)?;
+        let url = format!(
+            "{}/repos/{repository}/releases?per_page={PAGE_SIZE}&page={page}",
+            api.url
+        );
+        let response = self.api_get(api, &url).map_err(CatalogFault::Source)?;
+        if response.status == 404 {
+            return Err(CatalogFault::RepositoryUnavailable);
+        }
+        let more = has_next(&response.links, page)?;
+        if more && page == MAX_PAGES {
+            return Err(CatalogFault::Limit);
+        }
+        let mut bytes = Vec::new();
+        response
+            .body
+            .take(PAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| CatalogFault::Source(read_failure(&url, &error)))?;
+        if bytes.len() as u64 > PAGE_BYTES {
+            return Err(CatalogFault::Limit);
+        }
+        let rows: Vec<Object<Row>> =
+            serde_json::from_slice(&bytes).map_err(|_| CatalogFault::InvalidPage)?;
+        if rows.len() > PAGE_SIZE {
+            return Err(CatalogFault::Limit);
+        }
+        if more && rows.is_empty() {
+            return Err(CatalogFault::InvalidPage);
+        }
+        for Object(row) in rows {
+            if row.draft
+                || !row
+                    .assets
+                    .iter()
+                    .any(|Object(a)| a.name == archive && a.state == "uploaded")
+            {
+                continue;
+            }
+            let Some(version) = row
+                .tag_name
+                .strip_prefix('v')
+                .and_then(|s| Version::parse(s).ok())
+            else {
+                continue;
+            };
+            let prerelease = row.prerelease || version.as_str().contains('-');
+            let published = Published {
+                version,
+                prerelease,
+            };
+            if let Some(previous) = found.insert(row.tag_name, published)
+                && previous.prerelease != prerelease
+            {
+                return Err(CatalogFault::ConflictingTag(previous.version));
+            }
+        }
+        Ok(more)
+    }
+}
+
+/// Parse GitHub's comma-separated links, including repeated header fields. A target
+/// is evidence for the next page number only, never a request destination.
+fn has_next(links: &[HeaderValue], page: u32) -> Result<bool, CatalogFault> {
+    let mut next = None;
+    for field in links {
+        let text = field.to_str().map_err(|_| CatalogFault::InvalidPage)?;
+        for link in text.split(',') {
+            let (target, params) = link
+                .trim()
+                .strip_prefix('<')
+                .and_then(|s| s.split_once('>'))
+                .ok_or(CatalogFault::InvalidPage)?;
+            let uri = target
+                .parse::<Uri>()
+                .map_err(|_| CatalogFault::InvalidPage)?;
+            if !has_plain_authority(&uri) || !matches!(uri.scheme_str(), Some("http" | "https")) {
+                return Err(CatalogFault::InvalidPage);
+            }
+            let rel = relation(params)?;
+            if rel
+                .split_ascii_whitespace()
+                .any(|r| r.eq_ignore_ascii_case("next"))
+            {
+                let mut numbers = uri
+                    .query()
+                    .unwrap_or_default()
+                    .split('&')
+                    .filter_map(|pair| pair.strip_prefix("page="));
+                if numbers.next() != Some((page + 1).to_string().as_str())
+                    || numbers.next().is_some()
+                    || next.replace(target).is_some_and(|prior| prior != target)
+                {
+                    return Err(CatalogFault::InvalidPage);
+                }
+            }
+        }
+    }
+    Ok(next.is_some())
+}
+
+fn relation(params: &str) -> Result<&str, CatalogFault> {
+    let mut relation = None;
+    for param in params
+        .trim()
+        .strip_prefix(';')
+        .ok_or(CatalogFault::InvalidPage)?
+        .split(';')
+    {
+        let (name, value) = param
+            .trim()
+            .split_once('=')
+            .ok_or(CatalogFault::InvalidPage)?;
+        let value = value.trim();
+        let value = if let Some(quoted) = value.strip_prefix('"') {
+            quoted.strip_suffix('"').ok_or(CatalogFault::InvalidPage)?
+        } else if value.contains(char::is_whitespace) {
+            return Err(CatalogFault::InvalidPage);
+        } else {
+            value
+        };
+        if value.is_empty() || value.contains('"') || name.trim().is_empty() {
+            return Err(CatalogFault::InvalidPage);
+        }
+        if name.trim().eq_ignore_ascii_case("rel") && relation.replace(value).is_some() {
+            return Err(CatalogFault::InvalidPage);
+        }
+    }
+    let rel = relation.ok_or(CatalogFault::InvalidPage)?;
+    if rel.trim().is_empty()
+        || !rel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'.'))
+    {
+        return Err(CatalogFault::InvalidPage);
+    }
+    Ok(rel)
+}
