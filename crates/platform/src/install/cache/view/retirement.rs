@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// How often a creating open that found nothing is repeated.
+const CREATE_RETRIES: u32 = 100;
+
 #[cfg(test)]
 mod faults;
 
@@ -156,6 +159,8 @@ pub(in crate::install::cache) fn installer_lock(
     let c = c_name(OsStr::new(&name)).map_err(io)?;
     let flags =
         libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // macOS can answer ENOENT to a creating open that races another of the same file.
+    let mut missed = 0;
     loop {
         // SAFETY: name is a valid C string and dir is an open directory.
         let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags, 0o644 as libc::c_uint) };
@@ -164,8 +169,10 @@ pub(in crate::install::cache) fn installer_lock(
             return Ok(unsafe { File::from_raw_fd(fd) });
         }
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(io(error));
+        match error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::NotFound if missed < CREATE_RETRIES => missed += 1,
+            _ => return Err(io(error)),
         }
     }
 }
