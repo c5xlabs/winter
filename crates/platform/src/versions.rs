@@ -5,8 +5,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    ConfigFiles, DispatchError, InstallError, InstallOutcome, Release, ReleaseSource, Role,
-    SourceError, Version, VersionCache,
+    ConfigFiles, DispatchEnv, DispatchError, InstallError, InstallOutcome, Release, ReleaseSource,
+    Role, RoleView, Selection, SelectionSource, SourceError, Version, VersionCache, ViewFiles,
 };
 
 mod defaults;
@@ -378,6 +378,190 @@ pub enum Publication {
     CommittedWithWarning(PathBuf, io::Error),
 }
 
+/// What an [`Edit`] does to a role's user default. A version is already exact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Save the default of a role that had no selection at all.
+    First(Version),
+    Set(Version),
+    Clear,
+    Upgrade(Version),
+}
+
+impl Change {
+    /// The version this change would save, or `None` when it removes the default.
+    fn candidate(&self) -> Option<&Version> {
+        match self {
+            Self::First(version) | Self::Set(version) | Self::Upgrade(version) => Some(version),
+            Self::Clear => None,
+        }
+    }
+}
+
+/// A change to one role's user default, conditioned on the default the caller observed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub role: Role,
+    pub expected: Option<Version>,
+    pub change: Change,
+}
+
+/// How a committed [`Edit`] ended.
+#[derive(Debug)]
+pub enum Saved {
+    Published(Publication),
+    /// A [`Change::First`] found the role already selected. Nothing was written.
+    FirstLost(Selection),
+}
+
+/// A successful [`commit_default`].
+pub struct Committed {
+    pub saved: Saved,
+    /// The guard over the release to launch: the candidate's, or the winner's after
+    /// [`Saved::FirstLost`]. [`Change::Clear`] holds none.
+    pub entry: Option<Box<dyn HeldEntry>>,
+    /// The pin or directory choice that hides the default just edited.
+    pub overriding: Option<Selection>,
+}
+
+/// What [`commit_default`] came to.
+pub struct DefaultCommit {
+    pub result: Result<Committed, CommitError>,
+    /// The warning of every fetch committed on the way, in order, however the commit ended.
+    pub warnings: Vec<FetchWarning>,
+}
+
+/// Why [`commit_default`] committed nothing and holds no entry.
+#[derive(Debug, thiserror::Error)]
+pub enum CommitError {
+    #[error(transparent)]
+    Default(#[from] DefaultError),
+    #[error(transparent)]
+    Ready(#[from] ReadyError),
+    /// A [`Change::First`] found the role already selected and could not hold the winner.
+    #[error("{cause}")]
+    Winner {
+        winner: Box<Selection>,
+        #[source]
+        cause: ReadyError,
+    },
+}
+
+/// Commits `edit` to the user configuration, unless the selection it was based on has changed.
+///
+/// The candidate is held through [`ensure_ready`] before the configuration is locked, so no
+/// lock spans an acquisition; [`Change::Clear`] reaches no cache port. The locked file is then
+/// judged afresh. A [`Change::First`] that finds the role selected drops both guards and
+/// acquires the winner instead, without writing.
+pub fn commit_default(
+    edit: &Edit,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    defaults: &dyn UserDefaults,
+    view: &dyn CacheView,
+    cache: &dyn VersionCache,
+    source: Option<&dyn ReleaseSource>,
+) -> DefaultCommit {
+    let mut warnings = Vec::new();
+    let release = |version: &Version| Release {
+        role: edit.role,
+        version: version.clone(),
+        target: env.target,
+    };
+    let mut hold = |release: &Release| {
+        let readiness = ensure_ready(release, &env.cache_home, view, cache, source);
+        warnings.extend(readiness.warning);
+        readiness.entry
+    };
+    let result = commit(edit, env, files, defaults, &release, &mut hold);
+    DefaultCommit { result, warnings }
+}
+
+/// [`ensure_ready`] bound to its ports, collecting each fetch warning.
+type Hold<'a> = dyn FnMut(&Release) -> Result<Box<dyn HeldEntry>, ReadyError> + 'a;
+
+fn commit(
+    edit: &Edit,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    defaults: &dyn UserDefaults,
+    release: &dyn Fn(&Version) -> Release,
+    hold: &mut Hold<'_>,
+) -> Result<Committed, CommitError> {
+    let candidate = edit.change.candidate().map(release);
+    let entry = candidate.as_ref().map(&mut *hold).transpose()?;
+    // Declared after `entry`, so every early return unlocks before it lets the entry go.
+    let mut locked = defaults.lock(&env.config_home)?;
+    let content = locked.read()?;
+    let fresh = ViewFiles::with_user_file(files, &env.config_home, content).role(edit.role, env);
+    let held = entry.as_deref().map(HeldEntry::release);
+    match judge(fresh, edit, candidate.as_ref(), held)? {
+        Judgement::FirstLost(winner) => {
+            drop(locked);
+            drop(entry);
+            let entry = match hold(&release(&winner.version)) {
+                Ok(entry) => entry,
+                Err(cause) => {
+                    let winner = Box::new(winner);
+                    return Err(CommitError::Winner { winner, cause });
+                }
+            };
+            Ok(Committed {
+                saved: Saved::FirstLost(winner),
+                entry: Some(entry),
+                overriding: None,
+            })
+        }
+        Judgement::Store { overriding } => {
+            let publication =
+                locked.store(edit.role, edit.expected.as_ref(), edit.change.candidate())?;
+            drop(locked);
+            Ok(Committed {
+                saved: Saved::Published(publication),
+                entry,
+                overriding,
+            })
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Judgement {
+    FirstLost(Selection),
+    Store { overriding: Option<Selection> },
+}
+
+/// Judges `edit` against the view read under the configuration lock. `held` is the release of
+/// the guard in hand, which has to be `candidate`.
+fn judge(
+    fresh: RoleView,
+    edit: &Edit,
+    candidate: Option<&Release>,
+    held: Option<&Release>,
+) -> Result<Judgement, CommitError> {
+    let effective = fresh.effective.map_err(DefaultError::Invalid)?;
+    let default = fresh.default.map_err(DefaultError::Invalid)?;
+    if matches!(edit.change, Change::First(_))
+        && let Some(winner) = effective
+    {
+        return Ok(Judgement::FirstLost(winner));
+    }
+    if default != edit.expected {
+        return Err(DefaultError::Stale.into());
+    }
+    if let Some(candidate) = candidate
+        && held != Some(candidate)
+    {
+        return Err(ReadyError::Changed {
+            release: candidate.clone(),
+        }
+        .into());
+    }
+    let overriding = effective
+        .filter(|selection| !matches!(selection.source, SelectionSource::UserDefault { .. }));
+    Ok(Judgement::Store { overriding })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +682,50 @@ mod tests {
         let default = DefaultError::Io("/config".into(), io::Error::other("disk"));
         assert!(default.to_string().contains("/config"));
         assert_eq!(default.source().unwrap().to_string(), "disk");
+    }
+
+    #[test]
+    fn a_guard_over_anything_but_the_candidate_is_refused() {
+        let candidate = Release {
+            role: Role::Hub,
+            version: version("2.0.0"),
+            target: "target",
+        };
+        let edit = Edit {
+            role: Role::Hub,
+            expected: None,
+            change: Change::Set(version("2.0.0")),
+        };
+        let judged = |held: Option<&Release>| {
+            let fresh = RoleView {
+                effective: Ok(None),
+                default: Ok(None),
+            };
+            judge(fresh, &edit, Some(&candidate), held)
+        };
+        assert!(matches!(
+            judged(Some(&candidate)),
+            Ok(Judgement::Store { overriding: None })
+        ));
+        let others = [
+            Release {
+                role: Role::Runner,
+                ..candidate.clone()
+            },
+            Release {
+                version: version("2.0.1"),
+                ..candidate.clone()
+            },
+            Release {
+                target: "other",
+                ..candidate.clone()
+            },
+        ];
+        for held in others.iter().map(Some).chain([None]) {
+            assert!(matches!(
+                judged(held),
+                Err(CommitError::Ready(ReadyError::Changed { release })) if release == candidate
+            ));
+        }
     }
 }

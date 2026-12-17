@@ -24,11 +24,12 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 - `versions.rs` owns release ordering and discovery, and the separate catalog, cache observation, retirement and user
   defaults ports. Entry, removal and defaults guards encapsulate adapter-owned handles; publication distinguishes a
   committed warning from a rejected write. It also owns `resolve_wanted`, the exact version a request names, and
-  `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it. No command route
-  uses these yet. The catalog, cache observation and retirement ports have no host adapters yet. User defaults has one:
-  the private child `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock, the reread, the key
-  edit and the publishing rename, and a private commit seam for the file sync, the rename and the parent sync.
-  `selection.rs` judges what it reads and writes.
+  `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it, and
+  `commit_default`, which saves or removes a user default, locking in the order entry `SH` → `config.toml.lock` `EX`. No
+  command route uses these yet. The catalog, cache observation and retirement ports have no host adapters yet. User
+  defaults has one: the private child `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock,
+  the reread, the key edit and the publishing rename, and a private commit seam for the file sync, the rename and the
+  parent sync. `selection.rs` judges what it reads and writes.
 - `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
   version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement, the lock,
