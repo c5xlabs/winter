@@ -42,9 +42,9 @@ and [the install exercise](./exercises.md#install-exercise).
 ### `winter:manual-cache-upgrade`
 
 Use the bootstrapped checkout, Python 3 and a disposable cache in the
-[cache upgrade exercise](./exercises.md#cache-upgrade-exercise). During deprecation the same selection reaches the
-recorder through linked and regular entries. Exact reinstall restores the selected release. Before refusal, confirm the
-deprecation shipped in an earlier stable tag.
+[cache upgrade exercise](./exercises.md#cache-upgrade-exercise). Success: a linked entry fails dispatch with exit 126
+and exact install without a request, both naming it, and after the link is moved aside the recreated and reinstalled
+entries install and dispatch.
 
 ### `winter:manual-sample`
 

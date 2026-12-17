@@ -305,50 +305,59 @@ The last line is `install exercise passed`. Remove the printed temporary tree wh
 
 ## Cache upgrade exercise
 
-During deprecation, run the [production terminal exercise](#production-terminal-exercise) with this block inserted
-immediately after `chmod +x "$release/winter-hub"`. It uses the disposable cache and the same `hub = "1.0.0"` pin for
-both launches. Both must exit zero and print `[--flag][a b][winter hub]`.
+Dispatch and install refuse a link below the cache home. This exercise shows the refusal and the recovery in two parts,
+both in disposable caches.
+
+First, run the [production terminal exercise](#production-terminal-exercise) with this block inserted immediately after
+`chmod +x "$release/winter-hub"`. It links the cached entry, expects dispatch to exit 126 naming the link, then moves
+the link aside and recreates the entry with real directories and regular files.
 
 ```sh
 mv "$release" "$work/entry"
-mv "$work/entry/winter-hub" "$work/recorder"
-ln -s "$work/recorder" "$work/entry/winter-hub"
 ln -s "$work/entry" "$release"
-run hub --flag 'a b' >"$work/linked"
+refused 126 hub --flag 'a b' 2>"$work/linked.err"
+cat "$work/linked.err"
+grep -F "$release" "$work/linked.err"
 mv "$release" "$work/retired-link"
 mkdir "$release"
 cp "$work/entry/component.toml" "$release/"
-cp -p "$work/recorder" "$release/winter-hub"
+cp -p "$work/entry/winter-hub" "$release/winter-hub"
 run hub --flag 'a b' >"$work/regular"
 printf '%s\n' '[--flag][a b][winter hub]' >"$work/expected"
-cmp "$work/expected" "$work/linked"
-cmp "$work/linked" "$work/regular"
+cmp "$work/expected" "$work/regular"
 ```
 
-For exact reinstall, run the [install exercise](#install-exercise) in a fresh tree. Before its final `cmp`, while the
-loopback server is running, move the official target directory aside, link it back and retire the link:
+Second, run the [install exercise](#install-exercise) in a fresh tree with this block inserted before its final `cmp`,
+while the loopback server is running. It links the official target directory, expects both dispatch and exact install to
+fail naming it without a request, then moves the link aside and reinstalls.
 
 ```sh
 entry="$work/cache/winter/versions/workspace/0.1.0-rc.1/$target"
 mv "$entry" "$work/original"
 ln -s "$work/original" "$entry"
+cp "$work/server.log" "$work/server.before"
+if run "$cli" workspace 2>"$work/linked-run.err"; then exit 1; else test "$?" -eq 126; fi
+if run "$cli" install workspace 0.1.0-rc.1 2>"$work/linked-install.err"; then exit 1; fi
+cat "$work/linked-run.err" "$work/linked-install.err"
+grep -F "$entry" "$work/linked-run.err"
+grep -F "$entry" "$work/linked-install.err"
+cmp "$work/server.before" "$work/server.log"
+test -L "$entry"
 mv "$entry" "$work/retired-link"
-run "$cli" install workspace 0.1.0-rc.1
-test -d "$entry" && test ! -L "$entry" || exit 1
+run "$cli" install workspace 0.1.0-rc.1 >"$work/reinstall.out"
+grep -F 'workspace 0.1.0-rc.1 fetched' "$work/reinstall.out"
+test -d "$entry"
+test ! -L "$entry"
 for file in component.toml winter-workspace; do
 	test -f "$entry/$file"
 	test ! -L "$entry/$file"
 done
-run "$cli" workspace
+run "$cli" workspace >"$work/reinstalled-run.out"
+grep -Fx 'workspace from c5xlabs/winter-workspace' "$work/reinstalled-run.out"
 ```
 
-Expect `fetched`, `workspace from c5xlabs/winter-workspace` and an unchanged pin. For this variant expect one fork
-checksum and archive pair followed by three official pairs and no other requests.
-
-Before enforcing refusal, confirm on the [official releases page](https://github.com/c5xlabs/winter/releases) that
-`vX.Y.Z` was published as a stable release earlier than the proposed breaking release. Check `git show
-vX.Y.Z:changes/X.Y.Z/linked-version-cache.md` for `kind: deprecated` and the migration, and confirm the same advice in
-the `X.Y.Z` section of `git show vX.Y.Z:CHANGELOG.md`. An unreleased note or RC does not qualify.
+Both parts must end with their exercise's `passed` line. The pin is unchanged, and the second part's log has one fork
+checksum and archive pair, then three official pairs and no other requests.
 
 ## Development sample exercise
 
