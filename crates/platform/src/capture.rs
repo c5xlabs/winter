@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use crate::cli::Reply;
 use crate::dispatch::Role;
+use crate::versions::Management;
 
 /// The directories modern dispatch and install read and write under, both absolute.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +108,22 @@ pub fn capture_failure_reply(role: Option<Role>, error: CaptureError) -> Reply {
     Reply {
         stdout: Vec::new(),
         stderr: format!("winter: cannot run {subject}: {error}\n").into_bytes(),
+        exit_code: 126,
+    }
+}
+
+/// Renders the reply for a failed capture of a management command, exit 126.
+pub fn manage_capture_failure_reply(request: &Management, error: CaptureError) -> Reply {
+    let action = match request {
+        Management::Which(_) => "locate",
+    };
+    Reply {
+        stdout: Vec::new(),
+        stderr: format!(
+            "winter: cannot {action} {}: {error}\n",
+            request.role().name()
+        )
+        .into_bytes(),
         exit_code: 126,
     }
 }
@@ -248,6 +265,19 @@ mod tests {
         assert_eq!(
             reply.stderr,
             b"winter: invalid WINTER_OFFLINE; use 0 or 1\n"
+        );
+    }
+
+    #[test]
+    fn a_management_capture_failure_names_its_action_and_role_and_exits_126() {
+        let reply = manage_capture_failure_reply(
+            &Management::Which(Role::Runner),
+            CaptureError::WorkingDirectory(io::Error::other("gone-cause")),
+        );
+        assert!(reply.stdout.is_empty() && reply.exit_code == 126);
+        assert_eq!(
+            String::from_utf8(reply.stderr).unwrap(),
+            "winter: cannot locate runner: cannot read the working directory: gone-cause\n"
         );
     }
 

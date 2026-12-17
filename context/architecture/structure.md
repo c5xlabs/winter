@@ -68,7 +68,8 @@ Each step of a dispatch has one owner. A route's rules are the doc comments on t
 | Legacy selection   | `legacy.rs::select`                                        | The `LegacySelection`: the target workspace, the selected source and the original working directory                                 |
 | Legacy setup       | `legacy.rs::prepare_launch`, behind the `LegacySetup` port | The order of lease, synchronization and bootstrap write, and the legacy CLI's environment                                           |
 | Process descriptor | `process.rs::ExecRequest`                                  | The executable, arguments, working directory, whole environment and descriptors of a replacement                                    |
-| Composition root   | `crates/cli/src/main.rs`                                   | `Host`, the one bundle of host effects, and which of them each route's function (`install`, `modern`, `legacy`) uses                |
+| Management         | `versions.rs::which`, through `prepare_dispatch`           | `which`: the executable dispatch would run, from the effective selection and a hold dropped before it returns                       |
+| Composition root   | `crates/cli/src/main.rs`                                   | `Host`, the one bundle of host effects, and which of them each route's function (`install`, `manage`, `modern`, `legacy`) uses      |
 | Rendering and exit | `cli.rs` and `capture.rs` reply functions, `main.rs`       | See [Errors and replies](#errors-and-replies)                                                                                       |
 
 - **Target and selected source.** The target workspace and its permission come from the original working directory;
@@ -120,7 +121,8 @@ snapshot.
 
 - **Foundation.** A control or a usage error uses no member of `Host`. The sample handoff uses the environment snapshot
   and the process port, and writes nothing. The install request writes only through `Host.cache`, within the Install
-  boundary.
+  boundary. `which` reads through `Host.files` and holds through `Host.view` only, and writes, installs and runs
+  nothing.
 - **Modern.** `resolve` and `prepare` hold only a `ConfigFiles`, whose one method reads, and `prepare` is given the held
   entry's own. `prepare_dispatch` takes a shared lock on the entry directory through `CacheView`, which creates nothing,
   and is given neither the install port nor a release source. A modern dispatch writes nothing before the replacement,
@@ -169,6 +171,8 @@ formats itself is the verbose line and the diagnostic for a reply it could not w
 | `InstallError`, or `InstallFailure::Config` | `install.rs` and its children; `selection.rs` | `install_reply`, led by the source line of `rehearsal_reply` for a fork | `winter: cannot install <role> <version>:`, without the version when its selection file is invalid |
 | Install `CaptureError`                      | `main.rs`, `capture.rs::xdg_homes`            | `install_capture_failure_reply`                                         | `winter: cannot install:`                                                                          |
 | `InvalidReleaseRepo`                        | `install.rs`                                  | `invalid_release_repo_reply`                                            | `winter: cannot install <role> <version>:`                                                         |
+| Management `DispatchError`                  | `versions.rs::which` and what it calls        | `manage_failure_reply`, exit 1                                          | `winter: cannot locate <role>:`, with the version and its source file once one is selected         |
+| Management `CaptureError`                   | `main.rs`, `capture.rs::xdg_homes`            | `manage_capture_failure_reply`                                          | `winter: cannot locate <role>:`                                                                    |
 
 A `DispatchError::NotCached`, and an install failing with `SourceError::Offline`, gain a line naming the exact `winter
 install <role> <version>` that fills the cache searched; offline it says to run it without `--offline` or
@@ -189,9 +193,9 @@ launcher then ends by that signal, provided the reply was written.
 
 ## Conventions
 
-- `cli.rs::command` builds the clap `Command`. `install` is its one registered subcommand, a name no legacy command has.
-  The component groups, legacy forwarding and `init` appear in it as help text only: a registered subcommand would take
-  precedence over a legacy command name.
+- `cli.rs::command` builds the clap `Command`. `install` and `which` are its registered subcommands, names no legacy
+  command has; `which` is a `Request::Manage`. The component groups, legacy forwarding and `init` appear in it as help
+  text only: a registered subcommand would take precedence over a legacy command name.
 - `cli.rs::classify` is the one parser. It discards argv[0] and leaves each route's tail unread; the raw `sample` tail
   never reaches clap.
 - `crates/cli/build.rs` exports the compile target, which `main.rs` injects into dispatch. It also adds the ad-hoc

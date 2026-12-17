@@ -320,6 +320,48 @@ pub fn prepare_dispatch(
     })
 }
 
+/// A management command: inspects or changes which component releases are selected and cached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Management {
+    /// Name the executable an ordinary invocation of the role would run.
+    Which(Role),
+}
+
+impl Management {
+    /// The role the command is about.
+    pub fn role(&self) -> Role {
+        match self {
+            Self::Which(role) => *role,
+        }
+    }
+}
+
+/// The absolute executable an ordinary invocation of `role` would hand over to, as dispatch
+/// names it.
+///
+/// Reads only the effective selection through `files` and holds its entry through `view` just
+/// long enough to check it, exactly as [`prepare_dispatch`] does; the guard is dropped before
+/// returning, so the path is an observation, not a lease. Nothing is fetched, installed, written
+/// or run, and an unselected role is a failure rather than a first run.
+pub fn which(
+    role: Role,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    view: &dyn CacheView,
+) -> Result<PathBuf, DispatchError> {
+    let request = DispatchRequest {
+        role,
+        args: Vec::new(),
+    };
+    let Prepared {
+        request,
+        selection: _,
+        entry,
+    } = prepare_dispatch(request, env, files, view)?;
+    drop(entry);
+    Ok(request.executable)
+}
+
 /// The dispatch failure of an entry that could not be held.
 fn unheld(cause: CacheError, selection: &Selection, env: &DispatchEnv) -> DispatchError {
     let selection = selection.clone();

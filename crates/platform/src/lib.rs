@@ -30,7 +30,9 @@
 //! user default through the [`UserDefaults`] port, holding the entry of the version it saves.
 //! [`prepare_dispatch`] builds a [`Prepared`] handoff from a held entry, so a component is run
 //! only while its checked entry is held; [`run_dispatch`] takes a [`ConfigFiles`] alone and
-//! holds nothing.
+//! holds nothing. [`which`] answers a [`Management::Which`] request with the executable that
+//! dispatch would run, holding its entry only while it checks it; [`which_reply`],
+//! [`manage_failure_reply`] and [`manage_capture_failure_reply`] render its outcome.
 //!
 //! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
 //! ports, [`resolve`], [`prepare`], [`prepare_dispatch`], [`run_dispatch`],
@@ -73,14 +75,15 @@ mod versions;
 
 pub use capture::{
     CaptureError, InvalidOffline, OFFLINE_VARIABLE, ReleaseAccess, XdgHomes, capture_failure_reply,
-    install_capture_failure_reply, invalid_offline_reply, release_access, xdg_homes,
+    install_capture_failure_reply, invalid_offline_reply, manage_capture_failure_reply,
+    release_access, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 pub use cli::launch_failure_reply;
 pub use cli::{
     Classification, CliIdentity, Control, Reply, Request, Route, UsageError, classify,
     control_reply, dispatch_failure_reply, install_reply, invalid_release_repo_reply,
-    legacy_failure_reply, rehearsal_reply, usage_reply,
+    legacy_failure_reply, manage_failure_reply, rehearsal_reply, usage_reply, which_reply,
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,
@@ -102,8 +105,8 @@ pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, Vie
 pub use versions::{
     Access, CacheError, CacheView, CatalogError, CatalogFault, Change, CommitError, Committed,
     DefaultCommit, DefaultError, DiscoveryError, Edit, Entry, EntryFault, FetchWarning, HeldEntry,
-    HostUserDefaults, LockedDefaults, Prepared, Publication, Published, Readiness, ReadyError,
-    ReleaseCatalog, Removal, Removed, Retirement, Saved, UserDefaults, Wanted, commit_default,
-    compare_versions, ensure_ready, latest_stable, prepare_dispatch, resolve_wanted,
-    sort_published,
+    HostUserDefaults, LockedDefaults, Management, Prepared, Publication, Published, Readiness,
+    ReadyError, ReleaseCatalog, Removal, Removed, Retirement, Saved, UserDefaults, Wanted,
+    commit_default, compare_versions, ensure_ready, latest_stable, prepare_dispatch,
+    resolve_wanted, sort_published, which,
 };

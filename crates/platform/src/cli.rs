@@ -18,7 +18,7 @@ use crate::legacy::{LegacyError, LegacyRequest};
 #[cfg(feature = "dev-sample")]
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
 use crate::selection::Version;
-use crate::versions::CacheError;
+use crate::versions::{CacheError, Management};
 
 /// Identity of the executable hosting the platform.
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +33,8 @@ pub enum Control {
     Version,
     /// The help of the `install` subcommand.
     InstallHelp,
+    /// The help of the `which` subcommand.
+    WhichHelp,
 }
 
 /// A parsed command-line request.
@@ -41,6 +43,8 @@ pub enum Request {
     Control(Control),
     /// Install component releases into the version cache.
     Install(InstallRequest),
+    /// Inspect or change the selected and cached component releases.
+    Manage(Management),
     /// Development only: hand the raw tail to the sample executable.
     #[cfg(feature = "dev-sample")]
     Sample(SampleRequest),
@@ -149,17 +153,37 @@ fn command(identity: &CliIdentity) -> Command {
                 ),
         )
         .subcommand(install_command())
+        .subcommand(which_command())
         .after_help(after_help)
 }
 
-/// The `install` subcommand. A role and its version are given together or not at all.
-fn install_command() -> Command {
-    let role = PossibleValuesParser::new(Role::ALL.map(Role::name)).map(|name| {
+/// Parses an exact role name.
+fn role_parser() -> impl TypedValueParser<Value = Role> {
+    PossibleValuesParser::new(Role::ALL.map(Role::name)).map(|name| {
         Role::ALL
             .into_iter()
             .find(|role| role.name() == name)
             .expect("the parser accepts role names only")
-    });
+    })
+}
+
+/// The `which` subcommand: exactly one role.
+fn which_command() -> Command {
+    Command::new("which")
+        .about("Print the path of the executable the selected cached release runs")
+        .arg(
+            Arg::new("role")
+                .value_name("ROLE")
+                .value_parser(role_parser())
+                .required(true)
+                .hide_possible_values(true)
+                .help("workspace, hub or runner"),
+        )
+}
+
+/// The `install` subcommand. A role and its version are given together or not at all.
+fn install_command() -> Command {
+    let role = role_parser();
     Command::new("install")
         .about("Install the named component release, or every selected one")
         .arg(
@@ -298,6 +322,10 @@ fn select_route(
         reject_override(command, source_override.is_some(), &token)?;
         return install(command, &args[position..]);
     }
+    if token == "which" {
+        reject_override(command, source_override.is_some(), &token)?;
+        return which_route(command, &args[position..]);
+    }
     if command.find_subcommand(&token).is_some() {
         reject_override(command, source_override.is_some(), &token)?;
         return answer(control(
@@ -332,6 +360,22 @@ fn install(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageErr
             Request::Install(InstallRequest { release })
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::InstallHelp),
+        Err(err) => return Err(UsageError(err.render().to_string())),
+    };
+    Ok(Route::Foundation(request))
+}
+
+/// Reads the `which` subcommand and its role, `tokens` starting at its name.
+fn which_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageError> {
+    let request = match command.try_get_matches_from_mut(tokens) {
+        Ok(matches) => {
+            let role = matches
+                .subcommand_matches("which")
+                .and_then(|matches| matches.get_one::<Role>("role").copied())
+                .expect("which requires a role");
+            Request::Manage(Management::Which(role))
+        }
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::WhichHelp),
         Err(err) => return Err(UsageError(err.render().to_string())),
     };
     Ok(Route::Foundation(request))
@@ -404,20 +448,97 @@ pub fn control_reply(request: Control, identity: CliIdentity) -> Reply {
     let stdout = match request {
         Control::Help => trimmed(command(&identity).render_help().to_string()),
         Control::Version => command(&identity).render_version(),
-        Control::InstallHelp => {
-            let mut command = command(&identity);
-            // Building names the subcommand `winter install` in its usage line.
-            command.build();
-            let install = command
-                .find_subcommand_mut("install")
-                .expect("install is registered");
-            trimmed(install.render_help().to_string())
-        }
+        Control::InstallHelp => trimmed(subcommand_help(identity, "install")),
+        Control::WhichHelp => trimmed(subcommand_help(identity, "which")),
     };
     Reply {
         stdout: stdout.into_bytes(),
         stderr: Vec::new(),
         exit_code: 0,
+    }
+}
+
+/// The help of a registered subcommand.
+fn subcommand_help(identity: CliIdentity, name: &str) -> String {
+    let mut command = command(&identity);
+    // Building names the subcommand `winter <name>` in its usage line.
+    command.build();
+    command
+        .find_subcommand_mut(name)
+        .expect("the subcommand is registered")
+        .render_help()
+        .to_string()
+}
+
+/// Renders the answer of `which`: the native path bytes and a line feed, exit 0.
+pub fn which_reply(executable: &Path) -> Reply {
+    let mut stdout = executable.as_os_str().as_bytes().to_vec();
+    stdout.push(b'\n');
+    Reply {
+        stdout,
+        stderr: Vec::new(),
+        exit_code: 0,
+    }
+}
+
+/// Renders the reply for a failed management command, exit 1, with nothing on stdout.
+///
+/// The line names the action and role, the selected version and its source file once one is
+/// selected, and the cause. An uncached selection gains the install command that fetches it, as
+/// for dispatch.
+pub fn manage_failure_reply(
+    request: &Management,
+    error: DispatchError,
+    inherited: &[(OsString, OsString)],
+    access: ReleaseAccess,
+) -> Reply {
+    let action = match request {
+        Management::Which(_) => "locate",
+    };
+    let role = request.role().name();
+    let selection = match &error {
+        DispatchError::NotCached { selection, .. }
+        | DispatchError::InvalidManifest { selection, .. }
+        | DispatchError::IncompatibleHandoff { selection, .. }
+        | DispatchError::Cache { selection, .. }
+        | DispatchError::Replacement { selection, .. } => Some(selection),
+        DispatchError::NoSelection { .. } | DispatchError::InvalidConfig { .. } => None,
+    };
+    let detail = match &error {
+        DispatchError::NoSelection { searched, .. } => {
+            let mut detail = "no version is selected; searched:".to_owned();
+            for file in searched {
+                detail.push_str(&format!("\n  {}", file.display()));
+            }
+            detail
+        }
+        DispatchError::IncompatibleHandoff { .. } => {
+            format!("{error}; this launcher supports {HANDOFF}")
+        }
+        _ => error.to_string(),
+    };
+    let mut stderr = match selection {
+        Some(selection) => format!(
+            "winter: cannot {action} {role} {} (from {}): {}\n",
+            selection.version.as_str(),
+            selection.source.file().display(),
+            detail.trim_end()
+        ),
+        None => format!("winter: cannot {action} {role}: {}\n", detail.trim_end()),
+    };
+    if let DispatchError::NotCached { selection, .. } = &error {
+        let unset = present_repo_variable(selection.role, inherited);
+        stderr.push_str(&install_hint(
+            selection.role,
+            &selection.version,
+            unset.as_deref(),
+            access,
+        ));
+    }
+    Reply {
+        stdout: Vec::new(),
+        stderr: stderr.into_bytes(),
+        exit_code: 1,
     }
 }
 
@@ -1387,6 +1508,59 @@ mod tests {
             assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
         }
 
+        fn which(role: Role) -> Route {
+            Route::Foundation(Request::Manage(Management::Which(role)))
+        }
+
+        #[test]
+        fn which_takes_exactly_one_role() {
+            for role in Role::ALL {
+                assert_eq!(route(&["which", role.name()]), which(role));
+                let classification = run(&["--offline", "-v", "which", role.name()]).unwrap();
+                assert!(classification.verbose && classification.offline);
+                assert_eq!(classification.route, which(role));
+            }
+            for args in [
+                &["which", "--help"][..],
+                &["which", "-h"],
+                &["-v", "which", "hub", "--help"],
+                &["--offline", "which", "-h"],
+            ] {
+                assert_eq!(route(args), answered(Control::WhichHelp), "{args:?}");
+            }
+        }
+
+        #[test]
+        fn malformed_which_arguments_are_usage_errors() {
+            assert_usage(&["which"], "<ROLE>");
+            assert_usage(&["which", "fleet"], "fleet");
+            assert_usage(&["which", "Hub"], "Hub");
+            assert_usage(&["which", "hub", "extra"], "extra");
+            assert_usage(&["which", "hub", "runner"], "runner");
+            assert_usage(&["which", "--version"], "--version");
+            assert_usage(&["--winter=x", "which", "hub"], "which");
+            assert_usage(&["--winter=x", "-v", "which"], "which");
+            assert_usage(&["--opt", "which", "hub"], "--opt");
+            let mut full = argv(&["which"]);
+            full.push(native(b"\xff"));
+            assert_eq!(usage_reply(classify(full, &ID).unwrap_err()).exit_code, 2);
+        }
+
+        #[test]
+        fn which_is_listed_in_the_help_and_has_its_own() {
+            let root = String::from_utf8(help_for(argv(&[])).stdout).unwrap();
+            let (_, commands) = root.split_once("Commands:\n").expect("a commands section");
+            assert!(commands.contains("\n  which "), "{root}");
+            assert!(!is_legacy_command(OsStr::new("which")));
+
+            let reply = help_for(argv(&["which", "--help"]));
+            assert!(reply.stderr.is_empty() && reply.exit_code == 0);
+            let text = String::from_utf8(reply.stdout).unwrap();
+            assert!(text.contains("Usage: winter which <ROLE>"), "{text}");
+            assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
+            assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
+        }
+
         #[cfg(not(feature = "dev-sample"))]
         #[test]
         fn production_does_not_support_sample() {
@@ -1473,6 +1647,79 @@ mod tests {
                 assert!(text.starts_with("winter: development sample handoff failed:"));
                 assert!(text.contains(SAMPLE_PATH_ENV), "{text}");
             }
+        }
+    }
+
+    mod manage {
+        use super::*;
+
+        const WHICH: Management = Management::Which(Role::Hub);
+
+        fn selection() -> Selection {
+            Selection {
+                role: Role::Hub,
+                version: Version::parse("1.2.3").unwrap(),
+                source: SelectionSource::Pin {
+                    file: "/w/.winter/config.toml".into(),
+                },
+            }
+        }
+
+        #[test]
+        fn which_writes_the_native_bytes_and_one_line_feed() {
+            let path = PathBuf::from(OsString::from_vec(b"/c\xff/winter-hub".to_vec()));
+            let reply = which_reply(&path);
+            assert_eq!(reply.stdout, b"/c\xff/winter-hub\n");
+            assert!(reply.stderr.is_empty() && reply.exit_code == 0);
+        }
+
+        #[test]
+        fn failures_exit_1_with_empty_stdout_and_name_action_role_and_source() {
+            let cases = [
+                (
+                    DispatchError::NoSelection {
+                        role: Role::Hub,
+                        searched: vec!["/w/.winterrc".into()],
+                    },
+                    "winter: cannot locate hub: no version is selected; searched:\n  /w/.winterrc\n",
+                ),
+                (
+                    DispatchError::InvalidConfig {
+                        role: Role::Hub,
+                        file: "/w/.winterrc".into(),
+                        reason: "bad".into(),
+                    },
+                    "winter: cannot locate hub: invalid configuration /w/.winterrc: bad\n",
+                ),
+                (
+                    DispatchError::Cache {
+                        selection: selection(),
+                        cause: CacheError::Invalid(EntryFault::Executable("/x".into())),
+                    },
+                    "winter: cannot locate hub 1.2.3 (from /w/.winter/config.toml): invalid cache \
+                     entry: unusable executable /x\n",
+                ),
+            ];
+            for (error, want) in cases {
+                let reply = manage_failure_reply(&WHICH, error, &[], ReleaseAccess::Online);
+                assert!(reply.stdout.is_empty() && reply.exit_code == 1);
+                assert_eq!(String::from_utf8(reply.stderr).unwrap(), want);
+            }
+            let missing = DispatchError::NotCached {
+                selection: selection(),
+                dir: "/c/hub".into(),
+            };
+            let reply = manage_failure_reply(&WHICH, missing, &[], ReleaseAccess::Offline);
+            let text = String::from_utf8(reply.stderr).unwrap();
+            assert!(reply.stdout.is_empty() && reply.exit_code == 1);
+            assert!(
+                text.starts_with("winter: cannot locate hub 1.2.3 (from "),
+                "{text}"
+            );
+            assert!(
+                text.contains("winter install hub 1.2.3` without --offline"),
+                "{text}"
+            );
         }
     }
 
