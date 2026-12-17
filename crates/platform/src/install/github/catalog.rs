@@ -191,6 +191,32 @@ fn has_next(links: &[HeaderValue], page: u32) -> Result<bool, CatalogFault> {
     Ok(next.is_some())
 }
 
+/// HTTP token syntax (RFC 9110 §5.6.2) applies to every parameter name and
+/// unquoted value, including extensions we don't interpret.
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn parameter_value(text: &str) -> Result<&str, CatalogFault> {
+    if is_token(text) {
+        return Ok(text);
+    }
+    let quoted = text
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or(CatalogFault::InvalidPage)?;
+    let mut bytes = quoted.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'"' || (byte == b'\\' && bytes.next().is_none()) {
+            return Err(CatalogFault::InvalidPage);
+        }
+    }
+    Ok(quoted)
+}
+
 fn relation(params: &str) -> Result<&str, CatalogFault> {
     let mut relation = None;
     for param in params
@@ -203,18 +229,12 @@ fn relation(params: &str) -> Result<&str, CatalogFault> {
             .trim()
             .split_once('=')
             .ok_or(CatalogFault::InvalidPage)?;
-        let value = value.trim();
-        let value = if let Some(quoted) = value.strip_prefix('"') {
-            quoted.strip_suffix('"').ok_or(CatalogFault::InvalidPage)?
-        } else if value.contains(char::is_whitespace) {
-            return Err(CatalogFault::InvalidPage);
-        } else {
-            value
-        };
-        if value.is_empty() || value.contains('"') || name.trim().is_empty() {
+        let name = name.trim();
+        if !is_token(name) {
             return Err(CatalogFault::InvalidPage);
         }
-        if name.trim().eq_ignore_ascii_case("rel") && relation.replace(value).is_some() {
+        let value = parameter_value(value.trim())?;
+        if name.eq_ignore_ascii_case("rel") && relation.replace(value).is_some() {
             return Err(CatalogFault::InvalidPage);
         }
     }

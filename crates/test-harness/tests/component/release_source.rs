@@ -121,6 +121,35 @@ fn catalog_page(tag: &str) -> CollectionPage {
 }
 
 #[test]
+fn catalog_rejects_a_malformed_link_parameter_before_requesting_another_page() {
+    let source = FixtureReleaseSource::new().unwrap();
+    let page =
+        |tag| CollectionPage::rows(&[ReleaseRow::new(tag).uploaded("winter-workspace", TARGET)]);
+    source.set_collection(
+        WORKSPACE,
+        vec![
+            page("v1.0.0").with_headers(&[(
+                "Link",
+                r#"<https://example.org/releases?page=2>; rel="next"; bad name=value"#,
+            )]),
+            page("v2.0.0"),
+        ],
+    );
+    let result = winter_platform::latest_stable(Some(&client(&source)), Role::Workspace, TARGET);
+    let Err(winter_platform::DiscoveryError::Catalog(error)) = result else {
+        panic!("expected catalog failure, got {result:?}");
+    };
+    assert_eq!((error.repository, error.page), (WORKSPACE, 1));
+    assert!(matches!(error.cause, CatalogFault::InvalidPage));
+    let requests = source.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].path,
+        FixtureReleaseSource::collection_path(WORKSPACE, 1)
+    );
+}
+
+#[test]
 fn catalog_and_latest_stable_skip_incomplete_fleet_tags_for_both_roles() {
     let source = FixtureReleaseSource::new().unwrap();
     let hub = format!("winter-hub-{TARGET}.tar.xz");
@@ -152,7 +181,7 @@ fn catalog_uses_only_official_numbered_pages_even_during_fork_rehearsal() {
     source.set_collection(repository, vec![catalog_page("v99.0.0")]);
     let first = |tag| {
         catalog_page(tag).with_headers(&[("Link",
-        r#"<http://127.0.0.1:1/untrusted?page=2>; rel="next", <https://example.org/?page=2>; rel="last""#)])
+        r#"<http://127.0.0.1:1/untrusted?page=2>; rel="next"; title="Next page"; x-test=ok, <https://example.org/?page=2>; rel="last""#)])
     };
     for value in [repository, "malformed"] {
         let env = snapshot(&source, &[OnlineInput::ReleaseRepo(Role::Hub, value)]);
