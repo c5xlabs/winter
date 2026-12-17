@@ -294,14 +294,26 @@ pub fn run_dispatch(
 ) -> Result<Infallible, DispatchError> {
     let selection = resolve(req.role, env, files)?;
     let request = prepare(&selection, req, env, files)?;
+    Err(replace_selected(request, selection, process))
+}
+
+/// Replaces the process with the component `selection` chose. Returns only when that failed, with
+/// why.
+pub fn replace_selected(
+    request: ExecRequest,
+    selection: Selection,
+    process: &mut dyn Process,
+) -> DispatchError {
     let executable = request.executable.clone();
-    process
-        .replace(request)
-        .map_err(|source| DispatchError::Replacement {
-            selection,
-            executable,
-            source,
-        })
+    let source = match process.replace(request) {
+        Ok(never) => match never {},
+        Err(source) => source,
+    };
+    DispatchError::Replacement {
+        selection,
+        executable,
+        source,
+    }
 }
 
 #[cfg(test)]

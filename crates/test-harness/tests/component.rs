@@ -1025,7 +1025,7 @@ mod dispatch {
             args: vec![],
         };
 
-        let prepared = prepare_dispatch(request, &env, &files, &cache, &cache)
+        let prepared = prepare_dispatch(request, &env, &files, &cache)
             .ok()
             .unwrap();
 
@@ -1043,7 +1043,15 @@ mod dispatch {
         };
         assert!(!exclusive(), "the entry is not held");
         drop(prepared);
-        assert!(exclusive(), "the guard outlived the handoff");
+        // A concurrent test's child holds the descriptor from its fork until its exec.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !exclusive() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the guard outlived the handoff"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 
@@ -2008,6 +2016,21 @@ mod version_cache {
                 },
             ) => assert_eq!(named.as_deref(), Some(entry.as_path())),
             ("newer handoff", other) => panic!("{other:?}"),
+            (case, InstallError::UnsafeEntry { dir, path, .. })
+                if case.contains("link") || case == "non-directory" =>
+            {
+                assert_eq!(*dir, entry, "{case}");
+                let linked = fs::symlink_metadata(path).unwrap().is_symlink();
+                assert_eq!(linked, case != "non-directory", "{case}");
+                assert!(
+                    entry.starts_with(path) || path.starts_with(&entry),
+                    "{case}"
+                );
+                assert!(error.to_string().contains(path.to_str().unwrap()));
+            }
+            (case, other) if case.contains("link") || case == "non-directory" => {
+                panic!("{case}: {other:?}")
+            }
             (_, InstallError::InvalidEntry { dir, .. }) => assert_eq!(*dir, entry),
             (_, other) => panic!("{case}: {other:?}"),
         }
@@ -2037,6 +2060,23 @@ mod version_cache {
     }
 
     #[test]
+    fn an_unsafe_entry_is_refused_without_taking_a_lock_behind_its_link() {
+        let _gate = locking();
+        let tree = Tree::new();
+        let aside = Tree::new();
+        plant_refused(&tree, &aside, "linked role directory");
+        let behind = fs::File::create(tree.lock()).unwrap();
+        behind.lock().unwrap();
+        let limits = Limits {
+            lock_wait: Duration::ZERO,
+            ..Limits::DEFAULT
+        };
+        let source = Double::of(&archive(ArchiveVariant::Valid));
+        let error = tree.install(limits, &hub(), &source).unwrap_err();
+        assert_refused(&tree, "linked role directory", &error);
+    }
+
+    #[test]
     fn an_entry_that_turns_up_before_the_lock_is_judged_the_same_way() {
         let _gate = locking();
         for case in REFUSED {
@@ -2051,15 +2091,11 @@ mod version_cache {
             let error = tree.install(Limits::DEFAULT, &hub(), &source).unwrap_err();
             assert_refused(&tree, case, &error);
             assert_eq!(source.calls(), ["checksum"], "{case}");
-            let (mut after, mut after_aside) = (snapshot(&tree.cache), snapshot(&aside.cache));
-            // The lock is the one thing the install adds. A linked directory above it takes
-            // the lock along.
-            let lock = if case == "linked role directory" {
-                after_aside.remove(&aside.cache.join(format!("moved/1.2.3/{HOST_TARGET}.lock")))
-            } else {
-                after.remove(&tree.lock())
-            };
-            assert!(lock.is_some(), "{case}");
+            let (mut after, after_aside) = (snapshot(&tree.cache), snapshot(&aside.cache));
+            // The lock is the one thing the install adds, and never behind a linked
+            // directory.
+            let lock = after.remove(&tree.lock());
+            assert_eq!(lock.is_some(), case != "linked role directory", "{case}");
             assert_eq!(Some((after, after_aside)), planted.take(), "{case}");
         }
     }

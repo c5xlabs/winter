@@ -722,4 +722,4 @@ mod tests {
 }
 
 mod retirement;
-pub(super) use retirement::installer_sweep;
+pub(super) use retirement::{installer_lock, installer_sweep};

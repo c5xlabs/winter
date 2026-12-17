@@ -107,24 +107,67 @@ fn walk_parent(
     for part in parts.chain(names[..4].iter().map(|name| Ok(OsStr::new(name)))) {
         let name = part?;
         path.push(name);
-        let mut next = step(dir.as_raw_fd(), name).map_err(|e| CacheError::Io(path.clone(), e))?;
-        if create && matches!(next, Step::Absent) {
-            let c = c_name(name).map_err(|e| CacheError::Io(path.clone(), e))?;
-            // SAFETY: dir and name are valid.
-            if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o755) } != 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(CacheError::Io(path, e));
-                }
-            }
-            next = step(dir.as_raw_fd(), name).map_err(|e| CacheError::Io(path.clone(), e))?;
-        }
-        dir = match next {
-            Step::Open(dir) => dir,
-            _ => return Err(CacheError::Invalid(EntryFault::UnsafePath(path))),
-        };
+        dir = descend(&dir, name, &path, create)?;
     }
     Ok((dir, path))
+}
+
+/// Opens the directory `name` of `dir` without following a link, first making it if `create` is
+/// set and it is absent. `path` is where it lies.
+fn descend(dir: &OwnedFd, name: &OsStr, path: &Path, create: bool) -> Result<OwnedFd, CacheError> {
+    let io = |error| CacheError::Io(path.to_owned(), error);
+    let mut next = step(dir.as_raw_fd(), name).map_err(io)?;
+    if create && matches!(next, Step::Absent) {
+        let c = c_name(name).map_err(io)?;
+        // SAFETY: dir and name are valid.
+        if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o755) } != 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(io(e));
+            }
+        }
+        next = step(dir.as_raw_fd(), name).map_err(io)?;
+    }
+    match next {
+        Step::Open(next) => Ok(next),
+        _ => Err(CacheError::Invalid(EntryFault::UnsafePath(path.to_owned()))),
+    }
+}
+
+/// Opens the lock file of `release`, making it and the directories above it as needed. No link
+/// below `home` is followed; `home` itself may be one.
+pub(in crate::install::cache) fn installer_lock(
+    home: &Path,
+    release: &Release,
+) -> Result<File, CacheError> {
+    validate_target(home, release.target)?;
+    std::fs::create_dir_all(home).map_err(|e| CacheError::Io(home.to_owned(), e))?;
+    let mut dir: OwnedFd = File::open(home)
+        .map_err(|e| CacheError::Io(home.to_owned(), e))?
+        .into();
+    let mut path = home.to_owned();
+    for name in &entry_names(release)[..4] {
+        path.push(name);
+        dir = descend(&dir, OsStr::new(name), &path, true)?;
+    }
+    let name = format!("{}.lock", release.target);
+    path.push(&name);
+    let io = |e| CacheError::Io(path.clone(), e);
+    let c = c_name(OsStr::new(&name)).map_err(io)?;
+    let flags =
+        libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    loop {
+        // SAFETY: name is a valid C string and dir is an open directory.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags, 0o644 as libc::c_uint) };
+        if fd >= 0 {
+            // SAFETY: fd was just opened and is owned by nothing else.
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(io(error));
+        }
+    }
 }
 
 pub(in crate::install::cache) fn installer_sweep(

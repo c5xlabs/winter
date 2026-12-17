@@ -305,8 +305,8 @@ The last line is `install exercise passed`. Remove the printed temporary tree wh
 
 ## Cache upgrade exercise
 
-Dispatch and install refuse a link below the cache home. This exercise shows the refusal and the recovery in two parts,
-both in disposable caches.
+Dispatch and install refuse a link on the path to a cached release below the cache home. This exercise shows the refusal
+and the recovery in two parts, both in disposable caches.
 
 First, run the [production terminal exercise](#production-terminal-exercise) with this block inserted immediately after
 `chmod +x "$release/winter-hub"`. It links the cached entry, expects dispatch to exit 126 naming the link, then moves

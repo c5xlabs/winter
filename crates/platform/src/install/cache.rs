@@ -148,8 +148,21 @@ impl<'r> Place<'r> {
     /// A fault that kept the entry check from answering.
     fn check_error(&self, path: &Path, error: CacheError) -> InstallError {
         match error {
-            CacheError::Io(path, cause) => self.cache_error(&path, cause),
-            other => self.cache_error(path, io::Error::other(other.to_string())),
+            CacheError::Invalid(EntryFault::UnsafePath(unsafe_path)) => {
+                self.unsafe_entry(unsafe_path)
+            }
+            other => {
+                let (path, cause) = io_fault(other, path);
+                self.cache_error(&path, cause)
+            }
+        }
+    }
+
+    fn unsafe_entry(&self, path: PathBuf) -> InstallError {
+        InstallError::UnsafeEntry {
+            release: self.release.clone(),
+            dir: self.entry.clone(),
+            path,
         }
     }
 
@@ -195,7 +208,6 @@ impl VersionCache for HostVersionCache<'_> {
         let sum = source
             .checksum(release)
             .map_err(|cause| source_failure(&place, cause))?;
-        fs::create_dir_all(&place.root).map_err(|error| place.cache_error(&place.root, error))?;
         let lock = self.take_lock(&place)?;
         let fetched = match self.judge(&place) {
             Ok(Judgement::Present) => {
@@ -228,6 +240,7 @@ impl HostVersionCache<'_> {
                     supported: HANDOFF,
                 })
             }
+            Entry::Invalid(EntryFault::UnsafePath(path)) => Err(place.unsafe_entry(path)),
             Entry::Invalid(fault) => Err(InstallError::InvalidEntry {
                 release: release.clone(),
                 dir: place.entry.clone(),
@@ -238,14 +251,8 @@ impl HostVersionCache<'_> {
 
     /// Takes the exclusive lock, polling until `lock_wait` has passed.
     fn take_lock(&self, place: &Place) -> Result<LockHeld, InstallError> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&place.lock)
-            .map_err(|error| place.cache_error(&place.lock, error))?;
+        let file = view::installer_lock(&place.home, place.release)
+            .map_err(|error| place.check_error(&place.lock, error))?;
         self.wait_lock(place, file)
     }
 
@@ -614,12 +621,16 @@ fn sweep_if_free(place: &Place) {
 
 fn sweep(place: &Place, lock: &File) -> Result<(), (PathBuf, io::Error)> {
     match view::installer_sweep(&place.home, place.release, lock) {
-        Ok(())
-        | Err(crate::versions::CacheError::Invalid(crate::versions::EntryFault::UnsafePath(_))) => {
-            Ok(())
-        }
-        Err(crate::versions::CacheError::Io(path, error)) => Err((path, error)),
-        Err(error) => Err((place.root.clone(), io::Error::other(error.to_string()))),
+        Ok(()) | Err(CacheError::Invalid(EntryFault::UnsafePath(_))) => Ok(()),
+        Err(error) => Err(io_fault(error, &place.root)),
+    }
+}
+
+/// The path and cause of a cache fault, laid to `fallback` when the fault names no I/O path.
+fn io_fault(error: CacheError, fallback: &Path) -> (PathBuf, io::Error) {
+    match error {
+        CacheError::Io(path, cause) => (path, cause),
+        other => (fallback.to_owned(), io::Error::other(other.to_string())),
     }
 }
 

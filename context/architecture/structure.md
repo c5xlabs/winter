@@ -26,11 +26,11 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   committed warning from a rejected write. It also owns `resolve_wanted`, the exact version a request names, and
   `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it, and
   `commit_default`, which saves or removes a user default, locking in the order entry `SH` → `config.toml.lock` `EX`. It
-  owns `prepare_dispatch` too, which modern dispatch takes: `ensure_ready` with no source, so offline, then the handoff
-  built from the held entry. No command route uses the rest yet. The catalog port has no host adapter yet. User defaults
-  has one: the private child `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock, the
-  reread, the key edit and the publishing rename, and a private commit seam for the file sync, the rename and the parent
-  sync. `selection.rs` judges what it reads and writes.
+  owns `prepare_dispatch` too, which modern dispatch takes: it holds the selected release through `CacheView` alone, so
+  it can fetch nothing, then builds the handoff from the held entry. No command route uses the rest yet. The catalog
+  port has no host adapter yet. User defaults has one: the private child `versions/defaults.rs::HostUserDefaults` owns
+  the `winter/` directory, the lock, the reread, the key edit and the publishing rename, and a private commit seam for
+  the file sync, the rename and the parent sync. `selection.rs` judges what it reads and writes.
 - `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
   version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement (the shared
@@ -123,8 +123,8 @@ snapshot.
   boundary.
 - **Modern.** `resolve` and `prepare` hold only a `ConfigFiles`, whose one method reads, and `prepare` is given the held
   entry's own. `prepare_dispatch` takes a shared lock on the entry directory through `CacheView`, which creates nothing,
-  and is given no release source. A modern dispatch writes nothing before the replacement, and the replacement closes
-  the descriptor that holds the lock.
+  and is given neither the install port nor a release source. A modern dispatch writes nothing before the replacement,
+  and the replacement closes the descriptor that holds the lock.
 - **Legacy.** Selection holds only a `LegacyFiles`, so a refused selection has written nothing. Every write belongs to
   one `legacy/` child:
   - `venv.rs` creates the lease file beside the venv, with its parent directories, and removes and publishes the sync
@@ -136,7 +136,8 @@ snapshot.
 - **Install and retirement.** `HostVersionCache` alone writes or retires a cached release, and only under the cache home
   it is given. A release is fetched under `<target>.lock`, which stays, into a `.staging-<target>-<digits>` directory
   that only a lock holder creates and that a later lock holder can sweep when the parent and lock are safely pinned. The
-  one rename of the staged entry publishes it, and an entry judged anything but absent is never rewritten or removed by
+  lock and the directories above it are made and opened by descriptor, following no link below the cache home. The one
+  rename of the staged entry publishes it, and an entry judged anything but absent is never rewritten or removed by
   install. Retirement detaches an entry by rename under the exclusive entry-directory lock, and retains the target lock
   through cleanup; a post-rename sync failure is a committed warning, not a rejected removal. Install also sweeps
   matching abandoned removal staging under the target lock, without following links outside the staging tree. The

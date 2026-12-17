@@ -282,15 +282,14 @@ pub struct Prepared {
 
 /// Resolves the version of `req.role` and builds its handoff from a held entry of the cache.
 ///
-/// The entry is acquired through [`ensure_ready`] with offline access, so nothing is fetched or
-/// written and `cache` installs nothing. `files` supplies the selection alone: the manifest is
-/// the one `view` read under the guard. `env.cache_home` must be absolute.
+/// The entry is held through `view`, which fetches, installs and writes nothing. `files`
+/// supplies the selection alone: the manifest is the one `view` read under the guard.
+/// `env.cache_home` must be absolute.
 pub fn prepare_dispatch(
     req: DispatchRequest,
     env: &DispatchEnv,
     files: &dyn ConfigFiles,
     view: &dyn CacheView,
-    cache: &dyn VersionCache,
 ) -> Result<Prepared, DispatchError> {
     let selection = resolve(req.role, env, files)?;
     let release = Release {
@@ -298,14 +297,17 @@ pub fn prepare_dispatch(
         version: selection.version.clone(),
         target: env.target,
     };
-    let entry = ensure_ready(&release, &env.cache_home, view, cache, None)
-        .entry
-        .map_err(|error| unready(error, &selection, env))?;
-    let request = prepare(&selection, req, env, entry.manifest())?;
+    let entry = view
+        .hold(&env.cache_home, &release)
+        .map_err(|cause| unheld(cause, &selection, env))?;
     let refused = |cause| DispatchError::Cache {
         selection: selection.clone(),
         cause,
     };
+    if entry.release() != &release {
+        return Err(refused(CacheError::Changed));
+    }
+    let request = prepare(&selection, req, env, entry.manifest())?;
     let executable = std::path::absolute(&request.executable)
         .map_err(|error| refused(CacheError::Io(request.executable.clone(), error)))?;
     if executable != entry.executable() {
@@ -318,8 +320,8 @@ pub fn prepare_dispatch(
     })
 }
 
-/// The dispatch failure of an entry that could not be acquired offline.
-fn unready(error: ReadyError, selection: &Selection, env: &DispatchEnv) -> DispatchError {
+/// The dispatch failure of an entry that could not be held.
+fn unheld(cause: CacheError, selection: &Selection, env: &DispatchEnv) -> DispatchError {
     let selection = selection.clone();
     let dir = entry_dir(
         &env.cache_home,
@@ -327,13 +329,8 @@ fn unready(error: ReadyError, selection: &Selection, env: &DispatchEnv) -> Dispa
         &selection.version,
         env.target,
     );
-    let cause = match error {
-        ReadyError::Missing { .. } => return DispatchError::NotCached { selection, dir },
-        ReadyError::Changed { .. } => CacheError::Changed,
-        ReadyError::Cache { cause, .. } => cause,
-        ReadyError::Install(_) => unreachable!("nothing is installed without a source"),
-    };
     match cause {
+        CacheError::Missing => DispatchError::NotCached { selection, dir },
         CacheError::Invalid(EntryFault::Manifest(reason)) => DispatchError::InvalidManifest {
             selection,
             file: dir.join("component.toml"),

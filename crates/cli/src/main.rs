@@ -16,14 +16,14 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use winter_platform::{
-    CacheView, CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest,
-    ExecRequest, GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallRequest,
-    InstallScope, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, OfflineSource,
-    Prepared, Process, ReleaseAccess, ReleaseFork, ReleaseSource, Reply, Request, Route,
-    UnixProcess, VersionCache, capture_failure_reply, classify, control_reply,
-    dispatch_failure_reply, install_capture_failure_reply, install_reply, invalid_offline_reply,
+    CacheView, CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest,
+    GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallRequest, InstallScope,
+    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, OfflineSource, Prepared, Process,
+    ReleaseAccess, ReleaseFork, ReleaseSource, Reply, Request, Route, UnixProcess, VersionCache,
+    capture_failure_reply, classify, control_reply, dispatch_failure_reply,
+    install_capture_failure_reply, install_reply, invalid_offline_reply,
     invalid_release_repo_reply, legacy_failure_reply, note_closed_standard_streams,
-    prepare_dispatch, rehearsal_reply, release_access, run_install, run_legacy,
+    prepare_dispatch, rehearsal_reply, release_access, replace_selected, run_install, run_legacy,
     standard_stream_was_closed, terminate_by_signal, usage_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
@@ -195,7 +195,7 @@ fn modern(request: DispatchRequest, verbose: bool, offline: bool, host: Host) ->
         inherited,
     };
     let failure = |error| Outcome::from(dispatch_failure_reply(error, &env.inherited, access));
-    let prepared = prepare_dispatch(request, &env, host.files, host.view, host.cache);
+    let prepared = prepare_dispatch(request, &env, host.files, host.view);
     let Prepared {
         request,
         selection,
@@ -204,22 +204,14 @@ fn modern(request: DispatchRequest, verbose: bool, offline: bool, host: Host) ->
         Ok(prepared) => prepared,
         Err(error) => return failure(error),
     };
-    let executable = request.executable.clone();
     let mut process = Announcing::new(verbose, host.process, host.diagnostics);
     // `entry` is held across the replacement, which releases it by closing its descriptor.
-    let source = match process.replace(request) {
-        Ok(never) => match never {},
-        Err(source) => source,
-    };
+    let error = replace_selected(request, selection, &mut process);
     drop(entry);
     if process.failed {
         return unwritten().into();
     }
-    failure(DispatchError::Replacement {
-        selection,
-        executable,
-        source,
-    })
+    failure(error)
 }
 
 /// Installs component releases into the version cache, or into a fork's own cache when the
@@ -509,22 +501,18 @@ mod tests {
             panic!("dispatch enumerates nothing")
         }
 
-        fn inspect(&self, home: &Path, wanted: &Release) -> Result<Entry, CacheError> {
-            self.0.push(format!("inspect {}", home.display()));
-            Ok(
-                if home == Path::new("/cache") && wanted.version.as_str() == "1.0.0" {
-                    Entry::Ready(release("/cache").join("winter-hub"))
-                } else {
-                    Entry::Absent
-                },
-            )
+        fn inspect(&self, _: &Path, _: &Release) -> Result<Entry, CacheError> {
+            panic!("dispatch holds without inspecting")
         }
 
-        fn hold(&self, _: &Path, release: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
-            self.0.push("hold");
+        fn hold(&self, home: &Path, wanted: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
+            self.0.push(format!("hold {}", home.display()));
+            if home != Path::new("/cache") || wanted.version.as_str() != "1.0.0" {
+                return Err(CacheError::Missing);
+            }
             Ok(Box::new(Held {
-                release: release.clone(),
-                executable: super::tests::release("/cache").join("winter-hub"),
+                release: wanted.clone(),
+                executable: release("/cache").join("winter-hub"),
                 log: self.0.0.clone(),
             }))
         }
@@ -845,7 +833,7 @@ mod tests {
         let mut expected = inherited;
         expected.push(("WINTER_INVOKED_AS".into(), "winter hub".into()));
         assert_eq!(exec.env, expected);
-        assert_eq!(count(&ran, "inspect /cache"), 1);
+        assert_eq!(count(&ran, "hold /cache"), 1);
         assert!(
             ran.events
                 .iter()
@@ -861,8 +849,12 @@ mod tests {
     #[test]
     fn modern_holds_the_entry_across_one_replacement_and_releases_it_when_that_fails() {
         let ran = Scenario::default().run(&["hub"]);
-        let held = ran.events.iter().position(|event| event == "hold").unwrap();
-        assert_eq!(ran.events[held..], ["hold", "replace", "unhold"]);
+        let held = ran
+            .events
+            .iter()
+            .position(|event| event == "hold /cache")
+            .unwrap();
+        assert_eq!(ran.events[held..], ["hold /cache", "replace", "unhold"]);
         assert_eq!(ran.replaced.len(), 1);
         assert_eq!(ran.outcome.reply.exit_code, 126);
         let text = stderr(&ran);

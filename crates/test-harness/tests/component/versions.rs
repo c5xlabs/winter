@@ -1144,7 +1144,7 @@ impl Holds {
             role: Role::Hub,
             args: vec!["x".into()],
         };
-        prepare_dispatch(request, &env, files, self, &NeverInstalls)
+        prepare_dispatch(request, &env, files, self)
     }
 }
 
@@ -1152,19 +1152,6 @@ const HELD_DIR: &str = "/cache/winter/versions/hub/2.0.0/target";
 
 fn selected_hub() -> MemoryFiles {
     MemoryFiles::default().with("/work/.winterrc", selecting("hub", "2.0.0"))
-}
-
-struct NeverInstalls;
-
-impl VersionCache for NeverInstalls {
-    fn install(
-        &self,
-        _: &Release,
-        _: &Path,
-        _: &dyn ReleaseSource,
-    ) -> Result<InstallOutcome, InstallError> {
-        panic!("dispatch installs nothing")
-    }
 }
 
 struct Entered {
@@ -1197,14 +1184,17 @@ impl CacheView for Holds {
         panic!("dispatch enumerates nothing")
     }
     fn inspect(&self, _: &Path, _: &Release) -> Result<Entry, CacheError> {
-        match self.flaw {
-            Flaw::Absent => Ok(Entry::Absent),
-            Flaw::Faulty(fault) => Ok(Entry::Invalid(fault())),
-            Flaw::Unreadable => Err(CacheError::Io(HELD_DIR.into(), io::Error::other("denied"))),
-            _ => Ok(Entry::Ready(Path::new(HELD_DIR).join("winter-hub"))),
-        }
+        panic!("dispatch holds without inspecting")
     }
     fn hold(&self, _: &Path, wanted: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
+        match self.flaw {
+            Flaw::Absent => return Err(CacheError::Missing),
+            Flaw::Faulty(fault) => return Err(CacheError::Invalid(fault())),
+            Flaw::Unreadable => {
+                return Err(CacheError::Io(HELD_DIR.into(), io::Error::other("denied")));
+            }
+            _ => {}
+        }
         let mut held = wanted.clone();
         let mut executable = Path::new(HELD_DIR).join("winter-hub");
         let mut role = "hub";
@@ -1269,13 +1259,12 @@ fn a_dispatch_is_prepared_from_nothing_but_the_entry_it_selected() {
             }
         )
     };
-    let cases: [(Flaw, Expected); 14] = [
+    let cases: [(Flaw, Expected); 13] = [
         (Flaw::OtherRole, changed),
         (Flaw::OtherVersion, changed),
         (Flaw::OtherTarget, changed),
         (Flaw::OtherExecutable, changed),
         (Flaw::LostHold(|| CacheError::Changed), changed),
-        (Flaw::LostHold(|| CacheError::Missing), changed),
         (
             Flaw::LostHold(|| CacheError::Busy("/entry".into())),
             |error| {

@@ -84,7 +84,7 @@ pub use cli::{
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,
-    resolve, run_dispatch,
+    replace_selected, resolve, run_dispatch,
 };
 pub use install::{
     Bound, GitHubReleases, HostVersionCache, InstallError, InstallFailure, InstallOutcome,
