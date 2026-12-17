@@ -1067,6 +1067,13 @@ mod tests {
     }
 
     #[test]
+    fn catalog_only_recognizes_relations_outside_quoted_values() {
+        let link = r#"<https://x/?page=1>; rel=first; title="a, b; rel=\"next\"""#;
+        let (source, _) = scripted(&[], vec![page(&[], &[link])]);
+        assert!(source.releases(Role::Hub, "t-t").unwrap().is_empty());
+    }
+
+    #[test]
     fn catalog_rejects_incomplete_or_conflicting_pages() {
         let rows = [row("v1.0.0")];
         let mut conflict = rows.clone();
@@ -1088,6 +1095,8 @@ mod tests {
             page(&missing, &[]),
             page(&[], &[NEXT]),
             page(&rows, &["broken"]),
+            page(&rows, &[r#"<https://x/?page=2>; rel=next; title="ok, here"junk"#]),
+            page(&rows, &[r#"<https://x/?page=2>; rel=next; title="not; closed, yet"#]),
             page(&rows, &["<https://x/?page=2>; rel=next?"]),
             page(&rows, &[r#"<https://x/?page=2>; rel="next"; bad name=value"#]),
             page(&rows, &[r#"<https://x/?page=2>; bad/name=value; rel="next""#]),

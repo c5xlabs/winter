@@ -156,10 +156,10 @@ impl GitHubReleases {
 fn has_next(links: &[HeaderValue], page: u32) -> Result<bool, CatalogFault> {
     let mut next = None;
     for field in links {
-        let text = field.to_str().map_err(|_| CatalogFault::InvalidPage)?;
-        for link in text.split(',') {
-            let (target, params) = link
-                .trim()
+        let mut text = field.to_str().map_err(|_| CatalogFault::InvalidPage)?;
+        loop {
+            let (target, params) = text
+                .trim_start()
                 .strip_prefix('<')
                 .and_then(|s| s.split_once('>'))
                 .ok_or(CatalogFault::InvalidPage)?;
@@ -169,7 +169,7 @@ fn has_next(links: &[HeaderValue], page: u32) -> Result<bool, CatalogFault> {
             if !has_plain_authority(&uri) || !matches!(uri.scheme_str(), Some("http" | "https")) {
                 return Err(CatalogFault::InvalidPage);
             }
-            let rel = relation(params)?;
+            let (rel, rest) = relation(params)?;
             if rel
                 .split_ascii_whitespace()
                 .any(|r| r.eq_ignore_ascii_case("next"))
@@ -186,6 +186,10 @@ fn has_next(links: &[HeaderValue], page: u32) -> Result<bool, CatalogFault> {
                     return Err(CatalogFault::InvalidPage);
                 }
             }
+            if rest.is_empty() {
+                break;
+            }
+            text = rest.strip_prefix(',').ok_or(CatalogFault::InvalidPage)?;
         }
     }
     Ok(next.is_some())
@@ -200,40 +204,40 @@ fn is_token(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-fn parameter_value(text: &str) -> Result<&str, CatalogFault> {
-    if is_token(text) {
-        return Ok(text);
-    }
-    let quoted = text
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .ok_or(CatalogFault::InvalidPage)?;
-    let mut bytes = quoted.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'"' || (byte == b'\\' && bytes.next().is_none()) {
-            return Err(CatalogFault::InvalidPage);
+/// Consume one value, leaving the delimiter for the enclosing parameter or
+/// link list. Inside a quoted string only an unescaped quote ends the value.
+fn parameter_value(text: &str) -> Result<(&str, &str), CatalogFault> {
+    let Some(quoted) = text.strip_prefix('"') else {
+        let (value, rest) = text.split_at(text.find([';', ',']).unwrap_or(text.len()));
+        let value = value.trim_end();
+        return is_token(value)
+            .then_some((value, rest))
+            .ok_or(CatalogFault::InvalidPage);
+    };
+    let mut chars = quoted.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '"' => return Ok((&quoted[..index], &quoted[index + 1..])),
+            '\\' => {
+                chars.next().ok_or(CatalogFault::InvalidPage)?;
+            }
+            _ => {}
         }
     }
-    Ok(quoted)
+    Err(CatalogFault::InvalidPage)
 }
 
-fn relation(params: &str) -> Result<&str, CatalogFault> {
+fn relation(params: &str) -> Result<(&str, &str), CatalogFault> {
     let mut relation = None;
-    for param in params
-        .trim()
-        .strip_prefix(';')
-        .ok_or(CatalogFault::InvalidPage)?
-        .split(';')
-    {
-        let (name, value) = param
-            .trim()
-            .split_once('=')
-            .ok_or(CatalogFault::InvalidPage)?;
+    let mut rest = params.trim_start();
+    while let Some(param) = rest.strip_prefix(';') {
+        let (name, value) = param.split_once('=').ok_or(CatalogFault::InvalidPage)?;
         let name = name.trim();
         if !is_token(name) {
             return Err(CatalogFault::InvalidPage);
         }
-        let value = parameter_value(value.trim())?;
+        let (value, tail) = parameter_value(value.trim_start())?;
+        rest = tail.trim_start();
         if name.eq_ignore_ascii_case("rel") && relation.replace(value).is_some() {
             return Err(CatalogFault::InvalidPage);
         }
@@ -246,5 +250,5 @@ fn relation(params: &str) -> Result<&str, CatalogFault> {
     {
         return Err(CatalogFault::InvalidPage);
     }
-    Ok(rel)
+    Ok((rel, rest))
 }

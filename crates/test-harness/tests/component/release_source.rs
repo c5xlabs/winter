@@ -121,6 +121,38 @@ fn catalog_page(tag: &str) -> CollectionPage {
 }
 
 #[test]
+fn catalog_advances_past_quoted_link_delimiters() {
+    let page =
+        |tag| CollectionPage::rows(&[ReleaseRow::new(tag).uploaded("winter-workspace", TARGET)]);
+    for link in [
+        r#"<https://example.org/releases?page=2>; rel="next"; title="Page two, continued""#,
+        r#"<https://example.org/releases?page=2>; rel="next"; title="Page two; continued""#,
+        r#"<https://example.org/a,b?page=2>; title="a \"quote\", then ; rel=last"; rel=next, <https://example.org/?page=2>; rel=last"#,
+    ] {
+        let source = FixtureReleaseSource::new().unwrap();
+        source.set_collection(
+            WORKSPACE,
+            vec![
+                page("v1.0.0").with_headers(&[("Link", link)]),
+                page("v2.0.0"),
+            ],
+        );
+        let winner =
+            winter_platform::latest_stable(Some(&client(&source)), Role::Workspace, TARGET)
+                .unwrap();
+        assert_eq!(winner.as_str(), "2.0.0");
+        let requests = source.requests();
+        assert_eq!(requests.len(), 2);
+        for (request, number) in requests.iter().zip(1..) {
+            assert_eq!(
+                request.path,
+                FixtureReleaseSource::collection_path(WORKSPACE, number)
+            );
+        }
+    }
+}
+
+#[test]
 fn catalog_rejects_a_malformed_link_parameter_before_requesting_another_page() {
     let source = FixtureReleaseSource::new().unwrap();
     let page =
