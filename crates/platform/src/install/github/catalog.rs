@@ -53,13 +53,19 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 
 impl ReleaseCatalog for GitHubReleases {
     fn releases(&self, role: Role, target: &'static str) -> Result<Vec<Published>, CatalogError> {
-        let entry = role_entry(role);
-        let repository = entry.repository;
-        let archive = format!("{}-{target}.tar.xz", entry.executable);
+        let repository = role_entry(role).repository;
+        // Fleet publishes Hub and Runner together. A partially uploaded tag must
+        // not win discovery for either role, even if its own archive is ready.
+        let archives: Vec<_> = Role::ALL
+            .into_iter()
+            .map(role_entry)
+            .filter(|entry| entry.repository == repository)
+            .map(|entry| format!("{}-{target}.tar.xz", entry.executable))
+            .collect();
         let mut found = BTreeMap::new();
         for page in 1..=MAX_PAGES {
             let more = self
-                .catalog_page(repository, page, &archive, &mut found)
+                .catalog_page(repository, page, &archives, &mut found)
                 .map_err(|cause| CatalogError {
                     repository,
                     page,
@@ -80,7 +86,7 @@ impl GitHubReleases {
         &self,
         repository: &str,
         page: u32,
-        archive: &str,
+        archives: &[String],
         found: &mut BTreeMap<String, Published>,
     ) -> Result<bool, CatalogFault> {
         let (_, api) = self.check_inputs().map_err(CatalogFault::Source)?;
@@ -115,10 +121,11 @@ impl GitHubReleases {
         }
         for Object(row) in rows {
             if row.draft
-                || !row
-                    .assets
-                    .iter()
-                    .any(|Object(a)| a.name == archive && a.state == "uploaded")
+                || !archives.iter().all(|archive| {
+                    row.assets
+                        .iter()
+                        .any(|Object(a)| a.name == *archive && a.state == "uploaded")
+                })
             {
                 continue;
             }

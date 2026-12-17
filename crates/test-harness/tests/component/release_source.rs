@@ -115,7 +115,34 @@ fn role_name(role: Role) -> &'static str {
 }
 
 fn catalog_page(tag: &str) -> CollectionPage {
-    CollectionPage::rows(&[ReleaseRow::new(tag).uploaded("winter-hub", TARGET)])
+    CollectionPage::rows(&[ReleaseRow::new(tag)
+        .uploaded("winter-hub", TARGET)
+        .uploaded("winter-runner", TARGET)])
+}
+
+#[test]
+fn catalog_and_latest_stable_skip_incomplete_fleet_tags_for_both_roles() {
+    let source = FixtureReleaseSource::new().unwrap();
+    let hub = format!("winter-hub-{TARGET}.tar.xz");
+    let runner = format!("winter-runner-{TARGET}.tar.xz");
+    source.set_collection(
+        FLEET,
+        vec![CollectionPage::rows(&[
+            ReleaseRow::new("v1.0.0")
+                .asset(&hub, "uploaded")
+                .asset(&runner, "uploaded"),
+            ReleaseRow::new("v2.0.0").asset(&hub, "uploaded"),
+            ReleaseRow::new("v3.0.0").asset(&runner, "uploaded"),
+        ])],
+    );
+    let client = client(&source);
+    for role in [Role::Hub, Role::Runner] {
+        let rows = client.releases(role, TARGET).unwrap();
+        assert_eq!(rows.len(), 1, "{role:?}: {rows:?}");
+        assert_eq!(rows[0].version.as_str(), "1.0.0");
+        let winner = winter_platform::latest_stable(Some(&client), role, TARGET).unwrap();
+        assert_eq!(winner.as_str(), "1.0.0");
+    }
 }
 
 #[test]

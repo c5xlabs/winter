@@ -961,7 +961,8 @@ mod tests {
     fn row(tag: &str) -> serde_json::Value {
         serde_json::json!({
             "tag_name": tag, "draft": false, "prerelease": false, "ignored": 42,
-            "assets": [{"name":"winter-hub-t-t.tar.xz","state":"uploaded"}]
+            "assets": [{"name":"winter-hub-t-t.tar.xz","state":"uploaded"},
+                       {"name":"winter-runner-t-t.tar.xz","state":"uploaded"}]
         })
     }
 
@@ -1027,8 +1028,30 @@ mod tests {
                 .as_str(),
             "2.0.0"
         );
-        assert!(source.releases(Role::Runner, "t-t").unwrap().is_empty());
+        assert_eq!(source.releases(Role::Runner, "t-t").unwrap(), found);
         assert!(source.releases(Role::Hub, "t-t").unwrap().is_empty());
+    }
+
+    #[test]
+    fn catalog_requires_every_role_in_the_repository_on_the_same_tag_and_target() {
+        let mut hub_only = row("v3.0.0");
+        hub_only["assets"].as_array_mut().unwrap().remove(1);
+        let mut runner_only = row("v2.0.0");
+        runner_only["assets"].as_array_mut().unwrap().remove(0);
+        let mut workspace = row("v1.0.0");
+        workspace["assets"] =
+            serde_json::json!([{"name":"winter-workspace-t-t.tar.xz","state":"uploaded"}]);
+        for role in Role::ALL {
+            let rows = [hub_only.clone(), runner_only.clone(), workspace.clone()];
+            let (source, _) = scripted(&[], vec![page(&rows, &[])]);
+            let releases = source.releases(role, "t-t").unwrap();
+            if role == Role::Workspace {
+                assert_eq!(releases.len(), 1);
+                assert_eq!(releases[0].version.as_str(), "1.0.0");
+            } else {
+                assert!(releases.is_empty());
+            }
+        }
     }
 
     fn catalog_failure(answers: Vec<Result<Response, TransportError>>, page: u32) -> CatalogFault {
