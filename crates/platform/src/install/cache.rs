@@ -155,7 +155,11 @@ impl VersionCache for HostVersionCache<'_> {
             Err(error @ InstallError::InvalidEntry { .. }) => {
                 // Retirement holds this lock while detaching an entry. Re-observe under
                 // it before deciding that an interrupted observation was corruption.
-                match OpenOptions::new().write(true).open(&place.lock) {
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&place.lock)
+                {
                     Ok(file) => {
                         let _lock = self.wait_lock(&place, file)?;
                         self.judge(&place)?
@@ -244,12 +248,22 @@ impl HostVersionCache<'_> {
             .create(true)
             .truncate(false)
             .mode(0o644)
+            .custom_flags(libc::O_NONBLOCK)
             .open(&place.lock)
             .map_err(|error| place.cache_error(&place.lock, error))?;
         self.wait_lock(place, file)
     }
 
     fn wait_lock(&self, place: &Place, file: File) -> Result<LockHeld, InstallError> {
+        let metadata = file
+            .metadata()
+            .map_err(|error| place.cache_error(&place.lock, error))?;
+        if !metadata.is_file() {
+            return Err(place.cache_error(
+                &place.lock,
+                io::Error::new(io::ErrorKind::InvalidInput, "lock is not a regular file"),
+            ));
+        }
         let started = Instant::now();
         loop {
             match try_flock(&file) {
@@ -1029,6 +1043,111 @@ mod tests {
             Err(InstallError::InvalidEntry { .. })
         ));
         assert_eq!(*source.calls.borrow(), 0);
+    }
+
+    #[test]
+    fn invalid_entry_rejudgement_rejects_nonregular_locks_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+        use std::time::Duration;
+
+        const CHILD_HOME: &str = "WINTER_TEST_NONREGULAR_LOCK_HOME";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            let home = PathBuf::from(home);
+            let lock = versions_dir(&home).join(format!("{TARGET}.lock"));
+            let source = source();
+            let result = install(&home, &Failing::default(), &source);
+            assert!(matches!(result, Err(InstallError::Cache { path, .. }) if path == lock));
+            assert_eq!(*source.calls.borrow(), 0);
+            assert!(versions_dir(&home).join(TARGET).is_dir());
+            return;
+        }
+
+        let _gate = crate::test_gate::spawning();
+        for kind in ["fifo", "fifo-with-reader", "directory", "socket"] {
+            let home = tempfile::tempdir().unwrap();
+            let root = versions_dir(home.path());
+            fs::create_dir_all(root.join(TARGET)).unwrap();
+            let lock = root.join(format!("{TARGET}.lock"));
+            let mut reader = None;
+            let mut listener = None;
+            match kind {
+                "fifo" | "fifo-with-reader" => {
+                    let path = CString::new(lock.as_os_str().as_bytes()).unwrap();
+                    // SAFETY: path is a valid NUL-terminated pathname.
+                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                    if kind == "fifo-with-reader" {
+                        reader = Some(
+                            OpenOptions::new()
+                                .read(true)
+                                .custom_flags(libc::O_NONBLOCK)
+                                .open(&lock)
+                                .unwrap(),
+                        );
+                    }
+                }
+                "directory" => fs::create_dir(&lock).unwrap(),
+                "socket" => listener = Some(UnixListener::bind(&lock).unwrap()),
+                _ => unreachable!(),
+            }
+            struct ChildGuard(std::process::Child);
+            impl Drop for ChildGuard {
+                fn drop(&mut self) {
+                    if matches!(self.0.try_wait(), Ok(None) | Err(_)) {
+                        let _ = self.0.kill();
+                        let _ = self.0.wait();
+                    }
+                }
+            }
+            let mut child = ChildGuard(Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "install::cache::tests::invalid_entry_rejudgement_rejects_nonregular_locks_without_blocking"])
+                .env_clear()
+                .env(CHILD_HOME, home.path())
+                .spawn().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    panic!("{kind}: opening the lock blocked");
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert!(status.success(), "{kind}: {status}");
+            drop((reader, listener));
+        }
+    }
+
+    #[test]
+    fn invalid_entry_rejudgement_times_out_on_held_regular_lock() {
+        use std::time::Duration;
+
+        let _gate = leasing();
+        let home = tempfile::tempdir().unwrap();
+        let root = versions_dir(home.path());
+        fs::create_dir_all(root.join(TARGET)).unwrap();
+        let path = root.join(format!("{TARGET}.lock"));
+        let held = File::create(&path).unwrap();
+        assert!(try_flock(&held).unwrap());
+        let limits = Limits {
+            lock_wait: Duration::from_millis(50),
+            lock_poll: Duration::from_millis(5),
+            ..Limits::DEFAULT
+        };
+        let cache = HostVersionCache::new(&HostFiles, limits);
+        let source = source();
+        let started = Instant::now();
+        let result = cache.install(&release(), home.path(), &source);
+        assert!(matches!(result, Err(InstallError::LockTimeout { lock, .. }) if lock == path));
+        assert!(started.elapsed() >= limits.lock_wait);
+        assert_eq!(*source.calls.borrow(), 0);
+        drop(held);
+        assert!(matches!(
+            cache.install(&release(), home.path(), &source),
+            Err(InstallError::InvalidEntry { .. })
+        ));
     }
 
     #[test]

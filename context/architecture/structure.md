@@ -129,9 +129,9 @@ snapshot.
   - `bootstrap.rs` creates an empty `.winter/config.toml` and its directory under the working directory, for `init` only
     and only when absent.
 - **Install and retirement.** `HostVersionCache` alone writes or retires a cached release, and only under the cache home
-  it is given. A release is fetched under `<target>.lock`, which stays, into a `.staging-<target>-<pid>` directory that
-  only a lock holder creates and that a later lock holder can sweep when the parent and lock are safely pinned. The one
-  rename of the staged entry publishes it, and an entry judged anything but absent is never rewritten or removed by
+  it is given. A release is fetched under `<target>.lock`, which stays, into a `.staging-<target>-<digits>` directory
+  that only a lock holder creates and that a later lock holder can sweep when the parent and lock are safely pinned. The
+  one rename of the staged entry publishes it, and an entry judged anything but absent is never rewritten or removed by
   install. Retirement detaches an entry by rename under the exclusive entry-directory lock, and retains the target lock
   through cleanup; a post-rename sync failure is a committed warning, not a rejected removal. Install also sweeps
   matching abandoned removal staging under the target lock, without following links outside the staging tree. The
