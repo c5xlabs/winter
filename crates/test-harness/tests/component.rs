@@ -711,7 +711,7 @@ mod selection {
 
 mod dispatch {
     use super::*;
-    use winter_platform::{HostFiles, dispatch_failure_reply, run_dispatch};
+    use winter_platform::{HostFiles, ReleaseAccess, dispatch_failure_reply, run_dispatch};
 
     const CACHE: &str = "/cache/winter/versions";
 
@@ -961,7 +961,7 @@ mod dispatch {
         ] {
             let mut process = RecordingProcess::default();
             let error = dispatch(role, &env, &files, &mut process);
-            let reply = dispatch_failure_reply(error, &env.inherited);
+            let reply = dispatch_failure_reply(error, &env.inherited, ReleaseAccess::Online);
             assert!(process.seen.is_empty());
             assert_eq!(reply.exit_code, 127);
             assert!(reply.stdout.is_empty());
@@ -988,7 +988,7 @@ mod dispatch {
                 request.executable,
                 versions.join("runner/1.1.0/x/bin/winter-runner")
             );
-            let reply = dispatch_failure_reply(error, &env.inherited);
+            let reply = dispatch_failure_reply(error, &env.inherited, ReleaseAccess::Online);
             assert_eq!(reply.exit_code, 126);
             assert!(reply.stdout.is_empty());
             let text = String::from_utf8(reply.stderr).unwrap();
@@ -1326,7 +1326,7 @@ mod install {
             (Role::Runner, Answer::Refuse),
         ]);
 
-        let reply = install_reply(run(selected(), &files, &cache));
+        let reply = install_reply(run(selected(), &files, &cache), &[]);
 
         assert_eq!(
             String::from_utf8(reply.stdout).unwrap(),

@@ -1,7 +1,9 @@
 //! The `winter` executable: composition root and sole owner of the process streams.
 //!
 //! [`run`] classifies the command line, captures the host inputs of the selected route only and
-//! hands them to the platform. `main` alone reads `std::env`, takes the wall-clock launch
+//! hands them to the platform. Dispatch and install derive their release access from the
+//! leading `--offline` and the snapshot first; an offline route never constructs a release
+//! client. `main` alone reads `std::env`, takes the wall-clock launch
 //! instant and wires the host adapters.
 
 use std::convert::Infallible;
@@ -16,12 +18,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use winter_platform::{
     CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest,
     GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallRequest, InstallScope,
-    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, Process, ReleaseFork,
-    ReleaseSource, Reply, Request, Route, UnixProcess, VersionCache, capture_failure_reply,
-    classify, control_reply, dispatch_failure_reply, install_capture_failure_reply, install_reply,
+    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, OfflineSource, Process,
+    ReleaseAccess, ReleaseFork, ReleaseSource, Reply, Request, Route, UnixProcess, VersionCache,
+    capture_failure_reply, classify, control_reply, dispatch_failure_reply,
+    install_capture_failure_reply, install_reply, invalid_offline_reply,
     invalid_release_repo_reply, legacy_failure_reply, note_closed_standard_streams,
-    rehearsal_reply, run_dispatch, run_install, run_legacy, standard_stream_was_closed,
-    terminate_by_signal, usage_reply, xdg_homes,
+    rehearsal_reply, release_access, run_dispatch, run_install, run_legacy,
+    standard_stream_was_closed, terminate_by_signal, usage_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};
@@ -116,7 +119,8 @@ struct Host<'a> {
     process: &'a mut dyn Process,
     /// Receives the launcher's verbose line.
     diagnostics: &'a mut dyn Write,
-    /// Builds the release source of one install from its snapshot and rehearsal fork.
+    /// Builds the live release source of one online install from its snapshot and rehearsal
+    /// fork. An offline route never calls it.
     releases: &'a mut ReleaseSources<'a>,
     cache: &'a dyn VersionCache,
 }
@@ -147,9 +151,10 @@ fn run(argv: Vec<OsString>, launched: SystemTime, identity: CliIdentity, host: H
         Err(error) => return usage_reply(error).into(),
     };
     let verbose = classification.verbose;
+    let offline = classification.offline;
     match classification.route {
         Route::Foundation(Request::Control(control)) => control_reply(control, identity).into(),
-        Route::Foundation(Request::Install(request)) => install(request, host),
+        Route::Foundation(Request::Install(request)) => install(request, offline, host),
         #[cfg(feature = "dev-sample")]
         Route::Foundation(Request::Sample(request)) => {
             match run_sample(request, (host.environment)(), host.process) {
@@ -157,20 +162,24 @@ fn run(argv: Vec<OsString>, launched: SystemTime, identity: CliIdentity, host: H
                 Err(error) => launch_failure_reply(error).into(),
             }
         }
-        Route::Modern(request) => modern(request, verbose, host),
+        Route::Modern(request) => modern(request, verbose, offline, host),
         Route::Legacy(request) => legacy(request, verbose, launched, host),
     }
 }
 
 /// Dispatches a component group to its cached release.
-fn modern(request: DispatchRequest, verbose: bool, host: Host) -> Outcome {
+fn modern(request: DispatchRequest, verbose: bool, offline: bool, host: Host) -> Outcome {
     let role = request.role;
     let refused = |error| Outcome::from(capture_failure_reply(Some(role), error));
+    let inherited = (host.environment)();
+    let access = match release_access(offline, &inherited) {
+        Ok(access) => access,
+        Err(error) => return invalid_offline_reply(error).into(),
+    };
     let cwd = match (host.cwd)() {
         Ok(cwd) => cwd,
         Err(error) => return refused(CaptureError::WorkingDirectory(error)),
     };
-    let inherited = (host.environment)();
     let homes = match xdg_homes(&inherited) {
         Ok(homes) => homes,
         Err(error) => return refused(error),
@@ -186,15 +195,20 @@ fn modern(request: DispatchRequest, verbose: bool, host: Host) -> Outcome {
     match run_dispatch(request, &env, host.files, &mut process) {
         Ok(never) => match never {},
         Err(_) if process.failed => unwritten().into(),
-        Err(error) => dispatch_failure_reply(error, &env.inherited).into(),
+        Err(error) => dispatch_failure_reply(error, &env.inherited, access).into(),
     }
 }
 
 /// Installs component releases into the version cache, or into a fork's own cache when the
-/// named release is rehearsed. Only the unnamed form reads the working directory.
-fn install(request: InstallRequest, host: Host) -> Outcome {
+/// named release is rehearsed. Only the unnamed form reads the working directory. Offline, the
+/// same cache home is searched and every absent release is refused by [`OfflineSource`].
+fn install(request: InstallRequest, offline: bool, host: Host) -> Outcome {
     let refused = |error| Outcome::from(install_capture_failure_reply(error));
     let inherited = (host.environment)();
+    let access = match release_access(offline, &inherited) {
+        Ok(access) => access,
+        Err(error) => return invalid_offline_reply(error).into(),
+    };
     let homes = match xdg_homes(&inherited) {
         Ok(homes) => homes,
         Err(error) => return refused(error),
@@ -212,7 +226,10 @@ fn install(request: InstallRequest, host: Host) -> Outcome {
         Some(fork) => fork.cache_home(&homes.cache_home),
         None => homes.cache_home.clone(),
     };
-    let source = (host.releases)(&inherited, fork.as_ref());
+    let source = match access {
+        ReleaseAccess::Online => (host.releases)(&inherited, fork.as_ref()),
+        ReleaseAccess::Offline => Box::new(OfflineSource),
+    };
     let scope = match request.release {
         Some((role, version)) => InstallScope::Release(role, version),
         None => {
@@ -225,14 +242,14 @@ fn install(request: InstallRequest, host: Host) -> Outcome {
                 config_home: homes.config_home,
                 cache_home: homes.cache_home,
                 target: TARGET,
-                inherited,
+                inherited: inherited.clone(),
             })
         }
     };
     let report = run_install(scope, TARGET, &home, host.files, host.cache, &*source);
     match &fork {
         Some(fork) => rehearsal_reply(fork, &home, report),
-        None => install_reply(report),
+        None => install_reply(report, &inherited),
     }
     .into()
 }
@@ -506,7 +523,10 @@ mod tests {
         }
     }
 
-    /// Records each release and cache home, and finds every release present.
+    /// The version the cache double finds absent and asks its source for.
+    const ABSENT: &str = "3.0.0";
+
+    /// Records each release and cache home, and finds every release present but [`ABSENT`].
     struct Cache<'a>(&'a Log);
 
     impl VersionCache for Cache<'_> {
@@ -514,7 +534,7 @@ mod tests {
             &self,
             release: &Release,
             cache_home: &Path,
-            _: &dyn ReleaseSource,
+            source: &dyn ReleaseSource,
         ) -> Result<InstallOutcome, InstallError> {
             self.0.push(format!(
                 "cache {:?} {} in {}",
@@ -522,7 +542,16 @@ mod tests {
                 release.version.as_str(),
                 cache_home.display()
             ));
-            Ok(InstallOutcome::AlreadyPresent)
+            if release.version.as_str() != ABSENT {
+                return Ok(InstallOutcome::AlreadyPresent);
+            }
+            match source.checksum(release) {
+                Ok(_) => panic!("an absent release was fetched"),
+                Err(cause) => Err(InstallError::Source {
+                    release: release.clone(),
+                    cause,
+                }),
+            }
         }
     }
 
@@ -657,6 +686,12 @@ mod tests {
             (&["--version"], 0),
             (&["-vV"], 0),
             (&["-v", "--version"], 0),
+            (&["--offline"], 0),
+            (&["--offline", "--offline", "-v", "--help"], 0),
+            (&["--offline", "install", "--help"], 0),
+            (&["--offline", "--version"], 0),
+            (&["--offline", "unknown"], 2),
+            (&["--offline", "install", "hub"], 2),
             (&["unknown"], 2),
             (&["--winter"], 2),
             (&["--winter=x"], 2),
@@ -1010,6 +1045,245 @@ mod tests {
         let ran = unknown.run(&["install", "fleet", "2.0.0"]);
         assert_eq!(ran.outcome.reply.exit_code, 2);
         assert!(ran.events.is_empty());
+    }
+
+    fn with(pairs: &[(&str, &str)]) -> Scenario {
+        let mut scenario = Scenario::default();
+        scenario.env.extend(entries(pairs));
+        scenario
+    }
+
+    #[test]
+    fn an_invalid_offline_setting_exits_2_before_any_other_capture() {
+        for value in ["yes", "true", "2", "01", " 1"] {
+            for args in [
+                &["hub"][..],
+                &["-v", "hub", "x"],
+                &["install", "hub", "2.0.0"],
+                &["install"],
+            ] {
+                let scenario = Scenario {
+                    cwd: None,
+                    env: entries(&[("WINTER_OFFLINE", value)]),
+                    ..Scenario::default()
+                };
+                let ran = scenario.run(args);
+                assert_eq!(ran.events, ["environment"], "{value:?} {args:?}");
+                assert_eq!(
+                    ran.outcome.reply,
+                    reply("", "winter: invalid WINTER_OFFLINE; use 0 or 1\n", 2),
+                    "{value:?} {args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_flag_overrides_any_setting_and_offline_never_builds_the_client() {
+        for (flag, value) in [
+            (true, None),
+            (true, Some("0")),
+            (true, Some("not-a-setting")),
+            (false, Some("1")),
+        ] {
+            let mut pairs = vec![];
+            pairs.extend(value.map(|value| ("WINTER_OFFLINE", value)));
+            let run = |args: &[&str]| {
+                let mut spelled: Vec<&str> = flag.then_some("--offline").into_iter().collect();
+                spelled.extend(args);
+                with(&pairs).run(&spelled)
+            };
+            let case = (flag, value);
+
+            let ran = run(&["install", "hub", "2.0.0"]);
+            assert_eq!(
+                ran.events,
+                ["environment", "cache Hub 2.0.0 in /cache"],
+                "{case:?}"
+            );
+            assert_eq!(
+                ran.outcome.reply,
+                reply("hub 2.0.0 already-present\n", "", 0)
+            );
+
+            let ran = run(&["install", "hub", ABSENT]);
+            assert_eq!(
+                ran.events,
+                ["environment", "cache Hub 3.0.0 in /cache"],
+                "{case:?}"
+            );
+            assert_eq!(
+                ran.outcome.reply,
+                reply(
+                    "hub 3.0.0 failed\n",
+                    "winter: cannot install hub 3.0.0: v3.0.0 is not cached and release access \
+                     is offline\nwinter: run `winter install hub 3.0.0` without --offline or \
+                     WINTER_OFFLINE to fetch it\n",
+                    1
+                ),
+                "{case:?}"
+            );
+
+            let ran = run(&["install"]);
+            assert_eq!(count(&ran, "releases"), 0, "{case:?}");
+            assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1, "{case:?}");
+
+            let ran = run(&["hub", "x"]);
+            assert_eq!(ran.replaced.len(), 1, "{case:?}");
+            assert_eq!(ran.replaced[0].args, ["x"], "{case:?}");
+            assert_eq!(count(&ran, "releases"), 0, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn unset_empty_and_zero_settings_stay_online() {
+        for value in [None, Some(""), Some("0")] {
+            let pairs: Vec<_> = value
+                .map(|value| ("WINTER_OFFLINE", value))
+                .into_iter()
+                .collect();
+            let ran = with(&pairs).run(&["install", "hub", "2.0.0"]);
+            assert_eq!(
+                ran.events,
+                ["environment", "releases", "cache Hub 2.0.0 in /cache"],
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_offline_named_install_needs_no_working_directory() {
+        let scenario = Scenario {
+            cwd: None,
+            ..Scenario::default()
+        };
+        let ran = scenario.run(&["--offline", "install", "hub", "2.0.0"]);
+        assert_eq!(ran.events, ["environment", "cache Hub 2.0.0 in /cache"]);
+        assert_eq!(ran.outcome.reply.exit_code, 0);
+
+        for args in [
+            &["--offline", "install", "hub", "2.0.0"][..],
+            &["--offline", "hub"],
+        ] {
+            let scenario = Scenario {
+                env: vec![],
+                ..Scenario::default()
+            };
+            let ran = scenario.run(args);
+            assert_eq!(ran.outcome.reply.exit_code, 126, "{args:?}");
+            assert!(ran.events.iter().all(|event| !event.starts_with("cache")));
+        }
+    }
+
+    #[test]
+    fn an_offline_install_keeps_the_override_binding_and_cache_home() {
+        let secret = "https://user:secret@host/r";
+        let ran = with(&[("WINTER_HUB_RELEASE_REPO", secret)]).run(&[
+            "--offline",
+            "install",
+            "hub",
+            "2.0.0",
+        ]);
+        assert_eq!(ran.events, ["environment"]);
+        assert_eq!(ran.outcome.reply.exit_code, 1);
+        assert!(!stderr(&ran).contains("secret"), "{}", stderr(&ran));
+
+        let ran = with(&[("WINTER_HUB_RELEASE_REPO", "a/hub")]).run(&[
+            "--offline",
+            "install",
+            "hub",
+            ABSENT,
+        ]);
+        let home = "/cache/winter/rehearsals/a/hub";
+        assert_eq!(
+            ran.events,
+            [
+                "environment".to_owned(),
+                format!("cache Hub 3.0.0 in {home}")
+            ]
+        );
+        assert_eq!(
+            stderr(&ran),
+            format!(
+                "winter: hub rehearsal from a/hub; XDG_CACHE_HOME={home}\n\
+                 winter: cannot install hub 3.0.0: v3.0.0 is not cached and release access is \
+                 offline\nwinter: run `winter install hub 3.0.0` without --offline or \
+                 WINTER_OFFLINE to fetch it\n"
+            )
+        );
+
+        // Bare install reads no override value, and only the key's presence unsets it.
+        for value in ["", secret] {
+            let ran = with(&[("WINTER_HUB_RELEASE_REPO", value)]).run(&["--offline", "install"]);
+            assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1, "{value:?}");
+            assert_eq!(ran.outcome.reply.exit_code, 0, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn an_offline_uncached_dispatch_keeps_its_directory_and_names_the_online_install() {
+        for (args, pairs) in [
+            (&["--offline", "hub"][..], &[][..]),
+            (&["hub"], &[("WINTER_OFFLINE", "1")]),
+        ] {
+            let mut scenario = with(pairs);
+            scenario
+                .env
+                .push(("XDG_CACHE_HOME".into(), "/empty".into()));
+            scenario
+                .env
+                .retain(|(key, value)| key != "XDG_CACHE_HOME" || value == "/empty");
+            scenario
+                .env
+                .push(("WINTER_HUB_RELEASE_REPO".into(), "".into()));
+            let ran = scenario.run(args);
+            assert_eq!(ran.outcome.reply.exit_code, 127, "{args:?}");
+            assert_eq!(
+                stderr(&ran),
+                format!(
+                    "winter: cannot run hub: version 1.0.0 (from /work/.winterrc) is not cached; \
+                     expected {}\nwinter: run `env -u WINTER_HUB_RELEASE_REPO winter install hub \
+                     1.0.0` without --offline or WINTER_OFFLINE to fetch it\n",
+                    release("/empty").display()
+                ),
+                "{args:?}"
+            );
+            assert_eq!(count(&ran, "releases"), 0);
+        }
+    }
+
+    #[test]
+    fn legacy_ignores_the_setting_and_loses_only_the_leading_flag() {
+        let scenario = with(&[("WINTER_OFFLINE", "not-a-setting")]);
+        let inherited = scenario.env.clone();
+        let ran = scenario.run(&["--offline", "-v", "ws", "--offline"]);
+        let [(request, env)] = &ran.setup[..] else {
+            panic!("expected one setup: {:?}", ran.events);
+        };
+        assert_eq!(request.args, ["-v", "ws", "--offline"]);
+        assert_eq!(env.inherited, inherited);
+        assert_eq!(count(&ran, "releases"), 0);
+    }
+
+    #[cfg(feature = "dev-sample")]
+    #[test]
+    fn the_sample_ignores_the_setting_and_loses_only_the_leading_flag() {
+        let scenario = Scenario {
+            env: entries(&[
+                ("WINTER_DEV_SAMPLE_PATH", "/opt/sample"),
+                ("WINTER_OFFLINE", "not-a-setting"),
+            ]),
+            ..Scenario::default()
+        };
+        let ran = scenario.run(&["--offline", "sample", "--offline"]);
+        assert_eq!(ran.events, ["environment", "replace"]);
+        assert_eq!(ran.replaced[0].args, ["--offline"]);
+        assert!(
+            ran.replaced[0]
+                .env
+                .iter()
+                .any(|(key, value)| key == "WINTER_OFFLINE" && value == "not-a-setting")
+        );
     }
 
     #[test]

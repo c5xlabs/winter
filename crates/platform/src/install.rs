@@ -219,6 +219,24 @@ pub enum SourceError {
     },
     #[error("malformed checksum at {url}")]
     MalformedChecksum { url: String },
+    /// The invocation is offline, so no release source may be contacted.
+    #[error("release access is offline")]
+    Offline,
+}
+
+/// The source of an offline invocation: it refuses every request before any connection, so an
+/// absent release is reported without a fetch and without staging anything.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OfflineSource;
+
+impl ReleaseSource for OfflineSource {
+    fn checksum(&self, _: &Release) -> Result<[u8; 32], SourceError> {
+        Err(SourceError::Offline)
+    }
+
+    fn download(&self, _: &Release, _: &mut dyn io::Write) -> Result<String, SourceError> {
+        Err(SourceError::Offline)
+    }
 }
 
 /// Why a release could not be installed. It displays as the cause alone, without the release
@@ -278,6 +296,7 @@ fn source_cause(release: &Release, cause: &SourceError) -> String {
             "release v{version} in {repository} has no archive for {}",
             release.target
         ),
+        SourceError::Offline => format!("v{version} is not cached and {cause}"),
         SourceError::Network { .. } | SourceError::MalformedChecksum { .. } => cause.to_string(),
     }
 }
@@ -554,6 +573,25 @@ mod tests {
     }
 
     #[test]
+    fn the_offline_source_refuses_both_files_and_writes_nothing() {
+        let release = Release {
+            role: Role::Hub,
+            version: version(),
+            target: "test-target",
+        };
+        assert!(matches!(
+            OfflineSource.checksum(&release),
+            Err(SourceError::Offline)
+        ));
+        let mut sink = Vec::new();
+        assert!(matches!(
+            OfflineSource.download(&release, &mut sink),
+            Err(SourceError::Offline)
+        ));
+        assert!(sink.is_empty());
+    }
+
+    #[test]
     fn each_install_error_displays_its_cause() {
         let release = || Release {
             role: Role::Runner,
@@ -596,6 +634,10 @@ mod tests {
             (
                 fetch(SourceError::MalformedChecksum { url: url() }),
                 "malformed checksum at https://example.com/a.tar.xz",
+            ),
+            (
+                fetch(SourceError::Offline),
+                "v1.9.2 is not cached and release access is offline",
             ),
             (
                 InstallError::ChecksumMismatch {

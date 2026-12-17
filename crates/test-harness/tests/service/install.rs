@@ -1,6 +1,7 @@
 //! The built launcher installing from loopback fixture release sources into an isolated cache,
 //! including what only separate `winter` processes show: concurrent and interrupted installs,
-//! the TLS trust and proxy of the transport, offline dispatch, and rehearsal from forks.
+//! the TLS trust and proxy of the transport, offline controls and dispatch, and rehearsal from
+//! forks.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -289,32 +290,58 @@ fn a_named_release_is_fetched_once_and_then_dispatched() {
     installer.expect(&["workspace", "hello"], 0, "stand-in workspace hello\n");
 }
 
+/// Offline, the uncached dispatch names the install to run with release access. Run once
+/// offline mode is disabled, it populates the cache dispatch searched, whatever override is
+/// exported, and the next offline dispatch runs that official build.
 #[test]
 fn the_command_an_uncached_dispatch_names_makes_it_run() {
     const VARIABLE: &str = "WINTER_WORKSPACE_RELEASE_REPO";
     for value in [
         None,
         Some("example/workspace-fork"),
+        Some(""),
         Some("not a repository"),
     ] {
         let installer = Installer::new();
         installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
+        installer.publish_labelled(
+            "example/workspace-fork",
+            "1.0.0",
+            "winter-workspace",
+            "fork",
+        );
         installer.write("cwd/.winterrc", "[versions]\nworkspace = \"1.0.0\"\n");
         let inputs: Vec<OnlineInput> = value
             .map(|v| OnlineInput::ReleaseRepo(Role::Workspace, v))
             .into_iter()
             .collect();
+        let offline: Vec<OnlineInput> = inputs
+            .iter()
+            .copied()
+            .chain([OnlineInput::Offline("1")])
+            .collect();
         let dispatch = ["workspace", "hello"];
 
-        let stderr = installer.expect_with(&inputs, &dispatch, 127, "");
+        let stderr = installer.expect_with(&offline, &dispatch, 127, "");
         let lines: Vec<&str> = stderr.lines().collect();
         assert_eq!(lines.len(), 2, "{stderr}");
+        let expected = Installer::version_dir(&installer.cache(), "workspace", "1.0.0");
+        assert!(
+            lines[0].ends_with(&format!(
+                "; expected {}",
+                expected.join(HOST_TARGET).display()
+            )),
+            "{stderr}"
+        );
         let command = lines[1]
             .strip_prefix("winter: run `")
-            .and_then(|line| line.strip_suffix("` to fetch it"))
+            .and_then(|line| line.strip_suffix("` without --offline or WINTER_OFFLINE to fetch it"))
             .unwrap_or_else(|| panic!("{stderr}"));
         let unset = value.map_or_else(String::new, |_| format!("env -u {VARIABLE} "));
         assert_eq!(command, format!("{unset}winter install workspace 1.0.0"));
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            assert!(!stderr.contains(value), "{stderr}");
+        }
         assert!(installer.source.requests().is_empty());
 
         let result = installer.shell(command, &inputs);
@@ -329,7 +356,8 @@ fn the_command_an_uncached_dispatch_names_makes_it_run() {
         let rehearsals = installer.fixture.path().join("cache/winter/rehearsals");
         assert!(!rehearsals.exists(), "{value:?}");
 
-        installer.expect_with(&inputs, &dispatch, 0, "stand-in workspace hello\n");
+        installer.expect_with(&offline, &dispatch, 0, "stand-in workspace hello\n");
+        assert_eq!(installer.source.requests().len(), 2);
     }
 }
 
@@ -918,6 +946,225 @@ fn a_failed_fork_install_never_falls_back_to_the_official_entry() {
         "winter: cannot install workspace 1.0.0: WINTER_WORKSPACE_RELEASE_REPO must be owner/repo\n"
     );
     assert_eq!(installer.source.requests().len(), seen);
+    assert_eq!(outside_cache(&installer.cache()), cache);
+}
+
+/// Runs `arguments` under one offline `control`: the flag, the variable, or both.
+fn offline_call(
+    installer: &Installer,
+    control: (bool, bool),
+    arguments: &[&str],
+    inputs: &[OnlineInput],
+) -> Observation {
+    let (flag, variable) = control;
+    let spelled: Vec<&str> = flag
+        .then_some("--offline")
+        .into_iter()
+        .chain(arguments.iter().copied())
+        .collect();
+    let inputs: Vec<OnlineInput> = inputs
+        .iter()
+        .copied()
+        .chain(variable.then_some(OnlineInput::Offline("1")))
+        .collect();
+    installer.run(&spelled, &inputs)
+}
+
+/// The line an offline miss of `role` `version` gains.
+fn offline_miss(role: &str, version: &str) -> String {
+    format!(
+        "winter: cannot install {role} {version}: v{version} is not cached and release access is \
+         offline\nwinter: run `winter install {role} {version}` without --offline or \
+         WINTER_OFFLINE to fetch it\n"
+    )
+}
+
+#[test]
+fn each_offline_control_makes_no_proxy_api_or_asset_request() {
+    let controls = [(true, false), (false, true), (true, true)];
+    for control in controls {
+        let installer = Installer::new();
+        installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
+        installer.publish(FLEET, "2.0.0", "winter-hub");
+        let address = installer.source.http_base["http://".len()..]
+            .parse()
+            .unwrap();
+        let proxy = FixtureConnectProxy::new(vec![address]).unwrap();
+        let url = format!("http://{}", proxy.address);
+        let inputs = [OnlineInput::Proxy(ProxyVariable::Https, &url)];
+        // Online, the same inputs reach the source through the proxy.
+        let named = ["install", "workspace", "1.0.0"];
+        installer.expect_with(&inputs, &named, 0, "workspace 1.0.0 fetched\n");
+        let requests = installer.source.requests().len();
+        let tunnels = proxy.authorities().len();
+        assert!(requests > 0 && tunnels > 0, "{control:?}");
+        let selection = installer.write(
+            "cwd/.winterrc",
+            "[versions]\nworkspace = \"1.0.0\"\nhub = \"2.0.0\"\n",
+        );
+        let hub = Installer::version_dir(&installer.cache(), "hub", "2.0.0");
+        let unchanged = || {
+            assert_eq!(installer.source.requests().len(), requests, "{control:?}");
+            assert_eq!(proxy.authorities().len(), tunnels, "{control:?}");
+            assert!(!hub.exists(), "{control:?}: staged {}", hub.display());
+        };
+
+        let cached = offline_call(&installer, control, &named, &inputs);
+        let stderr = observed(&cached, &named, 0, "workspace 1.0.0 already-present\n");
+        assert!(stderr.is_empty(), "{stderr}");
+        let dispatch = offline_call(&installer, control, &["workspace", "hi"], &inputs);
+        observed(&dispatch, &named, 0, "stand-in workspace hi\n");
+        unchanged();
+
+        let missing = ["install", "hub", "2.0.0"];
+        let result = offline_call(&installer, control, &missing, &inputs);
+        let stderr = observed(&result, &missing, 1, "hub 2.0.0 failed\n");
+        assert_eq!(stderr, offline_miss("hub", "2.0.0"));
+        unchanged();
+
+        let result = offline_call(&installer, control, &["install"], &inputs);
+        let stdout = "workspace 1.0.0 already-present\nhub 2.0.0 failed\n";
+        let stderr = observed(&result, &["install"], 1, stdout);
+        assert_eq!(stderr, offline_miss("hub", "2.0.0"));
+        unchanged();
+
+        let result = offline_call(&installer, control, &["hub"], &inputs);
+        let stderr = observed(&result, &["hub"], 127, "");
+        assert!(
+            stderr.contains("`winter install hub 2.0.0` without --offline or WINTER_OFFLINE"),
+            "{stderr}"
+        );
+        unchanged();
+        assert_eq!(
+            fs::read_to_string(&selection).unwrap(),
+            "[versions]\nworkspace = \"1.0.0\"\nhub = \"2.0.0\"\n"
+        );
+    }
+}
+
+#[test]
+fn an_invalid_offline_setting_starts_no_request() {
+    let installer = Installer::new();
+    installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
+    installer.write("cwd/.winterrc", "[versions]\nworkspace = \"1.0.0\"\n");
+    for value in ["yes", "2", "01"] {
+        for arguments in [
+            &["install", "workspace", "1.0.0"][..],
+            &["install"],
+            &["workspace"],
+        ] {
+            let stderr = installer.expect_with(&[OnlineInput::Offline(value)], arguments, 2, "");
+            assert_eq!(stderr, "winter: invalid WINTER_OFFLINE; use 0 or 1\n");
+        }
+    }
+    assert!(installer.source.requests().is_empty());
+    assert!(!installer.cache().join("winter").exists());
+    // Empty and 0 leave access online; the flag overrides an invalid value.
+    for value in ["", "0"] {
+        let named = ["install", "workspace", "1.0.0"];
+        installer.expect_with(
+            &[OnlineInput::Offline(value)],
+            &named,
+            0,
+            &format!(
+                "workspace 1.0.0 {}\n",
+                if value.is_empty() {
+                    "fetched"
+                } else {
+                    "already-present"
+                }
+            ),
+        );
+    }
+    let named = ["--offline", "install", "workspace", "1.0.0"];
+    installer.expect_with(
+        &[OnlineInput::Offline("yes")],
+        &named,
+        0,
+        "workspace 1.0.0 already-present\n",
+    );
+}
+
+/// Offline, a rehearsal searches only its own fork's cache: the official and another fork's
+/// copies of the same release cannot satisfy it, and the miss keeps its source line, home and
+/// retry.
+#[test]
+fn an_offline_rehearsal_is_satisfied_only_by_its_own_forks_cache() {
+    const VERSION: &str = "2.0.0-rc.1";
+    const FIRST: &str = "example-a/winter-workspace";
+    const SECOND: &str = "example-b/winter-workspace";
+    let installer = Installer::new();
+    for (repo, label) in [
+        (WORKSPACE, "official"),
+        (FIRST, "first fork"),
+        (SECOND, "second fork"),
+    ] {
+        installer.publish_labelled(repo, VERSION, "winter-workspace", label);
+    }
+    let named = ["install", "workspace", VERSION];
+    let fetched = format!("workspace {VERSION} fetched\n");
+    installer.expect(&named, 0, &fetched);
+    installer.expect_with(&[rehearse(SECOND)], &named, 0, &fetched);
+    let requests = installer.source.requests().len();
+    let source_line = format!(
+        "winter: workspace rehearsal from {FIRST}; XDG_CACHE_HOME={}\n",
+        installer.fork_home(FIRST).display()
+    );
+
+    let result = offline_call(&installer, (true, true), &named, &[rehearse(FIRST)]);
+    let stderr = observed(&result, &named, 1, &format!("workspace {VERSION} failed\n"));
+    assert_eq!(
+        stderr,
+        format!("{source_line}{}", offline_miss("workspace", VERSION))
+    );
+    assert_eq!(installer.source.requests().len(), requests);
+    assert!(!installer.fork_home(FIRST).exists());
+
+    // The named retry, with offline mode disabled, fills that fork's cache alone.
+    let result = installer.shell(
+        &format!("winter install workspace {VERSION}"),
+        &[rehearse(FIRST)],
+    );
+    let stderr = observed(&result, &named, 0, &fetched);
+    assert_eq!(stderr, source_line);
+    let first = archive_path(FIRST, VERSION, "winter-workspace");
+    assert_eq!(installer.source.count(&first), 1);
+
+    for control in [(true, false), (false, true)] {
+        let result = offline_call(&installer, control, &named, &[rehearse(FIRST)]);
+        let present = format!("workspace {VERSION} already-present\n");
+        assert_eq!(observed(&result, &named, 0, &present), source_line);
+    }
+    let home = installer.fork_home(FIRST);
+    installer.write(
+        "cwd/.winterrc",
+        &format!("[versions]\nworkspace = \"{VERSION}\"\n"),
+    );
+    let mut call = installer.call(&["--offline", "workspace", "hi"], &[]);
+    call.env.insert("XDG_CACHE_HOME".into(), home.into());
+    observed(&invoke(call).unwrap(), &named, 0, "first fork hi\n");
+}
+
+/// A malformed matching override fails before the cache is read, even offline with the
+/// official release cached, and never echoes its value.
+#[test]
+fn an_offline_malformed_override_fails_before_the_cache() {
+    let installer = Installer::new();
+    installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
+    let named = ["install", "workspace", "1.0.0"];
+    installer.expect(&named, 0, "workspace 1.0.0 fetched\n");
+    let requests = installer.source.requests().len();
+    let cache = outside_cache(&installer.cache());
+    for secret in ["not-a-repository secret-7f3e", ""] {
+        let result = offline_call(&installer, (true, false), &named, &[rehearse(secret)]);
+        let stderr = observed(&result, &named, 1, "workspace 1.0.0 failed\n");
+        assert_eq!(
+            stderr,
+            "winter: cannot install workspace 1.0.0: WINTER_WORKSPACE_RELEASE_REPO must be \
+             owner/repo\n"
+        );
+    }
+    assert_eq!(installer.source.requests().len(), requests);
     assert_eq!(outside_cache(&installer.cache()), cache);
 }
 

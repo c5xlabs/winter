@@ -11,15 +11,17 @@
 //! workspace configuration. [`HostLegacySetup`] composes the legacy ones. Everything else
 //! performs no I/O and reads nothing from the process: callers pass argument vectors, an
 //! executable identity and captured inputs. [`classify`] routes a command line to a [`Route`],
-//! whose foundation [`Request`] is answered with a [`Reply`]. [`xdg_homes`] derives the
-//! directories dispatch and install read from a captured environment, and
+//! whose foundation [`Request`] is answered with a [`Reply`]. [`release_access`] derives whether
+//! dispatch and install may contact a release source, and [`xdg_homes`] the directories they
+//! read, from a captured environment, and
 //! [`capture_failure_reply`] and [`install_capture_failure_reply`] render a [`CaptureError`].
 //! [`note_closed_standard_streams`], run at load, lets a replacement hand over closed the standard
 //! streams the executable inherited closed.
 //!
 //! [`run_install`] installs a named or every selected release through the [`VersionCache`] and
 //! [`ReleaseSource`] ports, and [`HostVersionCache`] and [`GitHubReleases`] are their host
-//! adapters; [`ReleaseFork`] binds one named request to the repository it is rehearsed from.
+//! adapters; [`ReleaseFork`] binds one named request to the repository it is rehearsed from, and
+//! [`OfflineSource`] refuses every fetch of an offline invocation.
 //! [`install_reply`], [`rehearsal_reply`] and [`invalid_release_repo_reply`] render the outcome.
 //!
 //! [`resolve_wanted`] turns a [`Wanted`] version into an exact one through the [`ReleaseCatalog`]
@@ -35,14 +37,15 @@
 //! use winter_platform::{
 //!     Bound, CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
 //!     GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallError, InstallFailure,
-//!     InstallOutcome, InstallReport, InstallRequest, InstallScope, InvalidReleaseRepo, LegacyEnv,
-//!     LegacyError, LegacyRequest, LegacySetup, Limits, Process, Release, ReleaseFork,
+//!     InstallOutcome, InstallReport, InstallRequest, InstallScope, InvalidOffline,
+//!     InvalidReleaseRepo, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits,
+//!     OFFLINE_VARIABLE, OfflineSource, Process, Release, ReleaseAccess, ReleaseFork,
 //!     ReleaseSource, Role, RoleResult, Selection, SelectionSource, SourceError, UnixProcess,
 //!     Version, VersionCache, VersionError, XdgHomes, capture_failure_reply, dispatch_failure_reply,
-//!     install_capture_failure_reply, install_reply, invalid_release_repo_reply,
-//!     legacy_failure_reply, note_closed_standard_streams, prepare, rehearsal_reply, resolve,
-//!     run_dispatch, run_install, run_legacy, standard_stream_was_closed, terminate_by_signal,
-//!     xdg_homes,
+//!     install_capture_failure_reply, install_reply, invalid_offline_reply,
+//!     invalid_release_repo_reply, legacy_failure_reply, note_closed_standard_streams, prepare,
+//!     rehearsal_reply, release_access, resolve, run_dispatch, run_install, run_legacy,
+//!     standard_stream_was_closed, terminate_by_signal, xdg_homes,
 //! };
 //! ```
 #![cfg_attr(
@@ -65,7 +68,8 @@ mod test_gate;
 mod versions;
 
 pub use capture::{
-    CaptureError, XdgHomes, capture_failure_reply, install_capture_failure_reply, xdg_homes,
+    CaptureError, InvalidOffline, OFFLINE_VARIABLE, ReleaseAccess, XdgHomes, capture_failure_reply,
+    install_capture_failure_reply, invalid_offline_reply, release_access, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 pub use cli::launch_failure_reply;
@@ -80,8 +84,8 @@ pub use dispatch::{
 };
 pub use install::{
     Bound, GitHubReleases, HostVersionCache, InstallError, InstallFailure, InstallOutcome,
-    InstallReport, InstallRequest, InstallScope, InvalidReleaseRepo, Limits, Release, ReleaseFork,
-    ReleaseSource, RoleResult, SourceError, VersionCache, run_install,
+    InstallReport, InstallRequest, InstallScope, InvalidReleaseRepo, Limits, OfflineSource,
+    Release, ReleaseFork, ReleaseSource, RoleResult, SourceError, VersionCache, run_install,
 };
 pub use legacy::{HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, run_legacy};
 pub use process::{

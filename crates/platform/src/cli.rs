@@ -8,10 +8,11 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
+use crate::capture::{OFFLINE_VARIABLE, ReleaseAccess};
 use crate::dispatch::{DispatchError, DispatchRequest, HANDOFF, Role, Selection};
 use crate::install::{
-    InstallFailure, InstallOutcome, InstallReport, InstallRequest, InvalidReleaseRepo, ReleaseFork,
-    repo_variable,
+    InstallError, InstallFailure, InstallOutcome, InstallReport, InstallRequest,
+    InvalidReleaseRepo, ReleaseFork, SourceError, repo_variable,
 };
 use crate::legacy::{LegacyError, LegacyRequest};
 #[cfg(feature = "dev-sample")]
@@ -78,6 +79,9 @@ pub enum Route {
 pub struct Classification {
     /// An exact `--verbose` or `-v` led the command line, asking for launcher diagnostics.
     pub verbose: bool,
+    /// An exact `--offline` led the command line, forbidding release access. It is consumed:
+    /// no route's arguments carry it.
+    pub offline: bool,
     pub route: Route,
 }
 
@@ -101,6 +105,10 @@ Component commands (run the selected cached release with the arguments after the
   winter workspace [ARG...]
   winter hub [ARG...]
   winter runner [ARG...]
+
+Offline (`winter --offline <COMMAND>`, or WINTER_OFFLINE=1 for every command inheriting it):
+  contact no release source and use cached releases only; WINTER_OFFLINE accepts 0 or 1.
+  The flag is removed before a component or legacy command receives its arguments.
 
 Legacy commands (Python CLI; need `enable-legacy-winter = true` in .winter/config.toml):
   winter [PYTHON-OPTION...] <COMMAND> [ARG...]
@@ -130,6 +138,14 @@ fn command(identity: &CliIdentity) -> Command {
                 .long("verbose")
                 .action(ArgAction::Count)
                 .help("Report launcher diagnostics on stderr; give it before the command"),
+        )
+        .arg(
+            Arg::new("offline")
+                .long("offline")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "Contact no release source (or WINTER_OFFLINE=1); give it before the command",
+                ),
         )
         .subcommand(install_command())
         .after_help(after_help)
@@ -175,9 +191,10 @@ fn control(parsed: Result<ArgMatches, clap::Error>) -> Result<Control, UsageErro
 
 /// Routes `argv` (including `argv[0]`, which is discarded undecoded) by its native tokens.
 ///
-/// The route is chosen from an initial `--winter=PATH`, leading `--verbose`/`-v` and the token
-/// after them. When that token is an unrecognized option or `--`, the rest is searched only for
-/// a legacy command name; without one, the root parser reads the whole vector that follows the
+/// The route is chosen from an initial `--winter=PATH`, leading `--verbose`/`-v`/`--offline`,
+/// in any order and repeated, and the token after them. Every leading `--offline` is removed
+/// from the arguments a route carries; verbosity stays where it was. When that token is an
+/// unrecognized option or `--`, the rest is searched only for a legacy command name; without one, the root parser reads the whole vector that follows the
 /// source control. The root parser also reads a registered platform command's arguments. No
 /// path is resolved and nothing is looked up.
 pub fn classify(
@@ -193,13 +210,20 @@ fn classify_with(
     mut args: Vec<OsString>,
 ) -> Result<Classification, UsageError> {
     let source_override = take_source_override(&mut command, &mut args)?;
-    let position = args
+    let leading = args
         .iter()
-        .take_while(|token| *token == "--verbose" || *token == "-v")
+        .take_while(|token| *token == "--verbose" || *token == "-v" || *token == "--offline")
         .count();
+    let mut tail = args.split_off(leading);
+    let before = args.len();
+    args.retain(|token| token != "--offline");
+    let offline = args.len() < before;
+    let position = args.len();
+    args.append(&mut tail);
     let route = select_route(&mut command, args, position, source_override)?;
     Ok(Classification {
         verbose: position > 0,
+        offline,
         route,
     })
 }
@@ -227,7 +251,8 @@ fn take_source_override(
     Ok(Some(path))
 }
 
-/// Selects the route from the token at `position`, the first one after leading verbosity.
+/// Selects the route from the token at `position`, the first one after leading verbosity, any
+/// leading `--offline` already removed.
 fn select_route(
     command: &mut Command,
     mut args: Vec<OsString>,
@@ -416,8 +441,13 @@ pub fn launch_failure_reply(error: LaunchError) -> Reply {
 ///
 /// An uncached selection gains a second line naming the install command that fetches it. When
 /// `inherited` holds the role's release repository variable, whatever its value, the command
-/// unsets it so that it fetches into the cache dispatch searched.
-pub fn dispatch_failure_reply(error: DispatchError, inherited: &[(OsString, OsString)]) -> Reply {
+/// unsets it so that it fetches into the cache dispatch searched. Offline, the line says to run
+/// it with release access.
+pub fn dispatch_failure_reply(
+    error: DispatchError,
+    inherited: &[(OsString, OsString)],
+    access: ReleaseAccess,
+) -> Reply {
     let selected = |selection: &Selection| {
         format!(
             "{} {} (from {})",
@@ -459,22 +489,45 @@ pub fn dispatch_failure_reply(error: DispatchError, inherited: &[(OsString, OsSt
     };
     let mut stderr = format!("winter: cannot run {subject}: {}\n", detail.trim_end());
     if let DispatchError::NotCached { selection, .. } = &error {
-        let key = repo_variable(selection.role);
-        let unset = if inherited.iter().any(|(name, _)| name == key.as_str()) {
-            format!("env -u {key} ")
-        } else {
-            String::new()
-        };
-        stderr.push_str(&format!(
-            "winter: run `{unset}winter install {} {}` to fetch it\n",
-            selection.role.name(),
-            selection.version.as_str()
+        let unset = present_repo_variable(selection.role, inherited);
+        stderr.push_str(&install_hint(
+            selection.role,
+            &selection.version,
+            unset.as_deref(),
+            access,
         ));
     }
     Reply {
         stdout: Vec::new(),
         stderr: stderr.into_bytes(),
         exit_code,
+    }
+}
+
+/// The role's release repository variable when `inherited` holds it, whatever its value.
+fn present_repo_variable(role: Role, inherited: &[(OsString, OsString)]) -> Option<String> {
+    let key = repo_variable(role);
+    inherited
+        .iter()
+        .any(|(name, _)| name == key.as_str())
+        .then_some(key)
+}
+
+/// The line naming the install command that fetches `version` of `role` into the cache the
+/// caller searched, first unsetting `unset` when given.
+fn install_hint(
+    role: Role,
+    version: &Version,
+    unset: Option<&str>,
+    access: ReleaseAccess,
+) -> String {
+    let unset = unset.map_or_else(String::new, |key| format!("env -u {key} "));
+    let command = format!("{unset}winter install {} {}", role.name(), version.as_str());
+    match access {
+        ReleaseAccess::Online => format!("winter: run `{command}` to fetch it\n"),
+        ReleaseAccess::Offline => {
+            format!("winter: run `{command}` without --offline or {OFFLINE_VARIABLE} to fetch it\n")
+        }
     }
 }
 
@@ -519,7 +572,15 @@ pub fn legacy_failure_reply(error: LegacyError) -> Reply {
 /// Renders the reply for an install: one outcome line per role on stdout, and on stderr a
 /// diagnostic per failed role and unsynced publication, in role order. Exit 1 when a role
 /// failed or nothing was selected.
-pub fn install_reply(report: InstallReport) -> Reply {
+///
+/// A release an offline install could not find gains a line naming the install command to run
+/// with release access. When `inherited` holds the role's release repository variable,
+/// whatever its value, the command unsets it so that it fetches into the same cache.
+pub fn install_reply(report: InstallReport, inherited: &[(OsString, OsString)]) -> Reply {
+    render_install(report, |role| present_repo_variable(role, inherited))
+}
+
+fn render_install(report: InstallReport, unset: impl Fn(Role) -> Option<String>) -> Reply {
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut exit_code = 0;
@@ -553,6 +614,19 @@ pub fn install_reply(report: InstallReport) -> Reply {
                 cause.trim_end()
             ));
         }
+        if let Err(InstallFailure::Install(InstallError::Source {
+            release,
+            cause: SourceError::Offline,
+        })) = &entry.result
+        {
+            let unset = unset(release.role);
+            stderr.push_str(&install_hint(
+                release.role,
+                &release.version,
+                unset.as_deref(),
+                ReleaseAccess::Offline,
+            ));
+        }
     }
     if let Some(searched) = &report.unselected {
         exit_code = 1;
@@ -570,9 +644,10 @@ pub fn install_reply(report: InstallReport) -> Reply {
 }
 
 /// Renders [`install_reply`] for a request rehearsed from `fork` into its cache `home`, led on
-/// stderr by the line that names both.
+/// stderr by the line that names both. The install command an offline miss names keeps the
+/// fork's variable, which selects that cache again.
 pub fn rehearsal_reply(fork: &ReleaseFork, home: &Path, report: InstallReport) -> Reply {
-    let mut reply = install_reply(report);
+    let mut reply = render_install(report, |_| None);
     let mut stderr = format!(
         "winter: {} rehearsal from {}; XDG_CACHE_HOME={}\n",
         fork.role().name(),
@@ -664,6 +739,9 @@ mod tests {
             "Python only",
             "winter init",
             "-v, --verbose",
+            "--offline",
+            "WINTER_OFFLINE=1",
+            "accepts 0 or 1",
             "-h, --help",
             "-V, --version",
         ] {
@@ -953,6 +1031,7 @@ mod tests {
                     "-V",
                     "-v",
                     "--verbose",
+                    "--offline",
                     "--winter=x",
                     "--winter",
                     "ws",
@@ -960,7 +1039,7 @@ mod tests {
                     "sample",
                     "hub",
                 ];
-                let mut full = argv(&["-v", "--verbose", group]);
+                let mut full = argv(&["-v", "--offline", "--verbose", group]);
                 full.extend(os_args(&tail));
                 full.push(native(b"\xff\xfe"));
                 let mut want = os_args(&tail);
@@ -969,10 +1048,85 @@ mod tests {
                     classify(full, &ID).unwrap(),
                     Classification {
                         verbose: true,
+                        offline: true,
                         route: Route::Modern(DispatchRequest { role, args: want }),
                     }
                 );
             }
+        }
+
+        #[test]
+        fn leading_offline_is_consumed_in_any_order_and_repetition() {
+            let flags = |args: &[&str]| {
+                let classification = run(args).unwrap();
+                (classification.verbose, classification.offline)
+            };
+            for (args, want) in [
+                (&["hub"][..], (false, false)),
+                (&["--offline", "hub"], (false, true)),
+                (&["--offline", "--offline", "hub"], (false, true)),
+                (&["--offline", "-v", "hub"], (true, true)),
+                (&["-v", "--offline", "--verbose", "hub"], (true, true)),
+                (&["--winter=x", "--offline", "ws"], (false, true)),
+                (&["hub", "--offline"], (false, false)),
+                (&["--opt", "--offline", "ws"], (false, false)),
+                (&["--offline=1", "ws"], (false, false)),
+                (&["--offline", "install"], (false, true)),
+            ] {
+                assert_eq!(flags(args), want, "{args:?}");
+            }
+            for args in [
+                &["--offline", "hub", "x"][..],
+                &["--offline", "--offline", "hub", "x"],
+            ] {
+                assert_eq!(route(args), modern(Role::Hub, &["x"]), "{args:?}");
+            }
+            assert_eq!(
+                route(&["--offline", "hub", "--offline"]),
+                modern(Role::Hub, &["--offline"])
+            );
+        }
+
+        #[test]
+        fn controls_and_usage_errors_accept_the_offline_flag() {
+            for (args, want) in [
+                (&["--offline"][..], answered(Control::Help)),
+                (&["--offline", "--help"], answered(Control::Help)),
+                (
+                    &["--offline", "-v", "--version"],
+                    answered(Control::Version),
+                ),
+                (
+                    &["--offline", "install", "--help"],
+                    answered(Control::InstallHelp),
+                ),
+            ] {
+                assert_eq!(route(args), want, "{args:?}");
+            }
+            assert_usage(&["--offline", "unknown"], "unknown");
+            assert_usage(&["--offline", "install", "hub"], "VERSION");
+            assert_usage(&["install", "--offline"], "--offline");
+        }
+
+        #[test]
+        fn legacy_and_sample_tails_lose_only_the_leading_offline_flag() {
+            for (args, want) in [
+                (
+                    &["--offline", "ws", "--offline"][..],
+                    &["ws", "--offline"][..],
+                ),
+                (&["-v", "--offline", "-v", "ws"], &["-v", "-v", "ws"]),
+                (
+                    &["--offline", "--opt", "--offline", "env"],
+                    &["--opt", "--offline", "env"],
+                ),
+            ] {
+                assert_eq!(route(args), forwarded(want), "{args:?}");
+            }
+            assert_eq!(
+                route(&["--winter=a", "--offline", "-v", "init", "x"]),
+                legacy(&["-v", "init", "x"], Some("a"), Some(1))
+            );
         }
 
         #[test]
@@ -1229,6 +1383,7 @@ mod tests {
             assert_usage(&["sample"], "sample");
             assert_usage(&["-v", "sample", "ws"], "sample");
             assert_usage(&["--winter=x", "sample"], "sample");
+            assert_usage(&["--offline", "sample"], "sample");
         }
 
         #[cfg(feature = "dev-sample")]
@@ -1244,6 +1399,17 @@ mod tests {
                 Route::Foundation(Request::Sample(want))
             );
             assert_usage(&["--winter=x", "sample"], "sample");
+            let mut full = argv(&["--offline", "-v", "sample", "--offline", "x"]);
+            full.push(native(b"\xff"));
+            let want = SampleRequest {
+                args: full[4..].to_vec(),
+            };
+            let classification = classify(full, &ID).unwrap();
+            assert!(classification.offline && classification.verbose);
+            assert_eq!(
+                classification.route,
+                Route::Foundation(Request::Sample(want))
+            );
         }
     }
 
@@ -1372,7 +1538,7 @@ mod tests {
                 result(Role::Hub, Some("2.0.0"), Ok(InstallOutcome::AlreadyPresent)),
             ];
             assert_eq!(
-                install_reply(report(results)),
+                install_reply(report(results), &[]),
                 reply(
                     "workspace 1.4.0 fetched\nhub 2.0.0 already-present\n",
                     "",
@@ -1385,7 +1551,7 @@ mod tests {
         fn a_sync_warning_alone_keeps_the_install_successful() {
             let results = vec![result(Role::Hub, Some("2.0.0"), warned())];
             assert_eq!(
-                install_reply(report(results)),
+                install_reply(report(results), &[]),
                 reply("hub 2.0.0 fetched\n", WARNING, 0)
             );
         }
@@ -1408,7 +1574,7 @@ mod tests {
                  winter: cannot install runner 1.9.2: not a usable component: refused\n"
             );
             assert_eq!(
-                install_reply(report(results)),
+                install_reply(report(results), &[]),
                 reply(
                     "workspace - failed\nhub 2.0.0 fetched\nrunner 1.9.2 failed\n",
                     &stderr,
@@ -1483,10 +1649,96 @@ mod tests {
                     Err(InstallFailure::Install(error)),
                 )];
                 assert_eq!(
-                    install_reply(report(results)),
+                    install_reply(report(results), &[]),
                     reply("runner 1.9.2 failed\n", &line, 1)
                 );
             }
+        }
+
+        fn offline(role: Role, selected: &str) -> RoleResult {
+            let release = Release {
+                role,
+                version: version(selected),
+                target: "test-target",
+            };
+            result(
+                role,
+                Some(selected),
+                Err(InstallFailure::Install(InstallError::Source {
+                    release,
+                    cause: SourceError::Offline,
+                })),
+            )
+        }
+
+        #[test]
+        fn an_offline_miss_names_the_install_to_run_online() {
+            let results = vec![
+                result(
+                    Role::Workspace,
+                    Some("1.4.0"),
+                    Ok(InstallOutcome::AlreadyPresent),
+                ),
+                offline(Role::Hub, "2.0.0"),
+            ];
+            let stderr = "winter: cannot install hub 2.0.0: v2.0.0 is not cached and release \
+                          access is offline\n\
+                          winter: run `winter install hub 2.0.0` without --offline or \
+                          WINTER_OFFLINE to fetch it\n";
+            let want = reply(
+                "workspace 1.4.0 already-present\nhub 2.0.0 failed\n",
+                stderr,
+                1,
+            );
+            assert_eq!(install_reply(report(results), &[]), want);
+        }
+
+        #[test]
+        fn only_the_failed_roles_own_variable_unsets_it_for_the_retry() {
+            let hint = |inherited: &[(&str, &str)]| {
+                let inherited: Vec<(OsString, OsString)> = inherited
+                    .iter()
+                    .map(|(key, value)| (key.into(), value.into()))
+                    .collect();
+                let reply = install_reply(report(vec![offline(Role::Runner, "1.9.2")]), &inherited);
+                let stderr = String::from_utf8(reply.stderr).unwrap();
+                stderr.lines().nth(1).unwrap().to_owned()
+            };
+            let plain = "winter: run `winter install runner 1.9.2` without --offline or \
+                         WINTER_OFFLINE to fetch it";
+            assert_eq!(hint(&[]), plain);
+            assert_eq!(hint(&[("WINTER_HUB_RELEASE_REPO", "a/b")]), plain);
+            for value in ["a/b", "", "https://user:secret@host/r"] {
+                let line = hint(&[("WINTER_RUNNER_RELEASE_REPO", value)]);
+                assert_eq!(
+                    line,
+                    "winter: run `env -u WINTER_RUNNER_RELEASE_REPO winter install runner 1.9.2` \
+                     without --offline or WINTER_OFFLINE to fetch it"
+                );
+                assert!(value.is_empty() || !line.contains(value), "{line}");
+            }
+        }
+
+        #[test]
+        fn an_offline_rehearsal_miss_keeps_its_source_and_the_forks_variable() {
+            let reply = rehearsal_reply(
+                &fork(),
+                Path::new("/k/fork"),
+                report(vec![offline(Role::Hub, "2.0.0")]),
+            );
+            assert_eq!(
+                reply,
+                Reply {
+                    stdout: b"hub 2.0.0 failed\n".to_vec(),
+                    stderr: b"winter: hub rehearsal from example/fork; XDG_CACHE_HOME=/k/fork\n\
+                              winter: cannot install hub 2.0.0: v2.0.0 is not cached and release \
+                              access is offline\n\
+                              winter: run `winter install hub 2.0.0` without --offline or \
+                              WINTER_OFFLINE to fetch it\n"
+                        .to_vec(),
+                    exit_code: 1,
+                }
+            );
         }
 
         #[test]
@@ -1497,7 +1749,7 @@ mod tests {
             };
             let stderr = "winter: cannot install: no version is selected; searched:\n  \
                           /a/.winterrc\n  /xdg/config.toml\n";
-            assert_eq!(install_reply(report), reply("", stderr, 1));
+            assert_eq!(install_reply(report, &[]), reply("", stderr, 1));
         }
 
         fn fork() -> ReleaseFork {
@@ -1618,7 +1870,7 @@ mod tests {
             ),
         ];
         for (error, exit_code, prefix, body) in cases {
-            let reply = dispatch_failure_reply(error, &[]);
+            let reply = dispatch_failure_reply(error, &[], ReleaseAccess::Online);
             let text = String::from_utf8(reply.stderr).unwrap();
             assert!(reply.stdout.is_empty());
             assert_eq!(reply.exit_code, exit_code, "{text}");
@@ -1632,6 +1884,12 @@ mod tests {
 
     #[test]
     fn uncached_failures_render_the_command_that_installs_them() {
+        for access in [ReleaseAccess::Online, ReleaseAccess::Offline] {
+            uncached_failure_hints(access);
+        }
+    }
+
+    fn uncached_failure_hints(access: ReleaseAccess) {
         let reply = |role, inherited: &[(OsString, OsString)]| {
             let error = DispatchError::NotCached {
                 selection: Selection {
@@ -1643,7 +1901,7 @@ mod tests {
                 },
                 dir: "/cache/dir".into(),
             };
-            let reply = dispatch_failure_reply(error, inherited);
+            let reply = dispatch_failure_reply(error, inherited, access);
             assert!(reply.stdout.is_empty());
             assert_eq!(reply.exit_code, 127);
             String::from_utf8(reply.stderr).unwrap()
@@ -1655,11 +1913,15 @@ mod tests {
         ];
         for (role, own) in variables {
             let name = role.name();
+            let online = match access {
+                ReleaseAccess::Online => "",
+                ReleaseAccess::Offline => " without --offline or WINTER_OFFLINE",
+            };
             let lines = |unset: &str| {
                 format!(
                     "winter: cannot run {name}: version 1.9.2 (from /src/pin.toml) is not \
                      cached; expected /cache/dir\n\
-                     winter: run `{unset}winter install {name} 1.9.2` to fetch it\n"
+                     winter: run `{unset}winter install {name} 1.9.2`{online} to fetch it\n"
                 )
             };
             assert_eq!(reply(role, &[]), lines(""));

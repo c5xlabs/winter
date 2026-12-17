@@ -18,8 +18,9 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 
 - `lib.rs` is the facade. It re-exports each public item explicitly; it has no glob exports.
 - The implementation modules are private. Only `sample.rs` is limited to the `dev-sample` feature.
-- `capture.rs` derives the XDG directories from an environment snapshot the caller passes in and renders the reply for
-  an input that cannot be captured. It reads nothing from the process.
+- `capture.rs` derives the release access and the XDG directories from an environment snapshot the caller passes in, and
+  renders the reply for an invalid offline setting and for an input that cannot be captured. It reads nothing from the
+  process.
 - `versions.rs` owns release ordering and discovery, and the separate catalog, cache observation, retirement and user
   defaults ports. Entry, removal and defaults guards encapsulate adapter-owned handles; publication distinguishes a
   committed warning from a rejected write. It also owns `resolve_wanted`, the exact version a request names, and
@@ -31,7 +32,8 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   the staging sweep, the download, the extraction, the manifest rewrite and the publishing rename, and a private
   durability seam for the staged sync, the rename and the parent sync. The release source's host adapter is
   `install/github.rs::GitHubReleases`: HTTPS fetching from release hosts, the role table, redirects, proxy and the
-  release lookup. It is the only code that names `ureq`, `rustls` or `rustls-native-certs`.
+  release lookup. It is the only code that names `ureq`, `rustls` or `rustls-native-certs`. `install.rs::OfflineSource`
+  is the source of an offline install: it refuses every request with `SourceError::Offline` before any connection.
 - `process.rs` also owns ending the launcher by a signal and the record of the standard streams closed at entry, which a
   replacement closes again. `main.rs` takes that record from a load-time initializer, before the Rust runtime reopens
   them, and fails its own writes to them.
@@ -48,7 +50,8 @@ Each step of a dispatch has one owner. A route's rules are the doc comments on t
 
 | Step               | Owner                                                      | Owns                                                                                                                          |
 | ------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Classification     | `cli.rs::classify`                                         | The `Route` (`Foundation`, `Modern` or `Legacy`) and `Classification.verbose`, from tokens alone                              |
+| Classification     | `cli.rs::classify`                                         | The `Route` (`Foundation`, `Modern` or `Legacy`), `Classification.verbose` and `.offline`, from tokens alone                  |
+| Release access     | `capture.rs::release_access`                               | `ReleaseAccess` from the leading `--offline` and `WINTER_OFFLINE` in the snapshot, for dispatch and install only              |
 | Version selection  | `dispatch.rs::resolve`, reading through `selection.rs`     | The `Selection` of a `Role` and the `SelectionSource` file that supplied it; `selection.rs` reads every file that selects one |
 | Version cache      | `dispatch.rs::prepare`                                     | The cached release's directory, the validation of its `component.toml`, and `WINTER_INVOKED_AS`                               |
 | Install            | `install.rs::run_install` and `install/cache.rs`           | Which releases a request installs; the entry judgement, fetch, unpacking and publication of one release                       |
@@ -74,8 +77,10 @@ Each step of a dispatch has one owner. A route's rules are the doc comments on t
 
 A route's inputs and effects are injected through these seams. `crates/cli/src/main.rs` alone reads `std::env` and fills
 `Host` with the host adapters; a test fills the same seam with a double. `main.rs` captures the working directory and
-one environment snapshot only for a route that needs them, and only component dispatch and install derive XDG
-directories. Install captures the working directory only when no release is named.
+one environment snapshot only for a route that needs them, and only component dispatch and install derive release access
+and XDG directories, access first. Install captures the working directory only when no release is named. Controls, usage
+errors, legacy and sample never read `WINTER_OFFLINE`; every route loses the leading `--offline` in classification, and
+none adds an offline variable to the environment it hands over.
 
 | Seam                           | Port                                                                                                                | Host adapter                                    |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
@@ -86,7 +91,7 @@ directories. Install captures the working directory only when no release is name
 | Legacy source lookups          | `LegacyFiles`, private; extends `ConfigFiles` and changes nothing                                                   | `HostFiles`                                     |
 | Dependency synchronizer        | `Synchronizer`, private                                                                                             | `legacy/uv.rs::UvSynchronizer`                  |
 | Legacy setup as a whole        | `LegacySetup`                                                                                                       | `HostLegacySetup`, which composes the two above |
-| Release source                 | `Host.releases`, building a `ReleaseSource` from the snapshot and any `ReleaseFork`                                 | `install/github.rs::GitHubReleases`             |
+| Release source                 | `Host.releases`, building a `ReleaseSource` from the snapshot and any `ReleaseFork`; online install only            | `install/github.rs::GitHubReleases`             |
 | Process replacement            | `Process`                                                                                                           | `UnixProcess`, wrapped by `main.rs::Announcing` |
 | Launcher diagnostics           | `Host.diagnostics`                                                                                                  | `main.rs::Inherited` over descriptor 2          |
 
@@ -134,6 +139,7 @@ formats itself is the verbose line and the diagnostic for a reply it could not w
 | Error                                       | Raised in                                     | Rendered by                                                             | Stderr prefix                                                                                      |
 | ------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `UsageError`                                | `cli.rs`                                      | `usage_reply`                                                           | clap's own rendering                                                                               |
+| `InvalidOffline`                            | `capture.rs::release_access`                  | `invalid_offline_reply`, exit 2                                         | `winter: invalid WINTER_OFFLINE; use 0 or 1`                                                       |
 | `CaptureError`                              | `main.rs`, `capture.rs::xdg_homes`            | `capture_failure_reply`                                                 | `winter: cannot run <group>:` or `winter: cannot run legacy workspace:`                            |
 | `DispatchError`                             | `dispatch.rs`, `selection.rs`                 | `dispatch_failure_reply`                                                | `winter: cannot run <group>:`, with the version and its source file once one is selected           |
 | `LegacyError`                               | `legacy.rs` and its children                  | `legacy_failure_reply`                                                  | `winter: cannot run legacy workspace:`                                                             |
@@ -141,6 +147,11 @@ formats itself is the verbose line and the diagnostic for a reply it could not w
 | `InstallError`, or `InstallFailure::Config` | `install.rs` and its children; `selection.rs` | `install_reply`, led by the source line of `rehearsal_reply` for a fork | `winter: cannot install <role> <version>:`, without the version when its selection file is invalid |
 | Install `CaptureError`                      | `main.rs`, `capture.rs::xdg_homes`            | `install_capture_failure_reply`                                         | `winter: cannot install:`                                                                          |
 | `InvalidReleaseRepo`                        | `install.rs`                                  | `invalid_release_repo_reply`                                            | `winter: cannot install <role> <version>:`                                                         |
+
+A `DispatchError::NotCached`, and an install failing with `SourceError::Offline`, gain a line naming the exact `winter
+install <role> <version>` that fills the cache searched; offline it says to run it without `--offline` or
+`WINTER_OFFLINE`. Outside a rehearsal, the command unsets the role's release repository variable when the snapshot holds
+that key, whatever its value; a rehearsal's command keeps it.
 
 The exit code of each variant is in its renderer, and `main.rs` changes it in two cases. A stream failure exits 1: a
 reply it cannot write, or a verbose line it cannot write, which ends the launch with nothing more

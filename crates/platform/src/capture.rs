@@ -1,9 +1,10 @@
-//! What the caller's capture of host inputs must satisfy: the XDG directories derived from one
-//! environment snapshot, and the reply for an input that cannot be captured. Nothing here reads
-//! the process.
+//! What the caller's capture of host inputs must satisfy: the release access and the XDG
+//! directories derived from one environment snapshot, and the reply for an input that cannot be
+//! captured. Nothing here reads the process.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use crate::cli::Reply;
@@ -25,6 +26,55 @@ pub enum CaptureError {
     Home { variable: &'static str },
     #[error("the system clock is set before the Unix epoch")]
     Clock,
+}
+
+/// The variable that makes every invocation inheriting it offline.
+pub const OFFLINE_VARIABLE: &str = "WINTER_OFFLINE";
+
+/// Whether the launcher may contact a release source during one invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseAccess {
+    Online,
+    /// No release client exists; a missing release is reported, never fetched.
+    Offline,
+}
+
+/// [`OFFLINE_VARIABLE`] holds a value other than empty, `0` or `1`. The value is not kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid WINTER_OFFLINE; use 0 or 1")]
+pub struct InvalidOffline;
+
+/// Derives the release access of one invocation from its leading `--offline` flag and the
+/// `inherited` environment.
+///
+/// The flag makes it offline without reading the variable, whatever its value. Otherwise
+/// [`OFFLINE_VARIABLE`] set to exactly `1` makes it offline, and unset, empty or `0` leaves it
+/// online; any other value is invalid.
+pub fn release_access(
+    flag: bool,
+    inherited: &[(OsString, OsString)],
+) -> Result<ReleaseAccess, InvalidOffline> {
+    if flag {
+        return Ok(ReleaseAccess::Offline);
+    }
+    let value = inherited
+        .iter()
+        .find(|(name, _)| name == OFFLINE_VARIABLE)
+        .map(|(_, value)| value.as_bytes());
+    match value {
+        None | Some(b"" | b"0") => Ok(ReleaseAccess::Online),
+        Some(b"1") => Ok(ReleaseAccess::Offline),
+        Some(_) => Err(InvalidOffline),
+    }
+}
+
+/// Renders the reply for an invalid offline setting, exit 2.
+pub fn invalid_offline_reply(error: InvalidOffline) -> Reply {
+    Reply {
+        stdout: Vec::new(),
+        stderr: format!("winter: {error}\n").into_bytes(),
+        exit_code: 2,
+    }
 }
 
 /// Derives the XDG directories from the `inherited` environment: an absolute `XDG_CONFIG_HOME`
@@ -140,6 +190,65 @@ mod tests {
         let derived = xdg_homes(&[("HOME".into(), native.clone())]).unwrap();
         assert_eq!(derived.config_home, Path::new(&native).join(".config"));
         assert_eq!(derived.cache_home, Path::new(&native).join(".cache"));
+    }
+
+    #[test]
+    fn the_flag_makes_any_setting_offline_without_reading_it() {
+        let native = OsString::from_vec(b"\xff".to_vec());
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("1"),
+            Some("yes"),
+            Some(" 1"),
+        ] {
+            let entries = env(&value
+                .map(|v| ("WINTER_OFFLINE", v))
+                .into_iter()
+                .collect::<Vec<_>>());
+            assert_eq!(
+                release_access(true, &entries),
+                Ok(ReleaseAccess::Offline),
+                "{value:?}"
+            );
+        }
+        let entries = [("WINTER_OFFLINE".into(), native)];
+        assert_eq!(release_access(true, &entries), Ok(ReleaseAccess::Offline));
+    }
+
+    #[test]
+    fn the_variable_accepts_only_unset_empty_zero_and_one() {
+        for (value, access) in [
+            (None, Ok(ReleaseAccess::Online)),
+            (Some(""), Ok(ReleaseAccess::Online)),
+            (Some("0"), Ok(ReleaseAccess::Online)),
+            (Some("1"), Ok(ReleaseAccess::Offline)),
+            (Some("true"), Err(InvalidOffline)),
+            (Some("01"), Err(InvalidOffline)),
+            (Some("1 "), Err(InvalidOffline)),
+            (Some("2"), Err(InvalidOffline)),
+            (Some("no"), Err(InvalidOffline)),
+        ] {
+            let mut entries = vec![("HOME", "/h"), ("WINTER_OFFLINE_X", "bad")];
+            entries.extend(value.map(|v| ("WINTER_OFFLINE", v)));
+            assert_eq!(release_access(false, &env(&entries)), access, "{value:?}");
+        }
+        let native = [(
+            "WINTER_OFFLINE".into(),
+            OsString::from_vec(b"1\xff".to_vec()),
+        )];
+        assert_eq!(release_access(false, &native), Err(InvalidOffline));
+    }
+
+    #[test]
+    fn an_invalid_offline_setting_names_the_accepted_values_and_exits_2() {
+        let reply = invalid_offline_reply(InvalidOffline);
+        assert!(reply.stdout.is_empty() && reply.exit_code == 2);
+        assert_eq!(
+            reply.stderr,
+            b"winter: invalid WINTER_OFFLINE; use 0 or 1\n"
+        );
     }
 
     #[test]

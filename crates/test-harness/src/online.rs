@@ -53,6 +53,8 @@ pub enum OnlineInput<'a> {
     SslCertFile(&'a Path),
     /// The role's `WINTER_<ROLE>_RELEASE_REPO`.
     ReleaseRepo(Role, &'a str),
+    /// `WINTER_OFFLINE`, whatever its value.
+    Offline(&'a str),
 }
 
 /// The network variables of a launch against `source`: both release endpoints and `inputs`.
@@ -83,6 +85,7 @@ pub fn online_environment(
             OnlineInput::NoProxyLowercase(value) => ("no_proxy", value.into()),
             OnlineInput::SslCertFile(path) => ("SSL_CERT_FILE", path.into()),
             OnlineInput::ReleaseRepo(role, value) => (release_repo(role), value.into()),
+            OnlineInput::Offline(value) => ("WINTER_OFFLINE", value.into()),
         };
         environment.insert(name, value);
     }
@@ -177,6 +180,7 @@ mod tests {
             OnlineInput::ReleaseRepo(Role::Workspace, "a/w"),
             OnlineInput::ReleaseRepo(Role::Hub, "a/h"),
             OnlineInput::ReleaseRepo(Role::Runner, "a/r"),
+            OnlineInput::Offline("1"),
         ];
         expected.extend(pairs(&[
             (DOWNLOAD_URL, "https://127.0.0.1:1"),
@@ -194,6 +198,7 @@ mod tests {
             ("WINTER_WORKSPACE_RELEASE_REPO", "a/w"),
             ("WINTER_HUB_RELEASE_REPO", "a/h"),
             ("WINTER_RUNNER_RELEASE_REPO", "a/r"),
+            ("WINTER_OFFLINE", "1"),
         ]));
         let chosen = online_invocation(&fixture, "/bin/true", &source, &inputs);
         assert_eq!(chosen.env, expected);
