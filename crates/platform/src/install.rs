@@ -12,9 +12,9 @@ mod github;
 
 pub use github::GitHubReleases;
 
-use crate::dispatch::{DispatchEnv, DispatchError, Role, resolve};
+use crate::dispatch::{DispatchEnv, DispatchError, Role, Selection, resolve};
 use crate::selection::{ConfigFiles, Version, ViewFiles};
-use crate::versions::Wanted;
+use crate::versions::{DiscoveryError, Wanted};
 
 pub use cache::HostVersionCache;
 
@@ -338,7 +338,8 @@ fn newer_subject(entry: Option<&Path>) -> String {
 #[derive(Debug)]
 pub struct RoleResult {
     pub role: Role,
-    /// `None` when the role's selection file was invalid.
+    /// `None` when no version was resolved: the role's selection file was invalid, or the latest
+    /// release could not be discovered.
     pub version: Option<Version>,
     pub result: Result<InstallOutcome, InstallFailure>,
 }
@@ -349,6 +350,12 @@ pub enum InstallFailure {
     Install(InstallError),
     /// [`DispatchError::InvalidConfig`] from resolving a selected role.
     Config(DispatchError),
+    /// The latest release of `role` on `target` could not be discovered.
+    Discovery {
+        role: Role,
+        target: &'static str,
+        error: DiscoveryError,
+    },
 }
 
 /// The outcome of [`run_install`].
@@ -358,6 +365,9 @@ pub struct InstallReport {
     pub results: Vec<RoleResult>,
     /// Every file searched, when no role had a selection and none failed.
     pub unselected: Option<Vec<PathBuf>>,
+    /// The selection that still names another version after an explicit latest install.
+    /// [`run_install`] never sets it.
+    pub still_selected: Option<Selection>,
 }
 
 /// Installs the releases `scope` asks for into `cache_home` through `cache`.
@@ -393,6 +403,7 @@ pub fn run_install(
             return InstallReport {
                 results: vec![install(role, version)],
                 unselected: None,
+                still_selected: None,
             };
         }
         InstallScope::Selected(env) => env,
@@ -425,6 +436,7 @@ pub fn run_install(
     InstallReport {
         results,
         unselected,
+        still_selected: None,
     }
 }
 

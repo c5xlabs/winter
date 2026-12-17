@@ -25,35 +25,37 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   defaults ports. Entry, removal and defaults guards encapsulate adapter-owned handles; publication distinguishes a
   committed warning from a rejected write. It also owns `resolve_wanted`, the exact version a request names, and
   `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it, and
-  `commit_default`, which saves or removes a user default, locking in the order entry `SH` → `config.toml.lock` `EX`. It
-  owns `prepare_launch`, which modern dispatch takes: it holds the selected release through `ensure_ready`, fetching
-  only that exact release, or, online with no selection at all, names the latest stable release and saves it through
-  `commit_default` before building the handoff from the held entry. `prepare_dispatch`, which `which` takes, holds the
-  selected release through `CacheView` alone, so it can fetch nothing. It owns `list_local`, which reads every role
-  through one `ViewFiles` and inspects each version once, and `list_available`, which reads the catalog and the cache
-  only, and `use_default`, which observes both selections of one role, resolves `latest` through the catalog alone and
-  hands the observed default to `commit_default`, and `current`, which resolves only the effective selection of every
-  role through one `ViewFiles` and inspects only the selected entries. `update_defaults` observes every requested role
-  through one `ViewFiles` before its first discovery and compares each initial default with the latest stable release.
-  Under `check` it stops there; otherwise it hands the default to `commit_default` with a strictly newer release, or
-  rereads it before reporting the role up to date. The catalog's host adapter is `install/github/catalog.rs` on
-  `GitHubReleases`. The user defaults port has one host adapter: the private child
-  `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock, the reread, the key edit and the
-  publishing rename, and a private commit seam for the file sync, the rename and the parent sync. `selection.rs` judges
-  what it reads and writes.
-- `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
-  release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
-  version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement (the shared
-  entry check of `install/cache/view.rs`, applied to an existing entry and to the staged one before it is published),
-  the lock, the staging sweep, the download, the extraction, the manifest rewrite and the publishing rename, and a
-  private durability seam for the staged sync, the rename and the parent sync. Its child `install/cache/view.rs`
-  implements `CacheView` on the same adapter: enumeration, inspection and a shared-locked hold, read by directory
-  descriptor without following links or creating anything. Its retirement adapter owns exclusive removal guards,
-  detachment and cleanup of retired entries; it coordinates with installation through the target lock and with cache
-  holds through the entry-directory lock. The release source's host adapter is `install/github.rs::GitHubReleases`:
-  HTTPS fetching from release hosts, the role table, redirects, proxy and the release lookup. It is the only code that
-  names `ureq`, `rustls` or `rustls-native-certs`. `install.rs::OfflineSource` is the source of an offline install: it
-  refuses every request with `SourceError::Offline` before any connection.
+  `install_resolved`, which observes one role's effective selection, resolves an install that names no exact version and
+  hands the release to `run_install`, and `commit_default`, which saves or removes a user default, locking in the order
+  entry `SH` → `config.toml.lock` `EX`. It owns `prepare_launch`, which modern dispatch takes: it holds the selected
+  release through `ensure_ready`, fetching only that exact release, or, online with no selection at all, names the
+  latest stable release and saves it through `commit_default` before building the handoff from the held entry.
+  `prepare_dispatch`, which `which` takes, holds the selected release through `CacheView` alone, so it can fetch
+  nothing. It owns `list_local`, which reads every role through one `ViewFiles` and inspects each version once, and
+  `list_available`, which reads the catalog and the cache only, and `use_default`, which observes both selections of one
+  role, resolves `latest` through the catalog alone and hands the observed default to `commit_default`, and `current`,
+  which resolves only the effective selection of every role through one `ViewFiles` and inspects only the selected
+  entries. `update_defaults` observes every requested role through one `ViewFiles` before its first discovery and
+  compares each initial default with the latest stable release. Under `check` it stops there; otherwise it hands the
+  default to `commit_default` with a strictly newer release, or rereads it before reporting the role up to date. The
+  catalog's host adapter is `install/github/catalog.rs` on `GitHubReleases`. The user defaults port has one host
+  adapter: the private child `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock, the
+  reread, the key edit and the publishing rename, and a private commit seam for the file sync, the rename and the parent
+  sync. `selection.rs` judges what it reads and writes.
+- `install.rs` holds the install contract, `InstallTarget` among it, and `run_install`, which installs one exact release
+  or walks the selected roles through one `ViewFiles` and resolves no version. It performs no effect itself: the version
+  cache and the release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the
+  adapter of the version-cache port. It owns every filesystem, `flock` and source call of an install: the entry
+  judgement (the shared entry check of `install/cache/view.rs`, applied to an existing entry and to the staged one
+  before it is published), the lock, the staging sweep, the download, the extraction, the manifest rewrite and the
+  publishing rename, and a private durability seam for the staged sync, the rename and the parent sync. Its child
+  `install/cache/view.rs` implements `CacheView` on the same adapter: enumeration, inspection and a shared-locked hold,
+  read by directory descriptor without following links or creating anything. Its retirement adapter owns exclusive
+  removal guards, detachment and cleanup of retired entries; it coordinates with installation through the target lock
+  and with cache holds through the entry-directory lock. The release source's host adapter is
+  `install/github.rs::GitHubReleases`: HTTPS fetching from release hosts, the role table, redirects, proxy and the
+  release lookup. It is the only code that names `ureq`, `rustls` or `rustls-native-certs`. `install.rs::OfflineSource`
+  is the source of an offline install: it refuses every request with `SourceError::Offline` before any connection.
 - `process.rs` also owns ending the launcher by a signal and the record of the standard streams closed at entry, which a
   replacement closes again. `main.rs` takes that record from a load-time initializer, before the Rust runtime reopens
   them, and fails its own writes to them.
@@ -68,24 +70,24 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 
 Each step of a dispatch has one owner. A route's rules are the doc comments on the items named here.
 
-| Step               | Owner                                                      | Owns                                                                                                                                      |
-| ------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| Classification     | `cli.rs::classify`                                         | The `Route` (`Foundation`, `Modern` or `Legacy`), `Classification.verbose` and `.offline`, from tokens alone                              |
-| Release access     | `capture.rs::release_access`                               | `ReleaseAccess` from the leading `--offline` and `WINTER_OFFLINE` in the snapshot, for dispatch, install and management commands          |
-| Version selection  | `dispatch.rs::resolve`, reading through `selection.rs`     | The `Selection` of a `Role` and the `SelectionSource` file that supplied it; `selection.rs` reads every file that selects one             |
-| Version cache      | `versions.rs::prepare_launch` and `dispatch.rs::prepare`   | The acquisition and hold of the selected entry, the first default, and the executable it must name; the release's `WINTER_INVOKED_AS`     |
-| Install            | `install.rs::run_install` and `install/cache.rs`           | Which releases a request installs; the entry judgement, fetch, unpacking and publication of one release                                   |
-| Legacy selection   | `legacy.rs::select`                                        | The `LegacySelection`: the target workspace, the selected source and the original working directory                                       |
-| Legacy setup       | `legacy.rs::prepare_launch`, behind the `LegacySetup` port | The order of lease, synchronization and bootstrap write, and the legacy CLI's environment                                                 |
-| Process descriptor | `process.rs::ExecRequest`                                  | The executable, arguments, working directory, whole environment and descriptors of a replacement                                          |
-| Management         | `versions.rs::which`, through `prepare_dispatch`           | `which`: the executable dispatch would run, from the effective selection and a hold dropped before it returns                             |
-| Management         | `versions.rs::list_local` and `list_available`             | `list`: the local inventory from one observation, or the published releases of one role annotated by inspection                           |
-| Management         | `versions.rs::current`                                     | `current`: each role's effective selection from one observation and one inspection of its selected entry                                  |
-| Management         | `versions.rs::use_default`, through `commit_default`       | `use`: one role's exact user default saved after its entry is held, or that default cleared                                               |
-| Management         | `versions.rs::update_defaults`, through `commit_default`   | `update`: each initial default moved to a newer stable release, or compared with it under `--check`                                       |
-| One-off launch     | `versions.rs::prepare_run`, through `ensure_ready`         | `run`: the handoff of the exact release named on the command line, `SelectionSource::Argument`, acquired without any selection read       |
-| Composition root   | `crates/cli/src/main.rs`                                   | `Host`, the one bundle of host effects, and which of them each route's function (`install`, `manage`, `one_off`, `modern`, `legacy`) uses |
-| Rendering and exit | `cli.rs` and `capture.rs` reply functions, `main.rs`       | See [Errors and replies](#errors-and-replies)                                                                                             |
+| Step               | Owner                                                             | Owns                                                                                                                                      |
+| ------------------ | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Classification     | `cli.rs::classify`                                                | The `Route` (`Foundation`, `Modern` or `Legacy`), `Classification.verbose` and `.offline`, from tokens alone                              |
+| Release access     | `capture.rs::release_access`                                      | `ReleaseAccess` from the leading `--offline` and `WINTER_OFFLINE` in the snapshot, for dispatch, install and management commands          |
+| Version selection  | `dispatch.rs::resolve`, reading through `selection.rs`            | The `Selection` of a `Role` and the `SelectionSource` file that supplied it; `selection.rs` reads every file that selects one             |
+| Version cache      | `versions.rs::prepare_launch` and `dispatch.rs::prepare`          | The acquisition and hold of the selected entry, the first default, and the executable it must name; the release's `WINTER_INVOKED_AS`     |
+| Install            | `install.rs`, `versions.rs::install_resolved`, `install/cache.rs` | Which releases a request installs, resolving a version it does not name; the entry judgement, fetch, unpacking and publication            |
+| Legacy selection   | `legacy.rs::select`                                               | The `LegacySelection`: the target workspace, the selected source and the original working directory                                       |
+| Legacy setup       | `legacy.rs::prepare_launch`, behind the `LegacySetup` port        | The order of lease, synchronization and bootstrap write, and the legacy CLI's environment                                                 |
+| Process descriptor | `process.rs::ExecRequest`                                         | The executable, arguments, working directory, whole environment and descriptors of a replacement                                          |
+| Management         | `versions.rs::which`, through `prepare_dispatch`                  | `which`: the executable dispatch would run, from the effective selection and a hold dropped before it returns                             |
+| Management         | `versions.rs::list_local` and `list_available`                    | `list`: the local inventory from one observation, or the published releases of one role annotated by inspection                           |
+| Management         | `versions.rs::current`                                            | `current`: each role's effective selection from one observation and one inspection of its selected entry                                  |
+| Management         | `versions.rs::use_default`, through `commit_default`              | `use`: one role's exact user default saved after its entry is held, or that default cleared                                               |
+| Management         | `versions.rs::update_defaults`, through `commit_default`          | `update`: each initial default moved to a newer stable release, or compared with it under `--check`                                       |
+| One-off launch     | `versions.rs::prepare_run`, through `ensure_ready`                | `run`: the handoff of the exact release named on the command line, `SelectionSource::Argument`, acquired without any selection read       |
+| Composition root   | `crates/cli/src/main.rs`                                          | `Host`, the one bundle of host effects, and which of them each route's function (`install`, `manage`, `one_off`, `modern`, `legacy`) uses |
+| Rendering and exit | `cli.rs` and `capture.rs` reply functions, `main.rs`              | See [Errors and replies](#errors-and-replies)                                                                                             |
 
 - **Target and selected source.** The target workspace and its permission come from the original working directory;
   `--winter=PATH` changes only `LegacySelection.selected_cli`, which implementation runs. `legacy.rs` owns the rule.
@@ -104,9 +106,9 @@ Each step of a dispatch has one owner. A route's rules are the doc comments on t
 A route's inputs and effects are injected through these seams. `crates/cli/src/main.rs` alone reads `std::env` and fills
 `Host` with the host adapters; a test fills the same seam with a double. `main.rs` captures the working directory and
 one environment snapshot only for a route that needs them, and only component dispatch, install and management commands
-derive release access and XDG directories, access first. Install captures the working directory only when no release is
-named. Controls, usage errors, legacy and sample never read `WINTER_OFFLINE`; every route loses the leading `--offline`
-in classification, and none adds an offline variable to the environment it hands over.
+derive release access and XDG directories, access first. Install captures the working directory unless an exact release
+is named. Controls, usage errors, legacy and sample never read `WINTER_OFFLINE`; every route loses the leading
+`--offline` in classification, and none adds an offline variable to the environment it hands over.
 
 | Seam                           | Port                                                                                                                                                               | Host adapter                                    |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------- |
@@ -135,21 +137,21 @@ snapshot.
 ## Write boundaries
 
 - **Foundation.** A control or a usage error uses no member of `Host`. The sample handoff uses the environment snapshot
-  and the process port, and writes nothing. The install request writes only through `Host.cache`, within the Install
-  boundary. `which` reads through `Host.files` and holds through `Host.view` only, and writes, installs and runs
-  nothing. `list` reads through `Host.files` and inspects through `Host.view` only; `list --available` reads no
-  selection and, online, the catalog of a client built without a fork. Neither holds, writes, installs, requests an
-  asset or runs anything. `current` reads only effective selections through `Host.files` and inspects only their entries
-  through `Host.view`; it holds, writes, installs and runs nothing and builds no release client. `use` writes only the
-  requested role's key of the user configuration, through `Host.defaults`, and, for a set version that is absent and
-  online, its cache entry through `Host.cache`, within the Install boundary; its client is built without a fork, so a
-  repository override changes nothing. It never writes a pin or `.winterrc`, removes no entry, and a clear reaches
-  neither the cache nor a release client. `update` writes, for each role with a strictly newer stable release, the same
-  key and cache entry as an online `use` set, through the same ports and a client built without a fork; an up-to-date
-  role takes no lock and writes nothing, and `update --check` reads selections and the catalog only. `run` reads no
-  selection: it inspects and holds through `Host.view`, installs an absent release only through `Host.cache` from the
-  official source, within the Install boundary, and then replaces the process as a modern dispatch does. It saves no
-  default and renders no install row.
+  and the process port, and writes nothing. The install request reads selections through `Host.files` and writes only
+  through `Host.cache`, within the Install boundary. `which` reads through `Host.files` and holds through `Host.view`
+  only, and writes, installs and runs nothing. `list` reads through `Host.files` and inspects through `Host.view` only;
+  `list --available` reads no selection and, online, the catalog of a client built without a fork. Neither holds,
+  writes, installs, requests an asset or runs anything. `current` reads only effective selections through `Host.files`
+  and inspects only their entries through `Host.view`; it holds, writes, installs and runs nothing and builds no release
+  client. `use` writes only the requested role's key of the user configuration, through `Host.defaults`, and, for a set
+  version that is absent and online, its cache entry through `Host.cache`, within the Install boundary; its client is
+  built without a fork, so a repository override changes nothing. It never writes a pin or `.winterrc`, removes no
+  entry, and a clear reaches neither the cache nor a release client. `update` writes, for each role with a strictly
+  newer stable release, the same key and cache entry as an online `use` set, through the same ports and a client built
+  without a fork; an up-to-date role takes no lock and writes nothing, and `update --check` reads selections and the
+  catalog only. `run` reads no selection: it inspects and holds through `Host.view`, installs an absent release only
+  through `Host.cache` from the official source, within the Install boundary, and then replaces the process as a modern
+  dispatch does. It saves no default and renders no install row.
 - **Modern.** `resolve` and `prepare` hold only a `ConfigFiles`, whose one method reads, and `prepare` is given the held
   entry's own. Offline, `prepare_launch` reaches no release client and writes nothing: a missing selected release is
   refused, and no selection is refused rather than guessed. Online, it writes only two things. A selected release that
@@ -194,25 +196,25 @@ The platform never writes a stream. Each error a route returns is a `thiserror` 
 into `DispatchError::InvalidConfig`. `main.rs` chooses the renderer and alone writes stdout and stderr. The only text it
 formats itself is the verbose line and the diagnostic for a reply it could not write to stdout.
 
-| Error                                                | Raised in                                     | Rendered by                                                             | Stderr prefix                                                                                        |
-| ---------------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `UsageError`                                         | `cli.rs`                                      | `usage_reply`                                                           | clap's own rendering                                                                                 |
-| `InvalidOffline`                                     | `capture.rs::release_access`                  | `invalid_offline_reply`, exit 2                                         | `winter: invalid WINTER_OFFLINE; use 0 or 1`                                                         |
-| `CaptureError`                                       | `main.rs`, `capture.rs::xdg_homes`            | `capture_failure_reply`                                                 | `winter: cannot run <group>:` or `winter: cannot run legacy workspace:`                              |
-| `DispatchError`                                      | `dispatch.rs`, `selection.rs`, `versions.rs`  | `dispatch_failure_reply`                                                | `winter: cannot run <group>:`, with the version and its source file once one is selected             |
-| `LaunchFailure`                                      | `versions.rs::prepare_launch`                 | `group_failure_reply`, exit 126 unless a `DispatchError` decides it     | `winter: cannot run <group> [<version>]:`, naming the listing for no stable release                  |
-| `LegacyError`                                        | `legacy.rs` and its children                  | `legacy_failure_reply`                                                  | `winter: cannot run legacy workspace:`                                                               |
-| `LaunchError`                                        | `sample.rs`                                   | `launch_failure_reply`                                                  | `winter: development sample handoff failed:`                                                         |
-| `InstallError`, or `InstallFailure::Config`          | `install.rs` and its children; `selection.rs` | `install_reply`, led by the source line of `rehearsal_reply` for a fork | `winter: cannot install <role> <version>:`, without the version when its selection file is invalid   |
-| Install `CaptureError`                               | `main.rs`, `capture.rs::xdg_homes`            | `install_capture_failure_reply`                                         | `winter: cannot install:`                                                                            |
-| `InvalidReleaseRepo`                                 | `install.rs`                                  | `invalid_release_repo_reply`                                            | `winter: cannot install <role> <version>:`                                                           |
-| Management `DispatchError`                           | `versions.rs::which` and what it calls        | `manage_failure_reply`, exit 1                                          | `winter: cannot locate <role>:`, with the version and its source file once one is selected           |
-| Management `CaptureError`                            | `main.rs`, `capture.rs::xdg_homes`            | `manage_capture_failure_reply`                                          | `winter: cannot <action> [<role>]:`, the action being `locate`, `list`, `inspect`, `use` or `update` |
-| `ListError`, an invalid listed entry                 | `versions.rs::list_local`                     | `inventory_reply`, exit 1, keeping every other row                      | `winter: cannot list <role>:`, or `winter: cannot list <role> <version>:`                            |
-| `AvailableError`                                     | `versions.rs::list_available`                 | `available_reply`, exit 1, nothing on stdout                            | `winter: cannot list <role>:`, naming the repository and page of a catalog failure                   |
-| `DispatchError` of a role, an invalid selected entry | `versions.rs::current`                        | `current_reply`, exit 1, an `invalid` row, keeping every other role     | `winter: cannot inspect <role>:`, or `winter: cannot inspect <role> <version>:`                      |
-| `ChangeError`, from `use`                            | `versions.rs::use_default`                    | `use_reply`, exit 1, nothing on stdout                                  | `winter: cannot use <role> [<version>]:`, with the listing to inspect, a retry or an install         |
-| `ChangeError`, from `update`                         | `versions.rs::update_defaults`                | `update_reply`, exit 1, keeping every other row                         | `winter: cannot update <role> [<version>]:`, with the same recoveries                                |
+| Error                                                | Raised in                                    | Rendered by                                                             | Stderr prefix                                                                                        |
+| ---------------------------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `UsageError`                                         | `cli.rs`                                     | `usage_reply`                                                           | clap's own rendering                                                                                 |
+| `InvalidOffline`                                     | `capture.rs::release_access`                 | `invalid_offline_reply`, exit 2                                         | `winter: invalid WINTER_OFFLINE; use 0 or 1`                                                         |
+| `CaptureError`                                       | `main.rs`, `capture.rs::xdg_homes`           | `capture_failure_reply`                                                 | `winter: cannot run <group>:` or `winter: cannot run legacy workspace:`                              |
+| `DispatchError`                                      | `dispatch.rs`, `selection.rs`, `versions.rs` | `dispatch_failure_reply`                                                | `winter: cannot run <group>:`, with the version and its source file once one is selected             |
+| `LaunchFailure`                                      | `versions.rs::prepare_launch`                | `group_failure_reply`, exit 126 unless a `DispatchError` decides it     | `winter: cannot run <group> [<version>]:`, naming the listing for no stable release                  |
+| `LegacyError`                                        | `legacy.rs` and its children                 | `legacy_failure_reply`                                                  | `winter: cannot run legacy workspace:`                                                               |
+| `LaunchError`                                        | `sample.rs`                                  | `launch_failure_reply`                                                  | `winter: development sample handoff failed:`                                                         |
+| `InstallError`, or `InstallFailure`                  | `install.rs`, `versions.rs`, `selection.rs`  | `install_reply`, led by the source line of `rehearsal_reply` for a fork | `winter: cannot install <role> <version>:`, without the version when none was resolved               |
+| Install `CaptureError`                               | `main.rs`, `capture.rs::xdg_homes`           | `install_capture_failure_reply`                                         | `winter: cannot install:`                                                                            |
+| `InvalidReleaseRepo`                                 | `install.rs`                                 | `invalid_release_repo_reply`                                            | `winter: cannot install <role> <version>:`                                                           |
+| Management `DispatchError`                           | `versions.rs::which` and what it calls       | `manage_failure_reply`, exit 1                                          | `winter: cannot locate <role>:`, with the version and its source file once one is selected           |
+| Management `CaptureError`                            | `main.rs`, `capture.rs::xdg_homes`           | `manage_capture_failure_reply`                                          | `winter: cannot <action> [<role>]:`, the action being `locate`, `list`, `inspect`, `use` or `update` |
+| `ListError`, an invalid listed entry                 | `versions.rs::list_local`                    | `inventory_reply`, exit 1, keeping every other row                      | `winter: cannot list <role>:`, or `winter: cannot list <role> <version>:`                            |
+| `AvailableError`                                     | `versions.rs::list_available`                | `available_reply`, exit 1, nothing on stdout                            | `winter: cannot list <role>:`, naming the repository and page of a catalog failure                   |
+| `DispatchError` of a role, an invalid selected entry | `versions.rs::current`                       | `current_reply`, exit 1, an `invalid` row, keeping every other role     | `winter: cannot inspect <role>:`, or `winter: cannot inspect <role> <version>:`                      |
+| `ChangeError`, from `use`                            | `versions.rs::use_default`                   | `use_reply`, exit 1, nothing on stdout                                  | `winter: cannot use <role> [<version>]:`, with the listing to inspect, a retry or an install         |
+| `ChangeError`, from `update`                         | `versions.rs::update_defaults`               | `update_reply`, exit 1, keeping every other row                         | `winter: cannot update <role> [<version>]:`, with the same recoveries                                |
 
 A `DispatchError::NoSelection` gains a line naming `winter use <role> <version>`, which selects an installed version.
 Before a modern replacement, or before its failure, `launch_notice` renders each fetch warning, then `winter: saved

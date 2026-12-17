@@ -24,8 +24,8 @@ use winter_platform::{
     Route, RunRequest, UnixProcess, UserDefaults, VersionCache, Wanted, available_reply,
     capture_failure_reply, classify, control_reply, current, current_reply, dispatch_failure_reply,
     fetch_warning_notice, group_failure_reply, install_capture_failure_reply, install_reply,
-    invalid_offline_reply, invalid_release_repo_reply, inventory_reply, launch_notice,
-    legacy_failure_reply, list_available, list_local, manage_capture_failure_reply,
+    install_resolved, invalid_offline_reply, invalid_release_repo_reply, inventory_reply,
+    launch_notice, legacy_failure_reply, list_available, list_local, manage_capture_failure_reply,
     manage_failure_reply, note_closed_standard_streams, prepare_launch, prepare_run,
     rehearsal_reply, release_access, replace_selected, run_install, run_legacy,
     standard_stream_was_closed, terminate_by_signal, update_defaults, update_reply, usage_reply,
@@ -128,8 +128,8 @@ struct Host<'a> {
     /// Receives the launcher's verbose line.
     diagnostics: &'a mut dyn Write,
     /// Builds the one live release client of an online route that needs it, from its snapshot
-    /// and rehearsal fork: the exact source of an install, or the catalog of an available
-    /// listing. An offline route, and every route that reads only local state, never calls it.
+    /// and rehearsal fork: the exact source and release catalog of an install, or the catalog
+    /// of an available listing. An offline route, and every route that reads only local state, never calls it.
     releases: &'a mut ReleaseSources<'a>,
     cache: &'a dyn VersionCache,
     /// The read side of the same cache, which dispatch holds its entry through.
@@ -456,8 +456,10 @@ fn manage(request: Management, offline: bool, host: Host) -> Outcome {
 }
 
 /// Installs component releases into the version cache, or into a fork's own cache when the
-/// named release is rehearsed. Only the unnamed form reads the working directory. Offline, the
-/// same cache home is searched and every absent release is refused by [`OfflineSource`].
+/// named exact release is rehearsed. Every other form reads the working directory, and reads
+/// selections; online, the latest release is discovered through the same client that fetches it.
+/// Offline, the same cache home is searched, every absent release is refused by
+/// [`OfflineSource`] and nothing is discovered.
 fn install(target: InstallTarget, offline: bool, host: Host) -> Outcome {
     let refused = |error| Outcome::from(install_capture_failure_reply(error));
     let inherited = (host.environment)();
@@ -487,39 +489,49 @@ fn install(target: InstallTarget, offline: bool, host: Host) -> Outcome {
         Some(fork) => fork.cache_home(&homes.cache_home),
         None => homes.cache_home.clone(),
     };
-    let source = match access {
-        ReleaseAccess::Online => {
-            (host.releases)(&inherited, fork.as_ref()) as Box<dyn ReleaseSource>
-        }
-        ReleaseAccess::Offline => Box::new(OfflineSource) as Box<dyn ReleaseSource>,
+    // One lazy client serves both the catalog and the exact source.
+    let client = match access {
+        ReleaseAccess::Online => Some((host.releases)(&inherited, fork.as_ref())),
+        ReleaseAccess::Offline => None,
     };
-    let scope = match target {
-        InstallTarget::Named(role, Wanted::Exact(version)) => InstallScope::Release(role, version),
-        InstallTarget::Named(_, Wanted::Latest) | InstallTarget::Effective(_) => {
-            unreachable!("the parser yields no such target")
+    let source = match client.as_deref() {
+        Some(client) => client as &dyn ReleaseSource,
+        None => &OfflineSource,
+    };
+    let install_scope = |scope| run_install(scope, TARGET, &home, host.files, host.cache, source);
+    let report = match target {
+        InstallTarget::Named(role, Wanted::Exact(version)) => {
+            install_scope(InstallScope::Release(role, version))
         }
-        InstallTarget::SelectedRoles => {
+        unpinned => {
             let cwd = match (host.cwd)() {
                 Ok(cwd) => cwd,
                 Err(error) => return refused(CaptureError::WorkingDirectory(error)),
             };
-            InstallScope::Selected(DispatchEnv {
+            let env = DispatchEnv {
                 cwd,
                 config_home: homes.config_home,
                 cache_home: homes.cache_home,
                 target: TARGET,
                 inherited: inherited.clone(),
-            })
+            };
+            let access = match client.as_deref() {
+                Some(client) => Access::Online {
+                    catalog: client,
+                    source: client,
+                },
+                None => Access::Offline,
+            };
+            let resolved = |role, explicit_latest| {
+                install_resolved(role, explicit_latest, &env, host.files, host.cache, access)
+            };
+            match unpinned {
+                InstallTarget::Effective(role) => resolved(role, false),
+                InstallTarget::Named(role, _) => resolved(role, true),
+                InstallTarget::SelectedRoles => install_scope(InstallScope::Selected(env)),
+            }
         }
     };
-    let report = run_install(
-        scope,
-        TARGET,
-        &home,
-        host.files,
-        host.cache,
-        source.as_ref(),
-    );
     match &fork {
         Some(fork) => rehearsal_reply(fork, &home, report),
         None => install_reply(report, &inherited),
@@ -1153,7 +1165,7 @@ mod tests {
             (&["--offline", "install", "--help"], 0),
             (&["--offline", "--version"], 0),
             (&["--offline", "unknown"], 2),
-            (&["--offline", "install", "hub"], 2),
+            (&["--offline", "install", "hub", "v1"], 2),
             (&["unknown"], 2),
             (&["--winter"], 2),
             (&["--winter=x"], 2),
@@ -1845,7 +1857,7 @@ mod tests {
     }
 
     #[test]
-    fn install_route_captures_the_working_directory_for_the_selected_form_only() {
+    fn install_route_captures_the_working_directory_for_every_form_but_named_exact() {
         for args in [
             &["install", "hub", "2.0.0"][..],
             &["-v", "install", "hub", "2.0.0"],
@@ -1863,21 +1875,76 @@ mod tests {
             assert!(ran.diagnostics.is_empty() && ran.replaced.is_empty());
         }
 
-        let ran = Scenario::default().run(&["install"]);
-        assert_eq!(count(&ran, "environment"), 1);
-        assert_eq!(count(&ran, "cwd"), 1);
-        assert_eq!(count(&ran, "releases"), 1);
-        assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1);
-        assert!(ran.events.contains(&"read /work/.winterrc".to_owned()));
+        for args in [&["install"][..], &["install", "hub"]] {
+            let ran = Scenario::default().run(args);
+            assert_eq!(count(&ran, "environment"), 1, "{args:?}");
+            assert_eq!(count(&ran, "cwd"), 1, "{args:?}");
+            assert_eq!(count(&ran, "releases"), 1, "{args:?}");
+            assert_eq!(count(&ran, "catalog Hub"), 0, "{args:?}");
+            assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1, "{args:?}");
+            assert_eq!(count(&ran, "read /work/.winterrc"), 1, "{args:?}");
+            assert_eq!(
+                ran.outcome.reply,
+                reply("hub 1.0.0 already-present\n", "", 0)
+            );
+        }
+    }
+
+    #[test]
+    fn install_route_reads_the_catalog_only_for_latest_or_an_unselected_role() {
+        let ran = Scenario::default().run(&["install", "hub", "latest"]);
+        for event in [
+            "cwd",
+            "releases",
+            "catalog Hub",
+            "cache Hub 2.0.0 in /cache",
+        ] {
+            assert_eq!(count(&ran, event), 1, "{event}: {:?}", ran.events);
+        }
         assert_eq!(
             ran.outcome.reply,
-            reply("hub 1.0.0 already-present\n", "", 0)
+            reply(
+                "hub 2.0.0 already-present\n",
+                "winter: installed hub 2.0.0; 1.0.0 still selected by directory /work/.winterrc\n",
+                0
+            )
+        );
+
+        let ran = Scenario::default().run(&["install", "runner"]);
+        for event in ["cwd", "catalog Runner", "cache Runner 2.0.0 in /cache"] {
+            assert_eq!(count(&ran, event), 1, "{event}: {:?}", ran.events);
+        }
+        assert_eq!(
+            ran.outcome.reply,
+            reply("runner 2.0.0 already-present\n", "", 0)
         );
     }
 
     #[test]
+    fn install_route_reads_no_override_and_no_fork_home_for_an_unpinned_form() {
+        for value in ["a/hub", "https://u:p@host/r"] {
+            for args in [&["install", "hub"][..], &["install", "hub", "latest"]] {
+                let ran = with(&[("WINTER_HUB_RELEASE_REPO", value)]).run(args);
+                assert_eq!(count(&ran, "releases"), 1, "{value} {args:?}");
+                assert!(
+                    ran.events.iter().any(|event| event.ends_with(" in /cache")),
+                    "{:?}",
+                    ran.events
+                );
+                assert_eq!(ran.outcome.reply.exit_code, 0, "{value} {args:?}");
+                assert!(!stderr(&ran).contains("rehearsal"), "{}", stderr(&ran));
+            }
+        }
+    }
+
+    #[test]
     fn install_route_capture_failures_exit_126_before_any_cache_call() {
-        for args in [&["install"][..], &["install", "hub", "2.0.0"]] {
+        for args in [
+            &["install"][..],
+            &["install", "hub"],
+            &["install", "hub", "latest"],
+            &["install", "hub", "2.0.0"],
+        ] {
             let scenario = Scenario {
                 env: vec![],
                 ..Scenario::default()
@@ -1890,18 +1957,24 @@ mod tests {
             assert!(text.starts_with("winter: cannot install: HOME"), "{text}");
         }
 
-        let scenario = Scenario {
-            cwd: None,
-            ..Scenario::default()
-        };
-        let ran = scenario.run(&["install"]);
-        assert_eq!(ran.events, ["environment", "releases", "cwd"]);
-        assert_eq!(ran.outcome.reply.exit_code, 126);
-        let text = stderr(&ran);
-        assert!(
-            text.starts_with("winter: cannot install: ") && text.contains("cwd-cause"),
-            "{text}"
-        );
+        for args in [
+            &["install"][..],
+            &["install", "hub"],
+            &["install", "hub", "latest"],
+        ] {
+            let scenario = Scenario {
+                cwd: None,
+                ..Scenario::default()
+            };
+            let ran = scenario.run(args);
+            assert_eq!(ran.events, ["environment", "releases", "cwd"], "{args:?}");
+            assert_eq!(ran.outcome.reply.exit_code, 126);
+            let text = stderr(&ran);
+            assert!(
+                text.starts_with("winter: cannot install: ") && text.contains("cwd-cause"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -2108,6 +2181,35 @@ mod tests {
             let ran = scenario.run(args);
             assert_eq!(ran.outcome.reply.exit_code, 126, "{args:?}");
             assert!(ran.events.iter().all(|event| !event.starts_with("cache")));
+        }
+    }
+
+    #[test]
+    fn an_offline_unpinned_install_uses_a_selection_and_discovers_nothing() {
+        let ran = Scenario::default().run(&["--offline", "install", "hub"]);
+        assert_eq!(count(&ran, "releases"), 0);
+        assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1);
+        assert_eq!(ran.outcome.reply.exit_code, 0);
+
+        for (args, role) in [
+            (&["--offline", "install", "hub", "latest"][..], "hub"),
+            (&["--offline", "install", "runner"], "runner"),
+        ] {
+            let ran = Scenario::default().run(args);
+            assert_eq!(count(&ran, "releases"), 0, "{args:?}");
+            assert!(ran.events.iter().all(|event| !event.starts_with("cache")));
+            assert_eq!(
+                ran.outcome.reply,
+                reply(
+                    &format!("{role} - failed\n"),
+                    &format!(
+                        "winter: cannot install {role}: release information requires online \
+                         access; omit --offline and unset WINTER_OFFLINE\n"
+                    ),
+                    1
+                ),
+                "{args:?}"
+            );
         }
     }
 

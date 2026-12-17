@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use crate::dispatch::entry_dir;
 use crate::{
     ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest, InstallError,
-    InstallOutcome, Release, ReleaseSource, Role, RoleView, Selection, SelectionSource,
-    SourceError, Version, VersionCache, ViewFiles, prepare, resolve,
+    InstallFailure, InstallOutcome, InstallReport, InstallScope, OfflineSource, Release,
+    ReleaseSource, Role, RoleResult, RoleView, Selection, SelectionSource, SourceError, Version,
+    VersionCache, ViewFiles, prepare, resolve, run_install,
 };
 
 mod defaults;
@@ -165,6 +166,68 @@ pub fn resolve_wanted(
         Wanted::Exact(version) => Ok(version),
         Wanted::Latest => latest_stable(catalog, role, target),
     }
+}
+
+/// Installs the version of `role` that no command line named: the effective selection, or the
+/// latest stable release when the role has none or `explicit_latest` asks for it.
+///
+/// The selection is observed once through `files`, and an invalid one fails the role rather than
+/// counting as none. The catalog is read only to find the latest release, which is never
+/// replaced by a lower one. The resolved release is installed into `env.cache_home` as a named
+/// one is. A successful explicit latest reports the selection that names another version, and no
+/// selection is written.
+pub fn install_resolved(
+    role: Role,
+    explicit_latest: bool,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    cache: &dyn VersionCache,
+    access: Access<'_>,
+) -> InstallReport {
+    let unresolved = |failure| InstallReport {
+        results: vec![RoleResult {
+            role,
+            version: None,
+            result: Err(failure),
+        }],
+        unselected: None,
+        still_selected: None,
+    };
+    let view = ViewFiles::new(files);
+    let selected = match view.effective(role, env) {
+        Ok(selected) => selected,
+        Err(error) => return unresolved(InstallFailure::Config(error)),
+    };
+    let (catalog, source): (Option<&dyn ReleaseCatalog>, &dyn ReleaseSource) = match access {
+        Access::Offline => (None, &OfflineSource),
+        Access::Online { catalog, source } => (Some(catalog), source),
+    };
+    let wanted = match &selected {
+        Some(selection) if !explicit_latest => Wanted::Exact(selection.version.clone()),
+        _ => Wanted::Latest,
+    };
+    let version = match resolve_wanted(wanted, role, env.target, catalog) {
+        Ok(version) => version,
+        Err(error) => {
+            return unresolved(InstallFailure::Discovery {
+                role,
+                target: env.target,
+                error,
+            });
+        }
+    };
+    let mut report = run_install(
+        InstallScope::Release(role, version.clone()),
+        env.target,
+        &env.cache_home,
+        &view,
+        cache,
+        source,
+    );
+    let installed = report.results.iter().all(|entry| entry.result.is_ok());
+    report.still_selected =
+        selected.filter(|selection| explicit_latest && installed && selection.version != version);
+    report
 }
 
 /// A fetched release whose published entry may not be durable yet.

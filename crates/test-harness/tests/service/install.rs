@@ -13,9 +13,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use winter_test_harness::{
-    ArchiveVariant, FIXTURE_CA, FixtureConnectProxy, FixtureReleaseSource, HOST_TARGET, Hold,
-    Invocation, Observation, OnlineInput, ProxyVariable, RuntimeFixture, SourceResponse,
-    Termination, TestSignal, build_fixture_archive, invoke, online_invocation, start,
+    ArchiveVariant, CollectionPage, FIXTURE_CA, FixtureConnectProxy, FixtureReleaseSource,
+    HOST_TARGET, Hold, Invocation, Observation, OnlineInput, ProxyVariable, ReleaseRow,
+    RequestKind, RuntimeFixture, SourceResponse, Termination, TestSignal, build_fixture_archive,
+    invoke, online_invocation, start,
 };
 
 use winter_platform::{Limits, Role};
@@ -130,6 +131,17 @@ impl Installer {
             release.archive,
             release.checksum,
         );
+    }
+
+    /// Lists `versions` as the release collection of `repo`, on one page. A listed version has
+    /// assets to fetch only once published.
+    fn list(&self, repo: &str, versions: &[&str]) {
+        let rows: Vec<_> = versions
+            .iter()
+            .map(|version| release_row(repo, version))
+            .collect();
+        self.source
+            .set_collection(repo, vec![CollectionPage::rows(&rows)]);
     }
 
     /// An online launch against the fixture source with `inputs`.
@@ -1331,4 +1343,215 @@ fn attributes(path: &Path) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .map(|name| String::from_utf8_lossy(name).into_owned())
         .collect()
+}
+
+/// A release of `repo` listing the files of every role it serves, flagged as its version reads.
+fn release_row(repo: &str, version: &str) -> ReleaseRow {
+    let executables: &[&str] = match repo {
+        FLEET => &["winter-hub", "winter-runner"],
+        _ => &["winter-workspace"],
+    };
+    let mut row = ReleaseRow::new(&format!("v{version}"));
+    for executable in executables {
+        row = row.uploaded(executable, HOST_TARGET);
+    }
+    row.prerelease = version.contains('-');
+    row
+}
+
+fn collection_requests(source: &FixtureReleaseSource) -> usize {
+    source
+        .requests()
+        .iter()
+        .filter(|request| request.kind == RequestKind::Collection)
+        .count()
+}
+
+#[test]
+fn only_a_literal_exact_install_uses_its_fork_even_at_the_identical_version() {
+    const FORK: &str = "example/workspace-fork";
+    const FLEET_FORK: &str = "example/fleet-fork";
+    let installer = Installer::new();
+    installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
+    installer.publish(FORK, "1.0.0", "winter-workspace");
+    installer.list(WORKSPACE, &["1.0.0"]);
+    let forks = [
+        rehearse(FORK),
+        OnlineInput::ReleaseRepo(Role::Hub, FLEET_FORK),
+        OnlineInput::ReleaseRepo(Role::Runner, FLEET_FORK),
+    ];
+    installer.write("cwd/.winterrc", "[versions]\nworkspace = \"1.0.0\"\n");
+    let official = Installer::version_dir(&installer.cache(), "workspace", "1.0.0");
+    let forked = Installer::version_dir(&installer.fork_home(FORK), "workspace", "1.0.0");
+
+    for (arguments, stdout) in [
+        (&["install"][..], "workspace 1.0.0 fetched\n"),
+        (
+            &["install", "workspace"],
+            "workspace 1.0.0 already-present\n",
+        ),
+        (
+            &["install", "workspace", "latest"],
+            "workspace 1.0.0 already-present\n",
+        ),
+    ] {
+        let stderr = installer.expect_with(&forks, arguments, 0, stdout);
+        assert!(stderr.is_empty(), "{arguments:?}: {stderr}");
+    }
+    assert_eq!(listing(&official), one_entry());
+    assert!(!installer.cache().join("winter/rehearsals").exists());
+
+    let named = ["install", "workspace", "1.0.0"];
+    let stderr = installer.expect_with(&forks, &named, 0, "workspace 1.0.0 fetched\n");
+    assert_eq!(
+        stderr,
+        format!(
+            "winter: workspace rehearsal from {FORK}; XDG_CACHE_HOME={}\n",
+            installer.fork_home(FORK).display()
+        )
+    );
+    assert_eq!(listing(&forked), one_entry());
+    for repo in [WORKSPACE, FORK] {
+        let archive = archive_path(repo, "1.0.0", "winter-workspace");
+        assert_eq!(installer.source.count(&archive), 1, "{repo}");
+    }
+
+    // A malformed value fails only the explicit install of its role.
+    let malformed = [rehearse("not a repository")];
+    for arguments in [
+        &["install"][..],
+        &["install", "workspace"],
+        &["install", "workspace", "latest"],
+    ] {
+        let stdout = "workspace 1.0.0 already-present\n";
+        installer.expect_with(&malformed, arguments, 0, stdout);
+    }
+    let requests = installer.source.requests().len();
+    installer.expect_with(&malformed, &named, 1, "workspace 1.0.0 failed\n");
+    assert_eq!(installer.source.requests().len(), requests);
+}
+
+#[test]
+fn latest_installs_the_highest_stable_release_and_names_the_surviving_selection() {
+    let installer = Installer::new();
+    for version in ["1.0.0", "2.0.0", "3.0.0-rc.1"] {
+        installer.publish(FLEET, version, "winter-hub");
+    }
+    installer.list(FLEET, &["1.0.0", "3.0.0-rc.1", "2.0.0"]);
+    let notice = |word: &str, file: &Path| {
+        format!(
+            "winter: installed hub 2.0.0; 1.0.0 still selected by {word} {}\n",
+            file.display()
+        )
+    };
+
+    // An unselected role resolves to latest, with nothing to note.
+    let stderr = installer.expect(&["install", "hub"], 0, "hub 2.0.0 fetched\n");
+    assert!(stderr.is_empty(), "{stderr}");
+
+    let latest = ["install", "hub", "latest"];
+    let present = "hub 2.0.0 already-present\n";
+    let select = "[versions]\nhub = \"1.0.0\"\n";
+    let user = installer.write("config/winter/config.toml", select);
+    let stderr = installer.expect(&latest, 0, present);
+    assert_eq!(stderr, notice("default", &user));
+    let rc = installer.write("cwd/.winterrc", select);
+    let stderr = installer.expect(&latest, 0, present);
+    assert_eq!(stderr, notice("directory", &rc));
+
+    // Role-only follows the selection without discovery.
+    let discovered = collection_requests(&installer.source);
+    installer.expect(&["install", "hub"], 0, "hub 1.0.0 fetched\n");
+    assert_eq!(collection_requests(&installer.source), discovered);
+
+    installer.publish(WORKSPACE, "1.0.0", "winter-workspace");
+    installer.list(WORKSPACE, &["1.0.0"]);
+    let pin = installer.write(
+        "cwd/.winter/config.toml",
+        "[versions]\nworkspace = \"0.9.0\"\n",
+    );
+    let stderr = installer.expect(
+        &["install", "workspace", "latest"],
+        0,
+        "workspace 1.0.0 fetched\n",
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "winter: installed workspace 1.0.0; 0.9.0 still selected by pin {}\n",
+            pin.display()
+        )
+    );
+    let prerelease = Installer::version_dir(&installer.cache(), "hub", "3.0.0-rc.1");
+    assert!(!prerelease.exists());
+}
+
+#[test]
+fn no_lower_release_is_installed_in_place_of_an_undiscovered_or_unfetchable_latest() {
+    let installer = Installer::new();
+    installer.publish(FLEET, "1.0.0", "winter-hub");
+    let latest = ["install", "hub", "latest"];
+    let failed = "hub - failed\n";
+
+    installer.list(FLEET, &["2.0.0-rc.1"]);
+    let stderr = installer.expect(&latest, 1, failed);
+    assert_eq!(
+        stderr,
+        format!(
+            "winter: cannot install hub: no stable hub release for {HOST_TARGET}; inspect \
+             `winter list hub --available`\n"
+        )
+    );
+
+    installer.source.set_collection(
+        FLEET,
+        vec![
+            CollectionPage::rows(&[release_row(FLEET, "1.0.0")]),
+            CollectionPage::raw("not json"),
+        ],
+    );
+    let stderr = installer.expect(&["install", "hub"], 1, failed);
+    assert_eq!(
+        stderr,
+        format!("winter: cannot install hub: catalog {FLEET}, page 2: invalid catalog page\n")
+    );
+
+    // The winning release lists a checksum that cannot be fetched.
+    installer.list(FLEET, &["1.0.0", "2.0.0"]);
+    let stderr = installer.expect(&latest, 1, "hub 2.0.0 failed\n");
+    assert!(
+        stderr.starts_with("winter: cannot install hub 2.0.0: "),
+        "{stderr}"
+    );
+    let lower = archive_path(FLEET, "1.0.0", "winter-hub");
+    assert_eq!(installer.source.count(&lower), 0);
+    let entry = Installer::version_dir(&installer.cache(), "hub", "1.0.0");
+    assert!(!entry.exists());
+}
+
+#[test]
+fn offline_installs_a_cached_selection_and_discovers_nothing() {
+    let installer = Installer::new();
+    installer.publish(FLEET, "1.0.0", "winter-hub");
+    installer.list(FLEET, &["1.0.0"]);
+    installer.expect(&["install", "hub", "1.0.0"], 0, "hub 1.0.0 fetched\n");
+    installer.write("cwd/.winterrc", "[versions]\nhub = \"1.0.0\"\n");
+    let requests = installer.source.requests().len();
+
+    let cached = ["--offline", "install", "hub"];
+    installer.expect(&cached, 0, "hub 1.0.0 already-present\n");
+    for (arguments, role) in [
+        (&["--offline", "install", "hub", "latest"][..], "hub"),
+        (&["--offline", "install", "runner"], "runner"),
+    ] {
+        let stderr = installer.expect(arguments, 1, &format!("{role} - failed\n"));
+        assert_eq!(
+            stderr,
+            format!(
+                "winter: cannot install {role}: release information requires online access; \
+                 omit --offline and unset WINTER_OFFLINE\n"
+            )
+        );
+    }
+    assert_eq!(installer.source.requests().len(), requests);
 }

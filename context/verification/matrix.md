@@ -34,10 +34,13 @@ Production artifact selection, isolation, wrapper behavior, dispatch and install
 Setup: bootstrapped checkout with Python 3. Success: help and version print, production `sample` exits 2, cached and
 legacy stand-ins are dispatched or refused as described, the target probe and uncached refusal run with `--offline` and
 name the online install, an invalid `WINTER_OFFLINE` exits 2, no decoy marker appears, and a fork's and the official
-stand-in release each install from a loopback source and run from their own cache home. Offline and online exact
-installs sweep only matching removal staging without following a link to an outside-cache decoy; offline makes no
-request and online fetches the absent entry. See [the production exercise](./exercises.md#production-terminal-exercise)
-and [the install exercise](./exercises.md#install-exercise).
+stand-in release each install from a loopback source and run from their own cache home. Role-only install follows the
+selection without a request, offline explicit latest is refused without one, and online explicit latest fetches the
+highest stable release into the official cache and names the selection that still picks another version. Offline and
+online exact installs sweep only matching removal staging without following a link to an outside-cache decoy; offline
+makes no request and online fetches the absent entry. See
+[the production exercise](./exercises.md#production-terminal-exercise) and
+[the install exercise](./exercises.md#install-exercise).
 
 ### `winter:manual-cache-upgrade`
 
