@@ -21,6 +21,8 @@ mod release_source;
 mod retirement;
 #[path = "component/versions.rs"]
 mod versions;
+#[path = "component/which.rs"]
+mod which;
 
 const ID: CliIdentity = CliIdentity {
     version: "7.6.5-component",
@@ -45,6 +47,7 @@ fn reply(args: Vec<OsString>) -> Reply {
     match foundation(args) {
         Ok(Request::Control(control)) => control_reply(control, ID),
         Ok(Request::Install(_)) => panic!("unexpected install request"),
+        Ok(Request::Manage(_)) => panic!("unexpected management request"),
         #[cfg(feature = "dev-sample")]
         Ok(Request::Sample(_)) => panic!("unexpected sample request"),
         Err(error) => usage_reply(error),

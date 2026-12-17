@@ -18,13 +18,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use winter_platform::{
     CacheView, CaptureError, CliIdentity, ConfigFiles, DispatchEnv, DispatchRequest, ExecRequest,
     GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallRequest, InstallScope,
-    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, OfflineSource, Prepared, Process,
-    ReleaseAccess, ReleaseFork, ReleaseSource, Reply, Request, Route, UnixProcess, VersionCache,
-    capture_failure_reply, classify, control_reply, dispatch_failure_reply,
-    install_capture_failure_reply, install_reply, invalid_offline_reply,
-    invalid_release_repo_reply, legacy_failure_reply, note_closed_standard_streams,
-    prepare_dispatch, rehearsal_reply, release_access, replace_selected, run_install, run_legacy,
-    standard_stream_was_closed, terminate_by_signal, usage_reply, xdg_homes,
+    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource,
+    Prepared, Process, ReleaseAccess, ReleaseFork, ReleaseSource, Reply, Request, Route,
+    UnixProcess, VersionCache, capture_failure_reply, classify, control_reply,
+    dispatch_failure_reply, install_capture_failure_reply, install_reply, invalid_offline_reply,
+    invalid_release_repo_reply, legacy_failure_reply, manage_capture_failure_reply,
+    manage_failure_reply, note_closed_standard_streams, prepare_dispatch, rehearsal_reply,
+    release_access, replace_selected, run_install, run_legacy, standard_stream_was_closed,
+    terminate_by_signal, usage_reply, which, which_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};
@@ -158,6 +159,7 @@ fn run(argv: Vec<OsString>, launched: SystemTime, identity: CliIdentity, host: H
     match classification.route {
         Route::Foundation(Request::Control(control)) => control_reply(control, identity).into(),
         Route::Foundation(Request::Install(request)) => install(request, offline, host),
+        Route::Foundation(Request::Manage(request)) => manage(request, offline, host),
         #[cfg(feature = "dev-sample")]
         Route::Foundation(Request::Sample(request)) => {
             match run_sample(request, (host.environment)(), host.process) {
@@ -212,6 +214,40 @@ fn modern(request: DispatchRequest, verbose: bool, offline: bool, host: Host) ->
         return unwritten().into();
     }
     failure(error)
+}
+
+/// Answers a management command. It captures the snapshot, the working directory and the XDG
+/// directories once, reads selections through `Host.files` and the cache through `Host.view`
+/// only, and never builds a release client, installs, writes or replaces the process.
+fn manage(request: Management, offline: bool, host: Host) -> Outcome {
+    let refused = |error| Outcome::from(manage_capture_failure_reply(&request, error));
+    let inherited = (host.environment)();
+    let access = match release_access(offline, &inherited) {
+        Ok(access) => access,
+        Err(error) => return invalid_offline_reply(error).into(),
+    };
+    let cwd = match (host.cwd)() {
+        Ok(cwd) => cwd,
+        Err(error) => return refused(CaptureError::WorkingDirectory(error)),
+    };
+    let homes = match xdg_homes(&inherited) {
+        Ok(homes) => homes,
+        Err(error) => return refused(error),
+    };
+    let env = DispatchEnv {
+        cwd,
+        config_home: homes.config_home,
+        cache_home: homes.cache_home,
+        target: TARGET,
+        inherited,
+    };
+    match &request {
+        Management::Which(role) => match which(*role, &env, host.files, host.view) {
+            Ok(executable) => which_reply(&executable),
+            Err(error) => manage_failure_reply(&request, error, &env.inherited, access),
+        },
+    }
+    .into()
 }
 
 /// Installs component releases into the version cache, or into a fork's own cache when the
@@ -775,6 +811,12 @@ mod tests {
             (&["--winter"], 2),
             (&["--winter=x"], 2),
             (&["--winter=x", "hub"], 2),
+            (&["which", "--help"], 0),
+            (&["--offline", "which", "hub", "-h"], 0),
+            (&["which"], 2),
+            (&["which", "fleet"], 2),
+            (&["which", "hub", "extra"], 2),
+            (&["--winter=x", "which", "hub"], 2),
         ] {
             let scenario = Scenario {
                 cwd: None,
@@ -1008,6 +1050,87 @@ mod tests {
             assert_eq!(ran.outcome.reply.exit_code, code);
             assert!(ran.replaced.is_empty());
         }
+    }
+
+    #[test]
+    fn which_captures_once_holds_and_drops_the_entry_and_writes_the_path() {
+        for args in [&["which", "hub"][..], &["--offline", "-v", "which", "hub"]] {
+            let ran = Scenario::default().run(args);
+            assert_eq!(count(&ran, "environment"), 1, "{args:?}");
+            assert_eq!(count(&ran, "cwd"), 1, "{args:?}");
+            let held = ran
+                .events
+                .iter()
+                .position(|event| event == "hold /cache")
+                .unwrap();
+            assert_eq!(ran.events[held..], ["hold /cache", "unhold"], "{args:?}");
+            assert!(
+                ran.events
+                    .iter()
+                    .all(|e| e != "releases" && !e.starts_with("cache"))
+            );
+            assert!(ran.replaced.is_empty() && ran.setup.is_empty() && ran.diagnostics.is_empty());
+            let mut path = release("/cache")
+                .join("winter-hub")
+                .into_os_string()
+                .into_vec();
+            path.push(b'\n');
+            assert_eq!(ran.outcome.reply.stdout, path);
+            assert!(ran.outcome.reply.stderr.is_empty());
+            assert_eq!(ran.outcome.reply.exit_code, 0);
+        }
+    }
+
+    #[test]
+    fn which_refuses_an_unselected_role_with_exit_1_and_empty_stdout() {
+        let ran = Scenario::default().run(&["which", "runner"]);
+        assert_eq!(ran.outcome.reply.exit_code, 1);
+        assert!(ran.outcome.reply.stdout.is_empty());
+        assert!(stderr(&ran).starts_with("winter: cannot locate runner: no version is selected"));
+        assert!(ran.events.iter().all(|event| !event.starts_with("hold")));
+    }
+
+    #[test]
+    fn which_capture_failures_exit_126_and_reach_no_adapter() {
+        let no_cwd = Scenario {
+            cwd: None,
+            ..Scenario::default()
+        };
+        let no_home = Scenario {
+            env: vec![],
+            ..Scenario::default()
+        };
+        for (scenario, cause) in [(no_cwd, "cwd-cause"), (no_home, "HOME")] {
+            let ran = scenario.run(&["which", "hub"]);
+            let text = stderr(&ran);
+            assert_eq!(ran.outcome.reply.exit_code, 126, "{text}");
+            assert!(ran.outcome.reply.stdout.is_empty());
+            assert!(text.starts_with("winter: cannot locate hub: ") && text.contains(cause));
+            assert!(ran.events.iter().all(|e| e == "environment" || e == "cwd"));
+        }
+        let scenario = Scenario {
+            env: entries(&[
+                ("XDG_CONFIG_HOME", "/c"),
+                ("XDG_CACHE_HOME", "/cache"),
+                ("WINTER_OFFLINE", "yes"),
+            ]),
+            ..Scenario::default()
+        };
+        let ran = scenario.run(&["which", "hub"]);
+        assert_eq!(ran.events, ["environment"]);
+        assert_eq!(ran.outcome.reply.exit_code, 2);
+    }
+
+    #[test]
+    fn an_unwritable_which_path_exits_1() {
+        let ran = Scenario::default().run(&["which", "hub"]);
+        let mut err = Vec::new();
+        assert_eq!(write_reply(&ran.outcome.reply, &mut FailWrite, &mut err), 1);
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .starts_with("winter: failed to write reply")
+        );
     }
 
     #[test]

@@ -159,6 +159,7 @@ Commands run through `cargo dev run -- ...` or `scripts/winter-cli` act on the c
 | Legacy commands              | The nearest `.winter/config.toml` and the selected source tree; no `HOME` or XDG directory needed                     | When stale, the selected source's environment and its lease, which may be outside the workspace                 |
 | `init`                       | The working directory's `tools/winter-cli` or the selected source tree                                                | The working directory's `.winter/config.toml` if absent, then as a legacy command                               |
 | `install`                    | Selections above the working directory (no-argument form only), and the XDG configuration and cache (or under `HOME`) | The caller's version cache, including a sweep of matching abandoned staging even offline; downloads only online |
+| `which <role>`               | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                         | Nothing; it takes and drops a shared lock on the selected entry                                                 |
 
 A legacy synchronization also runs `uv` from `PATH`, which has caches of its own. Exercise dispatch and install only
 inside fixture trees with an isolated `HOME`, XDG directories and `PATH`: by test through the

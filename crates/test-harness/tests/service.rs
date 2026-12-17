@@ -24,6 +24,8 @@ mod refused_entries;
 mod scope_child;
 #[path = "service/stand_ins.rs"]
 mod stand_ins;
+#[path = "service/which.rs"]
+mod which;
 
 fn process_field(pid: libc::pid_t, field: &str) -> Option<String> {
     let fixture = RuntimeFixture::new().ok()?;
