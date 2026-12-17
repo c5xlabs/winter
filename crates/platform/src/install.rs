@@ -13,7 +13,8 @@ mod github;
 pub use github::GitHubReleases;
 
 use crate::dispatch::{DispatchEnv, DispatchError, Role, resolve};
-use crate::selection::{ConfigFiles, Version};
+use crate::selection::{ConfigFiles, Version, ViewFiles};
+use crate::versions::Wanted;
 
 pub use cache::HostVersionCache;
 
@@ -27,6 +28,17 @@ pub struct Release {
 }
 
 /// What a command line asks to install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallTarget {
+    /// Every role that has a selection.
+    SelectedRoles,
+    /// The version selected for one role, or the latest when none is.
+    Effective(Role),
+    /// The version of one role that the command line names.
+    Named(Role, Wanted),
+}
+
+/// One explicitly named release, as [`ReleaseFork::for_request`] binds it to a rehearsal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallRequest {
     /// The one release named on the command line, or `None` for every selected role.
@@ -387,8 +399,10 @@ pub fn run_install(
     };
     let mut results = Vec::new();
     let mut searched = Vec::new();
+    // One observation, so the roles never disagree about a file they share.
+    let view = ViewFiles::new(files);
     for role in Role::ALL {
-        match resolve(role, &env, files) {
+        match resolve(role, &env, &view) {
             Ok(selection) => results.push(install(role, selection.version)),
             Err(DispatchError::NoSelection {
                 searched: consulted,

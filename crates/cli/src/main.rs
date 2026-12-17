@@ -18,18 +18,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use winter_platform::{
     Access, CacheView, CaptureError, Choice, CliIdentity, ConfigFiles, DispatchEnv,
     DispatchRequest, Dispatched, ExecRequest, GitHubReleases, HostFiles, HostLegacySetup,
-    HostUserDefaults, HostVersionCache, InstallRequest, InstallScope, Launch, LegacyEnv,
-    LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource, Prepared, Process,
-    ReleaseAccess, ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request, Route, RunRequest,
-    UnixProcess, UserDefaults, VersionCache, available_reply, capture_failure_reply, classify,
-    control_reply, current, current_reply, dispatch_failure_reply, fetch_warning_notice,
-    group_failure_reply, install_capture_failure_reply, install_reply, invalid_offline_reply,
-    invalid_release_repo_reply, inventory_reply, launch_notice, legacy_failure_reply,
-    list_available, list_local, manage_capture_failure_reply, manage_failure_reply,
-    note_closed_standard_streams, prepare_launch, prepare_run, rehearsal_reply, release_access,
-    replace_selected, run_install, run_legacy, standard_stream_was_closed, terminate_by_signal,
-    update_defaults, update_reply, usage_reply, use_default, use_reply, which, which_reply,
-    xdg_homes,
+    HostUserDefaults, HostVersionCache, InstallRequest, InstallScope, InstallTarget, Launch,
+    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource,
+    Prepared, Process, ReleaseAccess, ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request,
+    Route, RunRequest, UnixProcess, UserDefaults, VersionCache, Wanted, available_reply,
+    capture_failure_reply, classify, control_reply, current, current_reply, dispatch_failure_reply,
+    fetch_warning_notice, group_failure_reply, install_capture_failure_reply, install_reply,
+    invalid_offline_reply, invalid_release_repo_reply, inventory_reply, launch_notice,
+    legacy_failure_reply, list_available, list_local, manage_capture_failure_reply,
+    manage_failure_reply, note_closed_standard_streams, prepare_launch, prepare_run,
+    rehearsal_reply, release_access, replace_selected, run_install, run_legacy,
+    standard_stream_was_closed, terminate_by_signal, update_defaults, update_reply, usage_reply,
+    use_default, use_reply, which, which_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};
@@ -172,7 +172,7 @@ fn run(argv: Vec<OsString>, launched: SystemTime, identity: CliIdentity, host: H
     let offline = classification.offline;
     match classification.route {
         Route::Foundation(Request::Control(control)) => control_reply(control, identity).into(),
-        Route::Foundation(Request::Install(request)) => install(request, offline, host),
+        Route::Foundation(Request::Install(target)) => install(target, offline, host),
         Route::Foundation(Request::Manage(request)) => manage(request, offline, host),
         Route::Foundation(Request::Run(request)) => one_off(request, verbose, offline, host),
         #[cfg(feature = "dev-sample")]
@@ -458,7 +458,7 @@ fn manage(request: Management, offline: bool, host: Host) -> Outcome {
 /// Installs component releases into the version cache, or into a fork's own cache when the
 /// named release is rehearsed. Only the unnamed form reads the working directory. Offline, the
 /// same cache home is searched and every absent release is refused by [`OfflineSource`].
-fn install(request: InstallRequest, offline: bool, host: Host) -> Outcome {
+fn install(target: InstallTarget, offline: bool, host: Host) -> Outcome {
     let refused = |error| Outcome::from(install_capture_failure_reply(error));
     let inherited = (host.environment)();
     let access = match release_access(offline, &inherited) {
@@ -469,14 +469,19 @@ fn install(request: InstallRequest, offline: bool, host: Host) -> Outcome {
         Ok(homes) => homes,
         Err(error) => return refused(error),
     };
-    let fork = match ReleaseFork::for_request(&request, &inherited) {
-        Ok(fork) => fork,
-        Err(error) => {
-            let (_, version) = request
-                .release
-                .expect("only a named release reads an override");
-            return invalid_release_repo_reply(error, &version).into();
+    // Only a literal exact release may be rehearsed: the fork binds from the parsed target,
+    // never from a version resolved later.
+    let fork = match &target {
+        InstallTarget::Named(role, Wanted::Exact(version)) => {
+            let request = InstallRequest {
+                release: Some((*role, version.clone())),
+            };
+            match ReleaseFork::for_request(&request, &inherited) {
+                Ok(fork) => fork,
+                Err(error) => return invalid_release_repo_reply(error, version).into(),
+            }
         }
+        _ => None,
     };
     let home = match &fork {
         Some(fork) => fork.cache_home(&homes.cache_home),
@@ -488,9 +493,12 @@ fn install(request: InstallRequest, offline: bool, host: Host) -> Outcome {
         }
         ReleaseAccess::Offline => Box::new(OfflineSource) as Box<dyn ReleaseSource>,
     };
-    let scope = match request.release {
-        Some((role, version)) => InstallScope::Release(role, version),
-        None => {
+    let scope = match target {
+        InstallTarget::Named(role, Wanted::Exact(version)) => InstallScope::Release(role, version),
+        InstallTarget::Named(_, Wanted::Latest) | InstallTarget::Effective(_) => {
+            unreachable!("the parser yields no such target")
+        }
+        InstallTarget::SelectedRoles => {
             let cwd = match (host.cwd)() {
                 Ok(cwd) => cwd,
                 Err(error) => return refused(CaptureError::WorkingDirectory(error)),

@@ -57,7 +57,7 @@
 //! use winter_platform::{
 //!     Bound, CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
 //!     GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallError, InstallFailure,
-//!     InstallOutcome, InstallReport, InstallRequest, InstallScope, InvalidOffline,
+//!     InstallOutcome, InstallReport, InstallRequest, InstallScope, InstallTarget, InvalidOffline,
 //!     InvalidReleaseRepo, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits,
 //!     OFFLINE_VARIABLE, OfflineSource, Prepared, Process, Release, ReleaseAccess, ReleaseFork,
 //!     ReleaseSource, Role, RoleResult, Selection, SelectionSource, SourceError, UnixProcess,
@@ -107,8 +107,9 @@ pub use dispatch::{
 };
 pub use install::{
     Bound, GitHubReleases, HostVersionCache, InstallError, InstallFailure, InstallOutcome,
-    InstallReport, InstallRequest, InstallScope, InvalidReleaseRepo, Limits, OfflineSource,
-    Release, ReleaseFork, ReleaseSource, RoleResult, SourceError, VersionCache, run_install,
+    InstallReport, InstallRequest, InstallScope, InstallTarget, InvalidReleaseRepo, Limits,
+    OfflineSource, Release, ReleaseFork, ReleaseSource, RoleResult, SourceError, VersionCache,
+    run_install,
 };
 pub use legacy::{HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, run_legacy};
 pub use process::{

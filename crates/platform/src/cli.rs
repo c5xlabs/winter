@@ -12,8 +12,8 @@ use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 use crate::capture::{OFFLINE_VARIABLE, ReleaseAccess};
 use crate::dispatch::{DispatchError, DispatchRequest, HANDOFF, Role, Selection, SelectionSource};
 use crate::install::{
-    InstallError, InstallFailure, InstallOutcome, InstallReport, InstallRequest,
-    InvalidReleaseRepo, ReleaseFork, SourceError, repo_variable,
+    InstallError, InstallFailure, InstallOutcome, InstallReport, InstallTarget, InvalidReleaseRepo,
+    ReleaseFork, SourceError, repo_variable,
 };
 use crate::legacy::{LegacyError, LegacyRequest};
 #[cfg(feature = "dev-sample")]
@@ -58,7 +58,7 @@ pub enum Control {
 pub enum Request {
     Control(Control),
     /// Install component releases into the version cache.
-    Install(InstallRequest),
+    Install(InstallTarget),
     /// Inspect or change the selected and cached component releases.
     Manage(Management),
     /// Run an exact release, whatever is selected.
@@ -521,12 +521,12 @@ fn select_route(
 fn install(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageError> {
     let request = match command.try_get_matches_from_mut(tokens) {
         Ok(matches) => {
-            let release = matches.subcommand_matches("install").and_then(|matches| {
+            let named = matches.subcommand_matches("install").and_then(|matches| {
                 let role = matches.get_one::<Role>("role").copied()?;
                 let version = matches.get_one::<Version>("version")?.clone();
-                Some((role, version))
+                Some(InstallTarget::Named(role, Wanted::Exact(version)))
             });
-            Request::Install(InstallRequest { release })
+            Request::Install(named.unwrap_or(InstallTarget::SelectedRoles))
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::InstallHelp),
         Err(err) => return Err(UsageError(err.render().to_string())),
@@ -2202,8 +2202,11 @@ mod tests {
         }
 
         fn installs(release: Option<(Role, &str)>) -> Route {
-            let release = release.map(|(role, version)| (role, Version::parse(version).unwrap()));
-            Route::Foundation(Request::Install(InstallRequest { release }))
+            let target = release.map_or(InstallTarget::SelectedRoles, |(role, version)| {
+                let version = Version::parse(version).unwrap();
+                InstallTarget::Named(role, Wanted::Exact(version))
+            });
+            Route::Foundation(Request::Install(target))
         }
 
         #[test]
@@ -3570,7 +3573,7 @@ mod tests {
 
     mod install {
         use crate::dispatch::DispatchError;
-        use crate::install::{InstallError, Release, RoleResult, SourceError};
+        use crate::install::{InstallError, InstallRequest, Release, RoleResult, SourceError};
 
         use super::*;
 
