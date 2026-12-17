@@ -107,34 +107,35 @@ mod tests {
         let _gate = leasing();
         for point in [Point::BeforeRename, Point::AfterRename, Point::Cleanup] {
             let home = tempfile::tempdir().unwrap();
-            create_entry(home.path());
+            let home_dir = home.path().canonicalize().unwrap();
+            create_entry(home_dir.as_path());
             let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
-            let mut guard = cache.begin(home.path(), &release()).unwrap();
+            let mut guard = cache.begin(home_dir.as_path(), &release()).unwrap();
             let injection = inject(Action::Fail(point));
             let result = guard.detach();
             if point == Point::BeforeRename {
                 assert!(matches!(result, Err(CacheError::Io(..))));
                 assert_eq!(
-                    fs::read(root(home.path()).join("test-target/data")).unwrap(),
+                    fs::read(root(home_dir.as_path()).join("test-target/data")).unwrap(),
                     b"original"
                 );
-                assert!(staged(home.path()).is_empty());
+                assert!(staged(home_dir.as_path()).is_empty());
             } else {
                 if point == Point::AfterRename {
                     assert!(matches!(result, Ok(Publication::CommittedWithWarning(..))));
                 } else {
                     assert!(matches!(result, Ok(Publication::Committed)));
                 }
-                assert!(!root(home.path()).join("test-target").exists());
+                assert!(!root(home_dir.as_path()).join("test-target").exists());
                 if point == Point::Cleanup {
                     assert!(matches!(
                         guard.finish().unwrap(),
                         Removed::CleanupPending(..)
                     ));
-                    assert_eq!(staged(home.path()).len(), 1);
+                    assert_eq!(staged(home_dir.as_path()).len(), 1);
                     drop(injection);
-                    drop(cache.begin(home.path(), &release()).unwrap());
-                    assert!(staged(home.path()).is_empty());
+                    drop(cache.begin(home_dir.as_path(), &release()).unwrap());
+                    assert!(staged(home_dir.as_path()).is_empty());
                     continue;
                 }
             }
@@ -209,7 +210,8 @@ mod tests {
         for boundary in ["before", "after"] {
             for recovery in ["begin", "install"] {
                 let home = tempfile::tempdir().unwrap();
-                create_entry(home.path());
+                let home_dir = home.path().canonicalize().unwrap();
+                create_entry(home_dir.as_path());
                 let module = module_path!().split_once("::").unwrap().1;
                 let child = Command::new(std::env::current_exe().unwrap())
                     .args([
@@ -218,7 +220,7 @@ mod tests {
                         "--test-threads=1",
                     ])
                     .env_clear()
-                    .env(HOME, home.path())
+                    .env(HOME, home_dir.as_path())
                     .env(BARRIER, boundary)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -227,7 +229,7 @@ mod tests {
                     .unwrap();
                 let mut child = OwnedChild(child);
                 let deadline = Instant::now() + Duration::from_secs(15);
-                while !home.path().join("barrier").exists() {
+                while !home_dir.as_path().join("barrier").exists() {
                     assert!(
                         child.0.try_wait().unwrap().is_none(),
                         "child exited before barrier"
@@ -237,27 +239,34 @@ mod tests {
                 }
                 child.0.kill().unwrap();
                 child.0.wait().unwrap();
-                let entry = root(home.path()).join("test-target");
+                let entry = root(home_dir.as_path()).join("test-target");
                 assert_eq!(entry.exists(), boundary == "before");
-                assert_eq!(staged(home.path()).len(), usize::from(boundary == "after"));
+                assert_eq!(
+                    staged(home_dir.as_path()).len(),
+                    usize::from(boundary == "after")
+                );
                 let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
                 if recovery == "begin" {
-                    drop(cache.begin(home.path(), &release()).unwrap());
+                    drop(cache.begin(home_dir.as_path(), &release()).unwrap());
                     assert_eq!(entry.exists(), boundary == "before");
                 } else if boundary == "before" {
                     assert!(matches!(
-                        cache.install(&release(), home.path(), &source()).unwrap(),
+                        cache
+                            .install(&release(), home_dir.as_path(), &source())
+                            .unwrap(),
                         InstallOutcome::AlreadyPresent
                     ));
                     assert_eq!(fs::read(entry.join("data")).unwrap(), b"original");
                 } else {
                     assert!(matches!(
-                        cache.install(&release(), home.path(), &source()).unwrap(),
+                        cache
+                            .install(&release(), home_dir.as_path(), &source())
+                            .unwrap(),
                         InstallOutcome::Fetched { .. }
                     ));
                 }
-                assert!(staged(home.path()).is_empty());
-                assert!(root(home.path()).join("test-target.lock").exists());
+                assert!(staged(home_dir.as_path()).is_empty());
+                assert!(root(home_dir.as_path()).join("test-target.lock").exists());
             }
         }
     }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use winter_platform::{
     CacheError, CacheView, Entry, EntryFault, HostFiles, HostVersionCache, Limits, Release, Role,
-    Version,
+    Version, ensure_ready,
 };
 use winter_test_harness::{HOST_TARGET, StandIn, write_cached_component};
 
@@ -82,6 +82,30 @@ fn manifest_with(executable: &str, handoff: u32) -> String {
 fn root() -> bool {
     // SAFETY: geteuid takes no arguments.
     unsafe { libc::geteuid() == 0 }
+}
+
+#[test]
+fn ensure_ready_accepts_a_symlinked_cache_home_offline() {
+    let _gate = locking();
+    let tree = Tree::new();
+    tree.write("hub", "1.2.3");
+    let linked_home = tree._dir.path().join("linked-cache");
+    symlink(&tree.home, &linked_home).unwrap();
+    let before = tree.all();
+    let cache = cache();
+
+    let readiness = ensure_ready(&hub(), &linked_home, &cache, &cache, None);
+    assert!(readiness.warning.is_none());
+    let held = readiness.entry.unwrap();
+    assert_eq!(held.release(), &hub());
+    assert_eq!(
+        held.executable(),
+        linked_home
+            .join("winter/versions/hub/1.2.3")
+            .join(HOST_TARGET)
+            .join("bin/winter-hub")
+    );
+    assert_eq!(tree.all(), before);
 }
 
 #[test]

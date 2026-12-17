@@ -3,14 +3,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use winter_platform::{
-    CacheError, CacheView, HostFiles, HostVersionCache, InstallOutcome, Limits, Publication,
-    Release, ReleaseSource, Removed, Retirement, Role, SourceError, Version, VersionCache,
+    CacheError, CacheView, HostFiles, HostVersionCache, InstallError, InstallOutcome, Limits,
+    Publication, Release, ReleaseSource, Removed, Retirement, Role, SourceError, Version,
+    VersionCache,
 };
 use winter_test_harness::{
     ArchiveVariant, HOST_TARGET, StandIn, build_fixture_archive, write_cached_component,
@@ -92,10 +93,24 @@ fn valid_and_corrupt_entries_detach_and_finish_without_touching_siblings() {
         fs::write(sibling.join("keep"), "sibling").unwrap();
         symlink(&sibling, tree.entry().join("outside-link")).unwrap();
         let before = snapshot(&sibling);
+        let entry_inode = fs::metadata(tree.entry()).unwrap().ino();
         let mut removal = cache().begin(&tree.home, &release()).unwrap();
         assert!(matches!(removal.detach().unwrap(), Publication::Committed));
         assert!(!tree.entry().exists());
+        let staged: Vec<_> = fs::read_dir(tree.version())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!(".staging-{HOST_TARGET}-remove-"))
+            })
+            .collect();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(fs::metadata(&staged[0]).unwrap().ino(), entry_inode);
         assert!(matches!(removal.finish().unwrap(), Removed::Detached));
+        assert!(!staged[0].exists());
         assert_eq!(snapshot(&sibling), before);
         assert!(tree.version().is_dir());
         assert!(tree.lock().is_file());
@@ -241,6 +256,39 @@ impl ReleaseSource for ArchiveSource {
         into.write_all(&self.0).unwrap();
         Ok("https://example.invalid/fixture.tar.xz".into())
     }
+}
+
+#[test]
+fn install_waits_for_detached_removal_guard() {
+    let _gate = locking();
+    let tree = Tree::new();
+    tree.write();
+    let archive = build_fixture_archive(
+        "winter-hub",
+        HOST_TARGET,
+        b"#!/bin/sh\nexit 0\n",
+        ArchiveVariant::Valid,
+    )
+    .unwrap();
+    let source = ArchiveSource(archive.archive);
+    let mut removal = cache().begin(&tree.home, &release()).unwrap();
+    assert!(matches!(removal.detach().unwrap(), Publication::Committed));
+    assert!(!tree.entry().exists());
+
+    let start = Instant::now();
+    assert!(matches!(
+        cache().install(&release(), &tree.home, &source),
+        Err(InstallError::LockTimeout { .. })
+    ));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(!tree.entry().exists());
+
+    drop(removal);
+    assert!(matches!(
+        cache().install(&release(), &tree.home, &source).unwrap(),
+        InstallOutcome::Fetched { .. }
+    ));
+    assert!(tree.entry().join("component.toml").is_file());
 }
 
 #[test]

@@ -37,6 +37,7 @@ impl CacheView for HostVersionCache<'_> {
         role: Role,
         target: &'static str,
     ) -> Result<Vec<Version>, CacheError> {
+        validate_target(home, target)?;
         let names = ["winter", "versions", role.name()];
         let root = names
             .iter()
@@ -72,6 +73,7 @@ impl CacheView for HostVersionCache<'_> {
     }
 
     fn inspect(&self, home: &Path, release: &Release) -> Result<Entry, CacheError> {
+        validate_target(home, release.target)?;
         let path = entry_dir(home, release.role, &release.version, release.target);
         let dir = match locate(home, &entry_names(release))? {
             Located::Absent => return Ok(Entry::Absent),
@@ -97,6 +99,7 @@ impl HostVersionCache<'_> {
         release: &Release,
         opened: &dyn Fn(),
     ) -> Result<Held, CacheError> {
+        validate_target(home, release.target)?;
         let path = std::path::absolute(entry_dir(
             home,
             release.role,
@@ -134,6 +137,20 @@ impl HostVersionCache<'_> {
             _guard: dir,
         })
     }
+}
+
+fn validate_target(home: &Path, target: &str) -> Result<(), CacheError> {
+    if target.is_empty()
+        || target == "."
+        || target == ".."
+        || target.as_bytes().contains(&b'/')
+        || target.as_bytes().contains(&0)
+    {
+        return Err(CacheError::Invalid(EntryFault::UnsafePath(
+            home.join(target),
+        )));
+    }
+    Ok(())
 }
 
 fn entry_names(release: &Release) -> [&str; 5] {
@@ -350,7 +367,7 @@ fn locate(home: &Path, names: &[&str]) -> Result<Located, CacheError> {
     let io = |path: &Path, error| CacheError::Io(path.to_owned(), error);
     let mut path = home.to_owned();
     let home_name = c_name(home.as_os_str()).map_err(|error| io(home, error))?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
     // SAFETY: `home_name` is a valid C string.
     let fd = unsafe { libc::open(home_name.as_ptr(), flags) };
     let mut dir = if fd >= 0 {
@@ -646,6 +663,39 @@ mod tests {
         assert!(matches!(
             cache.hold_entry(home.path(), &release(), &remove),
             Err(CacheError::Changed)
+        ));
+    }
+
+    #[test]
+    fn linked_home_is_readable_but_links_below_it_are_refused() {
+        use std::os::unix::fs::symlink;
+        let _gate = leasing();
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        fs::create_dir(&home).unwrap();
+        entry(&home, "winter-hub");
+        let link = fixture.path().join("link");
+        symlink(&home, &link).unwrap();
+        let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+        assert_eq!(cache.versions(&link, Role::Hub, TARGET).unwrap().len(), 1);
+        assert!(matches!(
+            cache.inspect(&link, &release()).unwrap(),
+            Entry::Ready(_)
+        ));
+        drop(cache.hold(&link, &release()).unwrap());
+        fs::rename(home.join("winter"), home.join("real-winter")).unwrap();
+        symlink(home.join("real-winter"), home.join("winter")).unwrap();
+        assert!(matches!(
+            cache.versions(&link, Role::Hub, TARGET),
+            Err(CacheError::Invalid(EntryFault::UnsafePath(_)))
+        ));
+        assert!(matches!(
+            cache.inspect(&link, &release()).unwrap(),
+            Entry::Invalid(EntryFault::UnsafePath(_))
+        ));
+        assert!(matches!(
+            cache.hold(&link, &release()),
+            Err(CacheError::Invalid(EntryFault::UnsafePath(_)))
         ));
     }
 }

@@ -80,6 +80,7 @@ fn walk_parent(
     release: &Release,
     create: bool,
 ) -> Result<(OwnedFd, PathBuf), CacheError> {
+    validate_target(home, release.target)?;
     let names = entry_names(release);
     let absolute = std::path::absolute(home).map_err(|e| CacheError::Io(home.to_owned(), e))?;
     let root = c_name(OsStr::new("/")).unwrap();
@@ -401,18 +402,38 @@ mod tests {
     }
 
     #[test]
+    fn path_targets_are_rejected_without_creating_cache() {
+        let _gate = leasing();
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap().join("new");
+        let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+        for target in ["", ".", "..", "../escape", "a/b", "/absolute", "x\0y"] {
+            let release = Release {
+                target,
+                ..release()
+            };
+            assert!(matches!(
+                cache.begin(&home, &release),
+                Err(CacheError::Invalid(EntryFault::UnsafePath(_)))
+            ));
+            assert!(!home.exists());
+        }
+    }
+
+    #[test]
     fn corrupt_entry_detaches_and_internal_links_do_not_escape() {
         let _gate = leasing();
         let home = tempfile::tempdir().unwrap();
-        let root = home.path().join("winter/versions/hub/1.2.3");
+        let home_dir = home.path().canonicalize().unwrap();
+        let root = home_dir.as_path().join("winter/versions/hub/1.2.3");
         let entry = root.join("test-target");
         fs::create_dir_all(&entry).unwrap();
-        let outside = home.path().join("outside");
+        let outside = home_dir.as_path().join("outside");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("keep"), "keep").unwrap();
         symlink(&outside, entry.join("link")).unwrap();
         let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
-        let mut guard = cache.begin(home.path(), &release()).unwrap();
+        let mut guard = cache.begin(home_dir.as_path(), &release()).unwrap();
         assert!(matches!(guard.detach().unwrap(), Publication::Committed));
         assert!(!entry.exists());
         assert!(matches!(guard.finish().unwrap(), Removed::Detached));
@@ -424,11 +445,14 @@ mod tests {
     fn dropping_guard_preserves_corrupt_entry() {
         let _gate = leasing();
         let home = tempfile::tempdir().unwrap();
-        let entry = home.path().join("winter/versions/hub/1.2.3/test-target");
+        let home_dir = home.path().canonicalize().unwrap();
+        let entry = home_dir
+            .as_path()
+            .join("winter/versions/hub/1.2.3/test-target");
         fs::create_dir_all(&entry).unwrap();
         fs::write(entry.join("data"), "untouched").unwrap();
         let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
-        drop(cache.begin(home.path(), &release()).unwrap());
+        drop(cache.begin(home_dir.as_path(), &release()).unwrap());
         assert_eq!(fs::read(entry.join("data")).unwrap(), b"untouched");
     }
 
@@ -436,7 +460,8 @@ mod tests {
     fn missing_cache_home_creates_only_parents_and_lock() {
         let _gate = leasing();
         let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("new/cache");
+        let root_dir = root.path().canonicalize().unwrap();
+        let home = root_dir.as_path().join("new/cache");
         let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
         let mut guard = cache.begin(&home, &release()).unwrap();
         assert!(matches!(guard.detach().unwrap(), Publication::Unchanged));
@@ -450,9 +475,10 @@ mod tests {
     fn linked_home_ancestor_is_refused_before_creating_anything() {
         let _gate = leasing();
         let root = tempfile::tempdir().unwrap();
-        let outside = root.path().join("outside");
+        let root_dir = root.path().canonicalize().unwrap();
+        let outside = root_dir.as_path().join("outside");
         fs::create_dir(&outside).unwrap();
-        let link = root.path().join("link");
+        let link = root_dir.as_path().join("link");
         symlink(&outside, &link).unwrap();
         let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
         assert!(cache.begin(&link.join("new/cache"), &release()).is_err());
@@ -463,11 +489,12 @@ mod tests {
     fn moved_open_directory_is_not_emptied() {
         let _gate = leasing();
         let home = tempfile::tempdir().unwrap();
-        let original = home.path().join("tree");
-        let moved = home.path().join("moved");
+        let home_dir = home.path().canonicalize().unwrap();
+        let original = home_dir.as_path().join("tree");
+        let moved = home_dir.as_path().join("moved");
         fs::create_dir(&original).unwrap();
         fs::write(original.join("keep"), b"safe").unwrap();
-        let dir = match locate(home.path(), &[]).unwrap() {
+        let dir = match locate(home_dir.as_path(), &[]).unwrap() {
             Located::Dir(dir) => dir,
             _ => panic!("missing fixture"),
         };
@@ -490,12 +517,13 @@ mod tests {
         let _gate = leasing();
         for replace_parent in [false, true] {
             let home = tempfile::tempdir().unwrap();
-            let root = home.path().join("winter/versions/hub/1.2.3");
+            let home_dir = home.path().canonicalize().unwrap();
+            let root = home_dir.as_path().join("winter/versions/hub/1.2.3");
             let entry = root.join("test-target");
             fs::create_dir_all(&entry).unwrap();
             fs::write(entry.join("data"), "untouched").unwrap();
             let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
-            let mut guard = cache.begin(home.path(), &release()).unwrap();
+            let mut guard = cache.begin(home_dir.as_path(), &release()).unwrap();
             let moved = root.with_file_name("old-version");
             if replace_parent {
                 fs::rename(&root, &moved).unwrap();
@@ -518,13 +546,14 @@ mod tests {
     fn lock_replaced_while_waiting_for_entry_refuses_begin() {
         let _gate = leasing();
         let home = tempfile::tempdir().unwrap();
-        let root = home.path().join("winter/versions/hub/1.2.3");
+        let home_dir = home.path().canonicalize().unwrap();
+        let root = home_dir.as_path().join("winter/versions/hub/1.2.3");
         let entry = root.join("test-target");
         fs::create_dir_all(&entry).unwrap();
         let held = File::open(entry).unwrap();
         // SAFETY: held is an open directory.
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
-        let path = home.path().to_owned();
+        let path = home_dir.as_path().to_owned();
         let worker = std::thread::spawn(move || {
             let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
             matches!(cache.begin(&path, &release()), Err(CacheError::Changed))
