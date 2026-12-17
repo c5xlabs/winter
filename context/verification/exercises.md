@@ -93,14 +93,14 @@ exercise if a selection or workspace configuration at or above that tree would b
 	mkdir "$work/gone"
 	cd "$work/gone"
 	rmdir "$work/gone"
-	for args in '' -v -V '--verbose --version'; do
+	for args in '' -v -V '--verbose --version' '--offline --help'; do
 		env -i "$cli" $args
 	done
 
-	# 2. A cached component. The uncached refusal names the directory of the built launcher's target.
+	# 2. A cached component. The uncached refusal, offline, names the directory of the built launcher's target.
 	printf '[versions]\nhub = "1.0.0"\n' >"$work/cwd/.winterrc"
 	cd "$work/cwd"
-	target="$(run hub 2>&1 | sed -n 's|.*; expected .*/||p')"
+	target="$(run --offline hub 2>&1 | sed -n 's|.*; expected .*/||p')"
 	test -n "$target"
 	release="$work/cache/winter/versions/hub/1.0.0/$target"
 	mkdir -p "$release"
@@ -110,7 +110,8 @@ exercise if a selection or workspace configuration at or above that tree would b
 	chmod +x "$release/winter-hub"
 	run -v hub --flag 'a b'
 	mv "$release" "$release.removed"
-	refused 127 hub
+	refused 127 --offline hub
+	if env -i HOME="$work/home" WINTER_OFFLINE=yes "$cli" hub; then exit 1; else test "$?" -eq 2; fi
 
 	# 3. A legacy workspace, a separate source tree and a bootstrap directory.
 	for root in "$work/legacy" "$work/source" "$work/fresh"; do
@@ -141,10 +142,12 @@ exercise if a selection or workspace configuration at or above that tree would b
 
 Confirm each of these in the output:
 
-1. Help lists `workspace`, `hub` and `runner`, the legacy opt-in, `--winter=PATH`, `init` and `-v, --verbose`. The four
-   controls succeed from the deleted directory.
+1. Help lists `workspace`, `hub` and `runner`, the legacy opt-in, `--winter=PATH`, `init`, `-v, --verbose` and
+   `--offline`. The four controls succeed from the deleted directory.
 2. The hub stand-in prints `[--flag][a b][winter hub]` on stdout, and stderr has one `winter: executing` line. Without
-   the cached release the launcher prints `winter: cannot run hub` and nothing else runs.
+   the cached release, `--offline` makes the launcher print `winter: cannot run hub` and the `winter install hub 1.0.0`
+   to run without `--offline` or `WINTER_OFFLINE`, and nothing else runs. `WINTER_OFFLINE=yes` prints `winter: invalid
+   WINTER_OFFLINE; use 0 or 1`.
 3. `ws status` reaches `legacy/tools/winter-cli/.venv/bin/winter` and `service status` reaches the one under `source/`,
    both with `cwd` at `legacy/tools/winter-cli`. `init --json` reaches the entrypoint under `fresh/` with `ws init
    --json`. With the flag removed, `ws status` exits 2 naming `enable-legacy-winter`.

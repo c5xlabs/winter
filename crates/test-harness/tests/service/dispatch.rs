@@ -351,6 +351,76 @@ fn enabled_python_launches_for_every_spelling() {
     assert!(!workspace.decoy_ran());
 }
 
+/// The leading flag is the launcher's alone: it is removed before the component or Python
+/// receives its arguments, the native tail keeps every byte and its own `--offline`, and no
+/// offline variable is added to the environment either receives.
+#[test]
+fn the_offline_flag_is_consumed_and_never_synthesized() {
+    let input = inputs();
+    let workspace = Workspace::new(StandIn::Link(&input.process_fixture));
+    select(&workspace.root.join(".winterrc"), "hub");
+    let executable = cache(
+        &workspace.fixture.path().join("cache"),
+        "hub",
+        StandIn::Copy(&input.process_fixture),
+    );
+    let tail = || vec![OsString::from("--offline"), native(b"\xff"), "--".into()];
+    for leading in [&["--offline"][..], &["--offline", "--offline"]] {
+        let mut args: Vec<OsString> = leading.iter().map(OsString::from).collect();
+        args.push("hub".into());
+        args.extend(tail());
+        let call = workspace.call(&input, &args);
+        let expected = handed_over(&call, "hub");
+        let record = recorded(&observe(call));
+        let mut argv = vec![executable.clone().into_os_string()];
+        argv.extend(tail());
+        assert_eq!(record.argv, argv, "{leading:?}");
+        assert!(record.variable("WINTER_OFFLINE").is_none());
+        assert_eq!(sorted(record.env), expected, "{leading:?}");
+
+        let mut args: Vec<OsString> = leading.iter().map(OsString::from).collect();
+        args.extend(["-v".into(), "ws".into()]);
+        args.extend(tail());
+        let result = observe(workspace.call(&input, &args));
+        assert_eq!(
+            result.termination,
+            Termination::Code(0),
+            "{}",
+            error_text(&result)
+        );
+        let record = Record::decode(&result.stdout).unwrap();
+        let mut argv = vec![
+            workspace.cli.join(".venv/bin/winter").into_os_string(),
+            "-v".into(),
+            "ws".into(),
+        ];
+        argv.extend(tail());
+        assert_eq!(record.argv, argv, "{leading:?}");
+        assert!(record.variable("WINTER_OFFLINE").is_none());
+    }
+    // An inherited setting reaches both unchanged, and an invalid one does not stop Python.
+    for value in ["1", "yes"] {
+        for args in [&["--offline", "hub"][..], &["--offline", "ws"]] {
+            let mut call = workspace.call(&input, args);
+            call.env.insert("WINTER_OFFLINE".into(), value.into());
+            let result = observe(call);
+            assert_eq!(
+                result.termination,
+                Termination::Code(0),
+                "{}",
+                error_text(&result)
+            );
+            let record = Record::decode(&result.stdout).unwrap();
+            assert_eq!(
+                record.variable("WINTER_OFFLINE").map(OsString::as_os_str),
+                Some(std::ffi::OsStr::new(value)),
+                "{args:?}"
+            );
+        }
+    }
+    assert!(!workspace.decoy_ran());
+}
+
 #[test]
 fn init_bootstraps_the_current_directory() {
     let input = inputs();
@@ -366,14 +436,31 @@ fn init_bootstraps_the_current_directory() {
     assert!(!workspace.decoy_ran());
 }
 
+/// The refusals of a missing selection or release, each offline control alone and both
+/// together: a component group never falls back to Python or the `winter` on `PATH`.
 #[test]
 fn explicit_groups_never_fall_back_to_python() {
     let input = inputs();
     // The flag is enabled, and a legacy launch from here would synchronize.
     let workspace = Workspace::new(StandIn::Link(&input.process_fixture));
+    let offline = |role: &str, flag: bool, variable: bool| {
+        let args: Vec<&str> = flag
+            .then_some("--offline")
+            .into_iter()
+            .chain([role])
+            .collect();
+        let mut call = workspace.call(&input, &args);
+        if variable {
+            call.env.insert("WINTER_OFFLINE".into(), "1".into());
+        }
+        call
+    };
+    let controls = [(true, false), (false, true), (true, true)];
     for role in ROLES {
-        let call = workspace.call(&input, &[role]);
-        refused(call, 127, &["winter: cannot run", "no version is selected"]);
+        for (flag, variable) in controls {
+            let call = offline(role, flag, variable);
+            refused(call, 127, &["winter: cannot run", "no version is selected"]);
+        }
     }
     for role in ROLES {
         fs::write(
@@ -381,8 +468,11 @@ fn explicit_groups_never_fall_back_to_python() {
             format!("[versions]\n{role} = \"1.0.0\"\n"),
         )
         .unwrap();
-        let call = workspace.call(&input, &[role]);
-        refused(call, 127, &["winter: cannot run", "is not cached"]);
+        for (flag, variable) in controls {
+            let call = offline(role, flag, variable);
+            let hint = format!("`winter install {role} 1.0.0` without --offline or WINTER_OFFLINE");
+            refused(call, 127, &["winter: cannot run", "is not cached", &hint]);
+        }
         let executable = cache(
             &workspace.fixture.path().join("cache"),
             role,
@@ -390,8 +480,43 @@ fn explicit_groups_never_fall_back_to_python() {
         );
         let release = executable.parent().unwrap().parent().unwrap();
         fs::write(release.join("component.toml"), "role = ").unwrap();
-        let call = workspace.call(&input, &[role]);
+        let call = offline(role, true, true);
         refused(call, 126, &["winter: cannot run", "component.toml"]);
+    }
+    assert!(!workspace.synchronized() && !workspace.decoy_ran());
+}
+
+#[test]
+fn an_invalid_offline_setting_dispatches_nothing() {
+    let input = inputs();
+    let workspace = Workspace::new(StandIn::Link(&input.process_fixture));
+    select(&workspace.root.join(".winterrc"), "hub");
+    cache(
+        &workspace.fixture.path().join("cache"),
+        "hub",
+        StandIn::Copy(&input.process_fixture),
+    );
+    for value in ["yes", "2", "true"] {
+        let mut call = workspace.call(&input, &["hub"]);
+        call.env.insert("WINTER_OFFLINE".into(), value.into());
+        let result = observe(call);
+        assert_eq!(result.termination, Termination::Code(2), "{value}");
+        assert!(result.stdout.is_empty(), "{value}");
+        assert_eq!(
+            result.stderr, b"winter: invalid WINTER_OFFLINE; use 0 or 1\n",
+            "{value}"
+        );
+    }
+    // The flag wins over the setting, and an accepted value dispatches.
+    for (flag, value) in [(true, "yes"), (false, "0"), (false, "")] {
+        let args: Vec<&str> = flag
+            .then_some("--offline")
+            .into_iter()
+            .chain(["hub"])
+            .collect();
+        let mut call = workspace.call(&input, &args);
+        call.env.insert("WINTER_OFFLINE".into(), value.into());
+        recorded(&observe(call));
     }
     assert!(!workspace.synchronized() && !workspace.decoy_ran());
 }

@@ -32,8 +32,9 @@ Steps are in [exercises.md](./exercises.md).
 
 Production artifact selection, isolation, wrapper behavior, dispatch and installation, including a component rehearsal.
 Setup: bootstrapped checkout with Python 3. Success: help and version print, production `sample` exits 2, cached and
-legacy stand-ins are dispatched or refused as described, no decoy marker appears, and a fork's and the official stand-in
-release each install from a loopback source and run from their own cache home. See
+legacy stand-ins are dispatched or refused as described, the target probe and uncached refusal run with `--offline` and
+name the online install, an invalid `WINTER_OFFLINE` exits 2, no decoy marker appears, and a fork's and the official
+stand-in release each install from a loopback source and run from their own cache home. See
 [the production exercise](./exercises.md#production-terminal-exercise) and
 [the install exercise](./exercises.md#install-exercise).
 

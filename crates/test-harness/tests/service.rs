@@ -238,6 +238,8 @@ fn executable_help_and_version() {
         "--winter=PATH",
         "winter init",
         "-v, --verbose",
+        "--offline",
+        "WINTER_OFFLINE=1",
     ] {
         assert!(text.contains(advertised), "missing {advertised}: {text}");
     }
@@ -447,6 +449,51 @@ mod sample {
         assert_eq!(v["env_hex"]["WINTER_SAMPLE_PROBE"], hex(b"probe"));
         assert!(v["env_hex"][PATH_VAR].is_null());
         assert!(result.stderr.is_empty());
+        clean(&fixture);
+    }
+
+    /// The leading flag is removed before the sample's raw tail, which keeps its own, and the
+    /// sample inherits no offline variable the caller did not set.
+    #[test]
+    fn the_leading_offline_flag_is_consumed_and_never_synthesized() {
+        let input = inputs();
+        let fixture = isolated();
+        for leading in [&["--offline"][..], &["-v", "--offline", "--offline"]] {
+            let tail = vec!["inspect".into(), "--offline".into(), os(b"\xff")];
+            let mut c = call(&fixture, &input, tail);
+            let mut args: Vec<OsString> = leading.iter().map(OsString::from).collect();
+            args.append(&mut c.args);
+            c.args = args;
+            let result = invoke(c).unwrap();
+            assert_eq!(result.termination, Termination::Code(0), "{leading:?}");
+            assert_eq!(
+                json(&result)["args_hex"],
+                serde_json::json!([hex(b"inspect"), hex(b"--offline"), hex(b"\xff")]),
+                "{leading:?}"
+            );
+        }
+        // The environment the sample receives: no offline variable is added, and an inherited
+        // one, valid or not, reaches it unchanged.
+        for value in [None, Some("1"), Some("yes")] {
+            let mut c = call(&fixture, &input, vec![]);
+            c.env.insert(PATH_VAR.into(), "/usr/bin/env".into());
+            c.args = vec!["--offline".into(), "sample".into(), "-0".into()];
+            if let Some(value) = value {
+                c.env.insert("WINTER_OFFLINE".into(), value.into());
+            }
+            let result = invoke(c).unwrap();
+            assert_eq!(result.termination, Termination::Code(0), "{value:?}");
+            let offline: Vec<&[u8]> = result
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|entry| entry.starts_with(b"WINTER_OFFLINE="))
+                .collect();
+            let want: Vec<Vec<u8>> = value
+                .map(|value| format!("WINTER_OFFLINE={value}").into_bytes())
+                .into_iter()
+                .collect();
+            assert_eq!(offline, want, "{value:?}");
+        }
         clean(&fixture);
     }
 
