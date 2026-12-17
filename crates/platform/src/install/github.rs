@@ -1,4 +1,4 @@
-//! The host adapter for [`ReleaseSource`]: GitHub release assets and the release lookup over
+//! The host adapter for [`ReleaseSource`] and [`crate::ReleaseCatalog`]: GitHub releases over
 //! HTTP(S), through an optional `CONNECT` proxy.
 //!
 //! This is the only code that names `ureq`, `rustls` or `rustls-native-certs`; every `ureq`
@@ -14,6 +14,8 @@ use ureq::http::Uri;
 
 use super::{Bound, Limits, Release, ReleaseFork, ReleaseSource, SourceError};
 use crate::dispatch::Role;
+
+mod catalog;
 
 const DEFAULT_DOWNLOAD: &str = "https://github.com";
 const DEFAULT_API: &str = "https://api.github.com";
@@ -268,6 +270,7 @@ fn build_proxy(setting: Option<&ProxySetting>, no_proxy: &[String]) -> Option<ur
 
 /// One `GET`'s outcome from the transport.
 struct Response {
+    links: Vec<ureq::http::HeaderValue>,
     status: u16,
     location: Option<String>,
     rate_limit_remaining: Option<String>,
@@ -410,11 +413,24 @@ impl GitHubReleases {
             api.url,
             release.version.as_str()
         );
+        match self.api_get(api, &url) {
+            Ok(response) if response.status == 404 => SourceError::UnknownVersion {
+                repository: repository.to_owned(),
+            },
+            Ok(_) => SourceError::NotPublishedForTarget {
+                repository: repository.to_owned(),
+            },
+            Err(error) => error,
+        }
+    }
+
+    /// Only 200 and 404 have endpoint-specific meanings.
+    fn api_get(&self, api: &Base, url: &str) -> Result<Response, SourceError> {
         let token = self.inputs.token.as_deref().filter(|_| api.is_default);
         let accept = Some("application/vnd.github+json");
         let mut attempt = self.get(
             api,
-            &url,
+            url,
             Headers {
                 accept,
                 bearer: token,
@@ -423,28 +439,20 @@ impl GitHubReleases {
         if token.is_some() && matches!(&attempt, Ok((response, _)) if response.status == 401) {
             attempt = self.get(
                 api,
-                &url,
+                url,
                 Headers {
                     accept,
                     bearer: None,
                 },
             );
         }
-        let (response, url) = match attempt {
-            Ok(done) => done,
-            Err(error) => return error,
-        };
+        let (response, url) = attempt?;
         let limited = matches!(response.status, 403 | 429)
             && response.rate_limit_remaining.as_deref().map(str::trim) == Some("0");
         match response.status {
-            404 => SourceError::UnknownVersion {
-                repository: repository.to_owned(),
-            },
-            200 => SourceError::NotPublishedForTarget {
-                repository: repository.to_owned(),
-            },
-            _ if limited => network(&url, RATE_LIMIT),
-            status => network(&url, &format!("HTTP status {status}")),
+            200 | 404 => Ok(response),
+            _ if limited => Err(network(&url, RATE_LIMIT)),
+            status => Err(network(&url, &format!("HTTP status {status}"))),
         }
     }
 
@@ -719,6 +727,7 @@ impl Transport for UreqTransport {
                 .map(str::to_owned)
         };
         Ok(Response {
+            links: response.headers().get_all("link").iter().cloned().collect(),
             status: response.status().as_u16(),
             location: header("location"),
             rate_limit_remaining: header("x-ratelimit-remaining"),
@@ -737,6 +746,7 @@ mod tests {
 
     use super::*;
     use crate::selection::Version;
+    use crate::{CatalogFault, ReleaseCatalog, latest_stable};
 
     type Seen = Rc<RefCell<Vec<(String, Option<String>, Option<String>)>>>;
 
@@ -761,6 +771,7 @@ mod tests {
 
     fn answer(status: u16, body: &[u8]) -> Result<Response, TransportError> {
         Ok(Response {
+            links: Vec::new(),
             status,
             location: None,
             rate_limit_remaining: None,
@@ -945,6 +956,249 @@ mod tests {
 
     fn lookup_script() -> Vec<Result<Response, TransportError>> {
         vec![answer(404, b""), answer(200, b"{}")]
+    }
+
+    fn row(tag: &str) -> serde_json::Value {
+        serde_json::json!({
+            "tag_name": tag, "draft": false, "prerelease": false, "ignored": 42,
+            "assets": [{"name":"winter-hub-t-t.tar.xz","state":"uploaded"},
+                       {"name":"winter-runner-t-t.tar.xz","state":"uploaded"}]
+        })
+    }
+
+    fn page(rows: &[serde_json::Value], links: &[&str]) -> Result<Response, TransportError> {
+        Ok(Response {
+            links: links.iter().map(|s| s.parse().unwrap()).collect(),
+            ..answer(200, &serde_json::to_vec(rows).unwrap())?
+        })
+    }
+
+    const NEXT: &str = r#"<https://elsewhere.example/path?page=2>; rel="next""#;
+
+    #[test]
+    fn catalog_matches_only_uploaded_role_archives_and_classifies_before_deduplication() {
+        let mut draft = row("v9.0.0");
+        draft["draft"] = true.into();
+        let mut other = row("v8.0.0");
+        other["assets"][0]["name"] = "winter-hub-other.tar.xz".into();
+        let mut pending = row("v7.0.0");
+        pending["assets"][0]["state"] = "starter".into();
+        let mut flagged = row("v6.0.0");
+        flagged["prerelease"] = true.into();
+        let suffix = row("v5.0.0-rc.1");
+        let mut both = suffix.clone();
+        both["prerelease"] = true.into();
+        let rows = [
+            draft,
+            other,
+            pending,
+            flagged,
+            suffix,
+            row("v4"),
+            row("3.0.0"),
+            row("v2.0.0"),
+            row("v1.0.0"),
+        ];
+        let (source, _) = scripted(
+            &[],
+            vec![
+                page(&rows, &[NEXT]),
+                page(&[both, row("v2.0.0")], &[]),
+                page(&rows, &[]),
+                page(&rows, &[]),
+                page(&[], &[]),
+            ],
+        );
+        let found = source.releases(Role::Hub, "t-t").unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|r| (r.version.as_str(), r.prerelease))
+                .collect::<Vec<_>>(),
+            [
+                ("6.0.0", true),
+                ("5.0.0-rc.1", true),
+                ("2.0.0", false),
+                ("1.0.0", false)
+            ]
+        );
+        assert_eq!(
+            latest_stable(Some(&source), Role::Hub, "t-t")
+                .unwrap()
+                .as_str(),
+            "2.0.0"
+        );
+        assert_eq!(source.releases(Role::Runner, "t-t").unwrap(), found);
+        assert!(source.releases(Role::Hub, "t-t").unwrap().is_empty());
+    }
+
+    #[test]
+    fn catalog_requires_every_role_in_the_repository_on_the_same_tag_and_target() {
+        let mut hub_only = row("v3.0.0");
+        hub_only["assets"].as_array_mut().unwrap().remove(1);
+        let mut runner_only = row("v2.0.0");
+        runner_only["assets"].as_array_mut().unwrap().remove(0);
+        let mut workspace = row("v1.0.0");
+        workspace["assets"] =
+            serde_json::json!([{"name":"winter-workspace-t-t.tar.xz","state":"uploaded"}]);
+        for role in Role::ALL {
+            let rows = [hub_only.clone(), runner_only.clone(), workspace.clone()];
+            let (source, _) = scripted(&[], vec![page(&rows, &[])]);
+            let releases = source.releases(role, "t-t").unwrap();
+            if role == Role::Workspace {
+                assert_eq!(releases.len(), 1);
+                assert_eq!(releases[0].version.as_str(), "1.0.0");
+            } else {
+                assert!(releases.is_empty());
+            }
+        }
+    }
+
+    fn catalog_failure(answers: Vec<Result<Response, TransportError>>, page: u32) -> CatalogFault {
+        let error = scripted(&[], answers)
+            .0
+            .releases(Role::Hub, "t-t")
+            .unwrap_err();
+        assert_eq!(
+            (error.repository, error.page),
+            ("c5xlabs/winter-fleet", page)
+        );
+        error.cause
+    }
+
+    #[test]
+    fn catalog_accepts_uri_references_flags_and_extension_relations() {
+        for link in [
+            r#"<?page=2>; rel=next; x-flag"#,
+            r#"</releases?page=2>; x-flag; rel="https://example.org/other next""#,
+            r#"<../releases?%70age=%32>; rel="ne\xt urn:example:other""#,
+        ] {
+            let (source, seen) = scripted(
+                &[],
+                vec![page(&[row("v1.0.0")], &[link]), page(&[row("v2.0.0")], &[])],
+            );
+            let releases = source.releases(Role::Hub, "t-t").unwrap();
+            assert_eq!(releases.len(), 2, "{link}");
+            assert_eq!(seen.borrow().len(), 2);
+        }
+    }
+
+    #[test]
+    fn catalog_only_recognizes_relations_outside_quoted_values() {
+        let link = r#"<https://x/?page=1>; rel=first; title="a, b; rel=\"next\"""#;
+        let (source, _) = scripted(&[], vec![page(&[], &[link])]);
+        assert!(source.releases(Role::Hub, "t-t").unwrap().is_empty());
+    }
+
+    #[test]
+    fn catalog_rejects_incomplete_or_conflicting_pages() {
+        let rows = [row("v1.0.0")];
+        let mut conflict = rows.clone();
+        conflict[0]["prerelease"] = true.into();
+        assert!(
+            matches!(catalog_failure(vec![page(&rows, &[NEXT]), page(&conflict, &[])], 2),
+            CatalogFault::ConflictingTag(v) if v.as_str() == "1.0.0")
+        );
+        let mut missing = rows.clone();
+        missing[0]["assets"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("state");
+        for bad in [
+            answer(200, b"[{}]"),
+            answer(200, br#"[["v1.0.0", false, false, []]]"#),
+            answer(200, br#"[{"tag_name":"v1.0.0","draft":false,"prerelease":false,"assets":[["a","uploaded"]]}]"#),
+            answer(200, b"["),
+            page(&missing, &[]),
+            page(&[], &[NEXT]),
+            page(&rows, &["broken"]),
+            page(&rows, &["<?page=2>; rel; x-flag"]),
+            page(&rows, &["<?page=2>; rel=next; bad flag"]),
+            page(&rows, &[r#"<?page=2>; rel="next /relative-relation""#]),
+            page(&rows, &[r#"<?page=2>; rel="next https://x/%ZZ""#]),
+            page(&rows, &["</bad%ZZ?page=2>; rel=next"]),
+            page(&rows, &["<?page=2&%70age=3>; rel=next"]),
+            page(&rows, &["<?page=2&page>; rel=next"]),
+            page(&rows, &[r#"<https://x/?page=2>; rel=next; title="ok, here"junk"#]),
+            page(&rows, &[r#"<https://x/?page=2>; rel=next; title="not; closed, yet"#]),
+            page(&rows, &["<https://x/?page=2>; rel=next?"]),
+            page(&rows, &[r#"<https://x/?page=2>; rel="next"; bad name=value"#]),
+            page(&rows, &[r#"<https://x/?page=2>; bad/name=value; rel="next""#]),
+            page(&rows, &[r#"<https://x/?page=2>; rel=next; title=a=b"#]),
+            page(&rows, &[r#"<https://x/?page=2>; rel=next; title="unfinished\""#]),
+            page(&rows, &[r#"<https://x/>; rel="next""#]),
+            page(&rows, &[r#"<https://x/?page=3>; rel="next""#]),
+            page(&rows, &[NEXT, r#"<https://y/?page=2>; rel="next""#]),
+            page(&rows, &[r#"<https://x/?page=2&page=3>; rel="next""#]),
+        ] {
+            assert!(matches!(
+                catalog_failure(vec![bad], 1),
+                CatalogFault::InvalidPage
+            ));
+        }
+    }
+
+    #[test]
+    fn catalog_bounds_pages_items_and_bytes_before_filtering() {
+        let pages = (2..=101)
+            .map(|n| {
+                page(
+                    &[row("ignored")],
+                    &[&format!(r#"<https://x/?page={n}>; rel="next""#)],
+                )
+            })
+            .collect();
+        assert!(matches!(catalog_failure(pages, 100), CatalogFault::Limit));
+        assert!(matches!(
+            catalog_failure(vec![page(&vec![row("ignored"); 101], &[])], 1),
+            CatalogFault::Limit
+        ));
+        let mut bytes = b"[]".to_vec();
+        bytes.resize(8 * 1024 * 1024, b' ');
+        let (source, _) = scripted(&[], vec![answer(200, &bytes)]);
+        assert!(source.releases(Role::Hub, "t-t").unwrap().is_empty());
+        bytes.push(b' ');
+        assert!(matches!(
+            catalog_failure(vec![answer(200, &bytes)], 1),
+            CatalogFault::Limit
+        ));
+    }
+
+    #[test]
+    fn catalog_token_is_default_only_and_dropped_on_retry_and_redirect() {
+        let token = ("GITHUB_TOKEN", "private");
+        let (source, seen) = scripted(&[token], vec![answer(401, b""), answer(401, b"")]);
+        let error = source.releases(Role::Hub, "t-t").unwrap_err();
+        assert!(!error.to_string().contains("private"));
+        assert_eq!(seen.borrow()[0].2.as_deref(), Some("private"));
+        assert_eq!(seen.borrow()[1].2, None);
+        let (source, seen) = scripted(
+            &[token],
+            vec![redirect("https://elsewhere.example/"), answer(200, b"[]")],
+        );
+        source.releases(Role::Hub, "t-t").unwrap();
+        assert_eq!(seen.borrow()[1].2, None);
+        let (source, seen) = scripted(
+            &[token, (API_VARIABLE, "https://fixture.example")],
+            vec![answer(401, b"")],
+        );
+        assert!(source.releases(Role::Hub, "t-t").is_err());
+        assert_eq!(seen.borrow()[0].2, None);
+    }
+
+    #[test]
+    fn catalog_preserves_transport_timeout_bounds() {
+        for (timeout, expected) in [
+            (ureq::Timeout::Resolve, Bound::Connect),
+            (ureq::Timeout::Connect, Bound::Connect),
+            (ureq::Timeout::PerRead, Bound::Stall),
+        ] {
+            let (bound, detail) = classify(&ureq::Error::Timeout(timeout));
+            assert!(
+                matches!(catalog_failure(vec![Err(TransportError { bound, detail })], 1),
+                CatalogFault::Source(SourceError::Network { bound: Some(actual), .. }) if actual == expected)
+            );
+        }
     }
 
     #[test]

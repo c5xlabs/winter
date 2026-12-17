@@ -4,12 +4,12 @@
 use std::ffi::OsString;
 use std::time::Duration;
 use winter_platform::{
-    Bound, GitHubReleases, InstallRequest, Limits, Release, ReleaseFork, ReleaseSource, Role,
-    SourceError, Version,
+    Bound, CatalogFault, GitHubReleases, InstallRequest, Limits, Release, ReleaseCatalog,
+    ReleaseFork, ReleaseSource, Role, SourceError, Version,
 };
 use winter_test_harness::{
-    FixtureConnectProxy, FixtureReleaseSource, OnlineInput, ProxyVariable, RecordedRequest,
-    SourceResponse, online_environment,
+    CollectionPage, FixtureConnectProxy, FixtureReleaseSource, OnlineInput, ProxyVariable,
+    RecordedRequest, ReleaseRow, SourceResponse, online_environment,
 };
 
 const TARGET: &str = "x86_64-unknown-linux-musl";
@@ -112,6 +112,220 @@ fn role_name(role: Role) -> &'static str {
         Role::Hub => "hub",
         Role::Runner => "runner",
     }
+}
+
+fn catalog_page(tag: &str) -> CollectionPage {
+    CollectionPage::rows(&[ReleaseRow::new(tag)
+        .uploaded("winter-hub", TARGET)
+        .uploaded("winter-runner", TARGET)])
+}
+
+#[test]
+fn catalog_advances_on_relative_links_and_valid_extension_parameters() {
+    let page =
+        |tag| CollectionPage::rows(&[ReleaseRow::new(tag).uploaded("winter-workspace", TARGET)]);
+    for link in [
+        r#"<https://example.org/releases?page=2>; rel="next"; x-flag"#,
+        r#"</repos/c5xlabs/winter-workspace/releases?page=2>; rel=next"#,
+        r#"<https://example.org/releases?page=2>; rel="next https://example.org/relation/other""#,
+        r#"<?page=2>; x-flag; rel="urn:example:other NEXT"; another-flag, <../releases?page=1>; rel=first"#,
+        r#"<../releases?page=2#section>; rel=next"#,
+        r#"<//example.org/releases?page=2>; rel=next"#,
+        r#"<https://example.org/releases?page=2>; rel="next"; title="Page two, continued""#,
+        r#"<https://example.org/releases?page=2>; rel="next"; title="Page two; continued""#,
+        r#"<https://example.org/a,b?page=2>; title="a \"quote\", then ; rel=last"; rel=next, <https://example.org/?page=2>; rel=last"#,
+    ] {
+        let source = FixtureReleaseSource::new().unwrap();
+        source.set_collection(
+            WORKSPACE,
+            vec![
+                page("v1.0.0").with_headers(&[("Link", link)]),
+                page("v2.0.0"),
+            ],
+        );
+        let winner =
+            winter_platform::latest_stable(Some(&client(&source)), Role::Workspace, TARGET)
+                .unwrap();
+        assert_eq!(winner.as_str(), "2.0.0");
+        let requests = source.requests();
+        assert_eq!(requests.len(), 2);
+        for (request, number) in requests.iter().zip(1..) {
+            assert_eq!(
+                request.path,
+                FixtureReleaseSource::collection_path(WORKSPACE, number)
+            );
+        }
+    }
+}
+
+#[test]
+fn catalog_rejects_a_malformed_link_parameter_before_requesting_another_page() {
+    let source = FixtureReleaseSource::new().unwrap();
+    let page =
+        |tag| CollectionPage::rows(&[ReleaseRow::new(tag).uploaded("winter-workspace", TARGET)]);
+    source.set_collection(
+        WORKSPACE,
+        vec![
+            page("v1.0.0").with_headers(&[(
+                "Link",
+                r#"<https://example.org/releases?page=2>; rel="next"; bad name=value"#,
+            )]),
+            page("v2.0.0"),
+        ],
+    );
+    let result = winter_platform::latest_stable(Some(&client(&source)), Role::Workspace, TARGET);
+    let Err(winter_platform::DiscoveryError::Catalog(error)) = result else {
+        panic!("expected catalog failure, got {result:?}");
+    };
+    assert_eq!((error.repository, error.page), (WORKSPACE, 1));
+    assert!(matches!(error.cause, CatalogFault::InvalidPage));
+    let requests = source.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].path,
+        FixtureReleaseSource::collection_path(WORKSPACE, 1)
+    );
+}
+
+#[test]
+fn catalog_and_latest_stable_skip_incomplete_fleet_tags_for_both_roles() {
+    let source = FixtureReleaseSource::new().unwrap();
+    let hub = format!("winter-hub-{TARGET}.tar.xz");
+    let runner = format!("winter-runner-{TARGET}.tar.xz");
+    source.set_collection(
+        FLEET,
+        vec![CollectionPage::rows(&[
+            ReleaseRow::new("v1.0.0")
+                .asset(&hub, "uploaded")
+                .asset(&runner, "uploaded"),
+            ReleaseRow::new("v2.0.0").asset(&hub, "uploaded"),
+            ReleaseRow::new("v3.0.0").asset(&runner, "uploaded"),
+        ])],
+    );
+    let client = client(&source);
+    for role in [Role::Hub, Role::Runner] {
+        let rows = client.releases(role, TARGET).unwrap();
+        assert_eq!(rows.len(), 1, "{role:?}: {rows:?}");
+        assert_eq!(rows[0].version.as_str(), "1.0.0");
+        let winner = winter_platform::latest_stable(Some(&client), role, TARGET).unwrap();
+        assert_eq!(winner.as_str(), "1.0.0");
+    }
+}
+
+#[test]
+fn catalog_uses_only_official_numbered_pages_even_during_fork_rehearsal() {
+    let source = FixtureReleaseSource::new().unwrap();
+    let repository = "example/fork";
+    source.set_collection(repository, vec![catalog_page("v99.0.0")]);
+    let first = |tag| {
+        catalog_page(tag).with_headers(&[("Link",
+        r#"<http://127.0.0.1:1/untrusted?page=2>; rel="next"; title="Next page"; x-test=ok, <https://example.org/?page=2>; rel="last""#)])
+    };
+    for value in [repository, "malformed"] {
+        let env = snapshot(&source, &[OnlineInput::ReleaseRepo(Role::Hub, value)]);
+        let mut client = GitHubReleases::from_environment(&env, "7.6.5-component", limits());
+        if value == repository {
+            client = client.with_release_fork(&fork(Role::Hub, value));
+        }
+        for (a, b) in [("v1.0.0", "v2.0.0"), ("v2.0.0", "v1.0.0")] {
+            source.set_collection(FLEET, vec![first(a), catalog_page(b)]);
+            let found = client.releases(Role::Hub, TARGET).unwrap();
+            assert_eq!(
+                found.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(),
+                ["2.0.0", "1.0.0"]
+            );
+        }
+        source.set_collection(
+            FLEET,
+            vec![catalog_page("v1.0.0"), CollectionPage::raw("bad")],
+        );
+        let err = client.releases(Role::Hub, TARGET).unwrap_err();
+        assert_eq!((err.repository, err.page), (FLEET, 2));
+        assert!(matches!(err.cause, CatalogFault::InvalidPage));
+        assert!(!err.to_string().contains(value));
+    }
+    let requests = source.requests();
+    assert_eq!(requests.len(), 12);
+    for (request, page) in requests.iter().zip([1, 2].into_iter().cycle()) {
+        assert_eq!(
+            request.path,
+            FixtureReleaseSource::collection_path(FLEET, page)
+        );
+        assert_eq!(
+            header(request, "accept"),
+            Some("application/vnd.github+json")
+        );
+        assert_eq!(
+            header(request, "user-agent"),
+            Some("winter/7.6.5-component")
+        );
+        assert_eq!(header(request, "authorization"), None);
+    }
+}
+
+#[test]
+fn catalog_reports_repository_rate_redirect_and_stall_failures() {
+    let source = FixtureReleaseSource::new().unwrap();
+    let client = client(&source);
+    let get = || {
+        let error = client.releases(Role::Workspace, TARGET).unwrap_err();
+        assert_eq!((error.repository, error.page), (WORKSPACE, 1));
+        assert!(!format!("{error:?}").contains(TOKEN));
+        error.cause
+    };
+    assert!(matches!(get(), CatalogFault::RepositoryUnavailable));
+    source.set_collection(WORKSPACE, vec![CollectionPage::rows(&[])]);
+    let path = FixtureReleaseSource::collection_path(WORKSPACE, 1);
+    source.set_responses(
+        &path,
+        vec![
+            SourceResponse::RateLimit,
+            SourceResponse::Status(503),
+            SourceResponse::Redirect("http://example.org/".into()),
+            SourceResponse::Stall(Duration::from_secs(3)),
+            SourceResponse::Redirect(format!("{}{path}", source.http_base)),
+        ],
+    );
+    for expected in ["GITHUB_TOKEN", "503", "refused"] {
+        let CatalogFault::Source(err) = get() else {
+            panic!("expected source failure")
+        };
+        assert!(network(err).1.contains(expected));
+    }
+    assert!(matches!(
+        get(),
+        CatalogFault::Source(SourceError::Network {
+            bound: Some(Bound::Stall),
+            ..
+        })
+    ));
+    assert!(client.releases(Role::Workspace, TARGET).unwrap().is_empty());
+    let requests = source.requests();
+    assert_eq!(requests.len(), 7);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.path == path && header(r, "authorization").is_none())
+    );
+}
+
+#[test]
+fn catalog_uses_the_snapshot_proxy() {
+    let source = FixtureReleaseSource::new().unwrap();
+    source.set_collection(FLEET, vec![catalog_page("v1.0.0")]);
+    let address = source
+        .http_base
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let proxy = FixtureConnectProxy::new(vec![address]).unwrap();
+    let url = format!("http://{}", proxy.address);
+    let env = snapshot(&source, &[OnlineInput::Proxy(ProxyVariable::Https, &url)]);
+    let client = GitHubReleases::from_environment(&env, "7.6.5-component", limits());
+    assert_eq!(client.releases(Role::Hub, TARGET).unwrap().len(), 1);
+    assert_eq!(proxy.authorities(), [address.to_string()]);
+    assert_eq!(header(&source.requests()[0], "authorization"), None);
 }
 
 #[test]
