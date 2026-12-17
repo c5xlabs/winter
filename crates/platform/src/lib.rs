@@ -26,7 +26,8 @@
 //!
 //! [`resolve_wanted`] turns a [`Wanted`] version into an exact one through the [`ReleaseCatalog`]
 //! port, and [`ensure_ready`] holds a validated entry of one release through the [`CacheView`],
-//! [`VersionCache`] and [`ReleaseSource`] ports.
+//! [`VersionCache`] and [`ReleaseSource`] ports. [`commit_default`] saves or removes a role's
+//! user default through the [`UserDefaults`] port, holding the entry of the version it saves.
 //!
 //! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
 //! ports, [`resolve`], [`prepare`], [`run_dispatch`], [`dispatch_failure_reply`],
@@ -96,8 +97,9 @@ pub use process::{
 pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
 pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, ViewFiles};
 pub use versions::{
-    Access, CacheError, CacheView, CatalogError, CatalogFault, DefaultError, DiscoveryError, Entry,
-    EntryFault, FetchWarning, HeldEntry, HostUserDefaults, LockedDefaults, Publication, Published,
-    Readiness, ReadyError, ReleaseCatalog, Removal, Removed, Retirement, UserDefaults, Wanted,
+    Access, CacheError, CacheView, CatalogError, CatalogFault, Change, CommitError, Committed,
+    DefaultCommit, DefaultError, DiscoveryError, Edit, Entry, EntryFault, FetchWarning, HeldEntry,
+    HostUserDefaults, LockedDefaults, Publication, Published, Readiness, ReadyError,
+    ReleaseCatalog, Removal, Removed, Retirement, Saved, UserDefaults, Wanted, commit_default,
     compare_versions, ensure_ready, latest_stable, resolve_wanted, sort_published,
 };

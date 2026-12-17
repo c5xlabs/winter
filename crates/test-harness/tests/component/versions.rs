@@ -3,12 +3,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use winter_platform::{
-    CacheError, CacheView, CatalogError, CatalogFault, ConfigFiles, DefaultError, DiscoveryError,
-    Entry, EntryFault, HeldEntry, InstallError, InstallOutcome, LockedDefaults, Publication,
-    Published, Readiness, ReadyError, Release, ReleaseCatalog, ReleaseSource, Removal, Removed,
-    Retirement, Role, SourceError, UserDefaults, Version, VersionCache, Wanted, ensure_ready,
-    resolve_wanted,
+    CacheError, CacheView, CatalogError, CatalogFault, Change, CommitError, Committed, ConfigFiles,
+    DefaultCommit, DefaultError, DiscoveryError, DispatchEnv, Edit, Entry, EntryFault, HeldEntry,
+    InstallError, InstallOutcome, LockedDefaults, Publication, Published, Readiness, ReadyError,
+    Release, ReleaseCatalog, ReleaseSource, Removal, Removed, Retirement, Role, Saved,
+    SelectionSource, SourceError, UserDefaults, Version, VersionCache, Wanted, commit_default,
+    ensure_ready, resolve_wanted,
 };
+
+use super::MemoryFiles;
 
 struct Files;
 impl ConfigFiles for Files {
@@ -542,5 +545,529 @@ fn a_fetch_warning_survives_a_held_and_a_lost_entry() {
         assert_eq!(warning.error.to_string(), "parent sync");
         assert_eq!(readiness.entry.is_ok(), holding == Holding::Succeeds);
         assert_eq!(cache.calls(), ["inspect", "install", "hold"]);
+    }
+}
+
+const USER_FILE: &str = "/xdg/config/winter/config.toml";
+const DIRECTORY_FILE: &str = "/work/.winterrc";
+const PIN_FILE: &str = "/work/.winter/config.toml";
+
+type Log = Rc<RefCell<Vec<String>>>;
+
+fn note(log: &Log, event: impl Into<String>) {
+    log.borrow_mut().push(event.into());
+}
+
+fn selecting(role: &str, version: &str) -> String {
+    format!("[versions]\n{role} = \"{version}\"\n")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Store {
+    Commits,
+    Warns,
+    Fails,
+}
+
+/// One recording double behind every port a default commit takes, all writing one event log.
+struct World {
+    log: Log,
+    /// Files outside the lock. Its user file is never the one the commit may judge.
+    files: MemoryFiles,
+    /// What the locked reread returns; `Err` is an unsafe target.
+    user: Result<Option<String>, ()>,
+    lock_busy: bool,
+    store: Store,
+    /// Versions whose install fails, warns about its sync, or publishes an entry then lost.
+    failing: &'static [&'static str],
+    warning: &'static [&'static str],
+    lost: &'static [&'static str],
+}
+
+impl World {
+    fn new(user: Option<String>) -> Self {
+        Self {
+            log: Log::default(),
+            files: MemoryFiles::default().with(USER_FILE, selecting("hub", "9.9.9")),
+            user: Ok(user),
+            lock_busy: false,
+            store: Store::Commits,
+            failing: &[],
+            warning: &[],
+            lost: &[],
+        }
+    }
+
+    fn hub(version: &str) -> Self {
+        Self::new(Some(selecting("hub", version)))
+    }
+
+    fn commit(&self, role: Role, expected: Option<&str>, change: Change) -> DefaultCommit {
+        let env = DispatchEnv {
+            cwd: "/work".into(),
+            config_home: "/xdg/config".into(),
+            cache_home: "/xdg/cache".into(),
+            target: "target",
+            inherited: Vec::new(),
+        };
+        let edit = Edit {
+            role,
+            expected: expected.map(version),
+            change,
+        };
+        commit_default(&edit, &env, &self.files, self, self, self, Some(&Untouched))
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.log.borrow().clone()
+    }
+}
+
+/// The events of acquiring an uncached `version` and holding it.
+fn acquired(version: &str) -> [String; 3] {
+    ["inspect", "install", "hold"].map(|call| format!("{call} {version}"))
+}
+
+/// The events of `parts` in order, each written as a list separated by `, `.
+fn events(parts: &[&str]) -> Vec<String> {
+    parts
+        .iter()
+        .flat_map(|part| part.split(", "))
+        .map(str::to_owned)
+        .collect()
+}
+
+struct Logged {
+    release: Release,
+    log: Log,
+}
+
+impl Drop for Logged {
+    fn drop(&mut self) {
+        note(
+            &self.log,
+            format!("release {}", self.release.version.as_str()),
+        );
+    }
+}
+
+impl HeldEntry for Logged {
+    fn release(&self) -> &Release {
+        &self.release
+    }
+    fn executable(&self) -> &Path {
+        Path::new("/entry/executable")
+    }
+    fn manifest(&self) -> &dyn ConfigFiles {
+        &Files
+    }
+}
+
+impl CacheView for World {
+    fn versions(&self, _: &Path, _: Role, _: &'static str) -> Result<Vec<Version>, CacheError> {
+        panic!("a commit enumerates nothing")
+    }
+    fn inspect(&self, _: &Path, release: &Release) -> Result<Entry, CacheError> {
+        note(&self.log, format!("inspect {}", release.version.as_str()));
+        Ok(Entry::Absent)
+    }
+    fn hold(&self, _: &Path, release: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
+        note(&self.log, format!("hold {}", release.version.as_str()));
+        if self.lost.contains(&release.version.as_str()) {
+            return Err(CacheError::Missing);
+        }
+        Ok(Box::new(Logged {
+            release: release.clone(),
+            log: self.log.clone(),
+        }))
+    }
+}
+
+impl VersionCache for World {
+    fn install(
+        &self,
+        release: &Release,
+        _: &Path,
+        _: &dyn ReleaseSource,
+    ) -> Result<InstallOutcome, InstallError> {
+        let version = release.version.as_str();
+        note(&self.log, format!("install {version}"));
+        if self.failing.contains(&version) {
+            return Err(InstallError::ChecksumMismatch {
+                release: release.clone(),
+                url: "url".into(),
+            });
+        }
+        Ok(InstallOutcome::Fetched {
+            sync_warning: self
+                .warning
+                .contains(&version)
+                .then(|| io::Error::other("parent sync")),
+        })
+    }
+}
+
+impl UserDefaults for World {
+    fn lock(&self, config_home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+        assert_eq!(config_home, Path::new("/xdg/config"));
+        note(&self.log, "lock");
+        if self.lock_busy {
+            return Err(DefaultError::Busy("/config".into()));
+        }
+        Ok(Box::new(Locked {
+            log: self.log.clone(),
+            user: self.user.clone(),
+            store: self.store,
+        }))
+    }
+}
+
+struct Locked {
+    log: Log,
+    user: Result<Option<String>, ()>,
+    store: Store,
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        note(&self.log, "unlock");
+    }
+}
+
+impl LockedDefaults for Locked {
+    fn read(&self) -> Result<Option<Vec<u8>>, DefaultError> {
+        note(&self.log, "read");
+        match &self.user {
+            Ok(content) => Ok(content.clone().map(String::into_bytes)),
+            Err(()) => Err(DefaultError::UnsafePath("/config".into())),
+        }
+    }
+    fn store(
+        &mut self,
+        role: Role,
+        expected: Option<&Version>,
+        next: Option<&Version>,
+    ) -> Result<Publication, DefaultError> {
+        let text = |version: Option<&Version>| version.map_or("none", Version::as_str).to_owned();
+        note(
+            &self.log,
+            format!("store {role:?} {} {}", text(expected), text(next)),
+        );
+        match self.store {
+            Store::Commits => Ok(Publication::Committed),
+            Store::Warns => Ok(Publication::CommittedWithWarning(
+                "/config".into(),
+                io::Error::other("sync"),
+            )),
+            Store::Fails => Err(DefaultError::Io(
+                "/config".into(),
+                io::Error::other("disk full"),
+            )),
+        }
+    }
+}
+
+fn committed(commit: DefaultCommit) -> Committed {
+    commit.result.unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn refused(commit: DefaultCommit) -> CommitError {
+    match commit.result {
+        Ok(_) => panic!("the commit is refused"),
+        Err(error) => error,
+    }
+}
+
+fn warned(commit: &DefaultCommit) -> Vec<&str> {
+    commit
+        .warnings
+        .iter()
+        .map(|warning| warning.release.version.as_str())
+        .collect()
+}
+
+#[test]
+fn a_commit_holds_the_candidate_before_it_locks_and_stores_the_expected_change() {
+    let next = || version("2.0.0");
+    for (user, expected, change, stored) in [
+        (None, None, Change::First(next()), "store Hub none 2.0.0"),
+        (None, None, Change::Set(next()), "store Hub none 2.0.0"),
+        (
+            Some("1.0.0"),
+            Some("1.0.0"),
+            Change::Set(next()),
+            "store Hub 1.0.0 2.0.0",
+        ),
+        (
+            Some("1.0.0"),
+            Some("1.0.0"),
+            Change::Upgrade(next()),
+            "store Hub 1.0.0 2.0.0",
+        ),
+    ] {
+        let world = World::new(user.map(|version| selecting("hub", version)));
+        let done = committed(world.commit(Role::Hub, expected, change));
+        assert!(matches!(
+            done.saved,
+            Saved::Published(Publication::Committed)
+        ));
+        assert!(done.overriding.is_none());
+        let mut log = events(&["inspect 2.0.0, install 2.0.0, hold 2.0.0, lock, read"]);
+        log.extend([stored.to_owned(), "unlock".to_owned()]);
+        assert_eq!(world.log(), log);
+        let entry = done.entry.unwrap();
+        assert_eq!(entry.release().version, next());
+        drop(entry);
+        assert_eq!(world.log().last().unwrap(), "release 2.0.0");
+    }
+}
+
+#[test]
+fn clearing_reaches_no_cache_port() {
+    let world = World::hub("1.0.0");
+    let done = committed(world.commit(Role::Hub, Some("1.0.0"), Change::Clear));
+    assert!(done.entry.is_none());
+    assert_eq!(
+        world.log(),
+        events(&["lock, read, store Hub 1.0.0 none, unlock"])
+    );
+}
+
+#[test]
+fn another_roles_change_survives_and_a_local_choice_is_reported() {
+    let both = format!("{}runner = \"7.0.0\"\n", selecting("hub", "1.0.0"));
+    let world = World::new(Some(both));
+    let done = committed(world.commit(Role::Hub, Some("1.0.0"), Change::Set(version("2.0.0"))));
+    assert!(done.overriding.is_none());
+    assert!(world.log().contains(&"store Hub 1.0.0 2.0.0".to_owned()));
+
+    for (role, key, file) in [
+        (Role::Hub, "hub", DIRECTORY_FILE),
+        (Role::Workspace, "workspace", PIN_FILE),
+    ] {
+        for change in [Change::Set(version("2.0.0")), Change::Clear] {
+            let mut world = World::new(Some(selecting(key, "1.0.0")));
+            world.files = world.files.with(file, selecting(key, "5.0.0"));
+            let done = committed(world.commit(role, Some("1.0.0"), change));
+            let overriding = done.overriding.unwrap();
+            assert_eq!(overriding.version, version("5.0.0"));
+            let path = PathBuf::from(file);
+            let source = if role == Role::Workspace {
+                SelectionSource::Pin { file: path }
+            } else {
+                SelectionSource::Directory { file: path }
+            };
+            assert_eq!(overriding.source, source);
+        }
+    }
+}
+
+#[test]
+fn an_unusable_locked_view_or_a_changed_baseline_is_never_stored() {
+    fn unlocked() -> World {
+        let mut world = World::hub("1.0.0");
+        world.lock_busy = true;
+        world
+    }
+    fn unreadable() -> World {
+        let mut world = World::hub("1.0.0");
+        world.user = Err(());
+        world
+    }
+    fn malformed_default() -> World {
+        World::hub("latest")
+    }
+    // The pin hides the default from the effective selection, which still resolves.
+    fn malformed_default_behind_a_pin() -> World {
+        let mut world = World::new(Some(selecting("workspace", "latest")));
+        world.files = world.files.with(PIN_FILE, selecting("workspace", "5.0.0"));
+        world
+    }
+    fn malformed_directory_choice() -> World {
+        let mut world = World::hub("1.0.0");
+        world.files = world.files.with(DIRECTORY_FILE, "not toml [");
+        world
+    }
+    fn unchanged() -> World {
+        World::hub("1.0.0")
+    }
+    fn removed() -> World {
+        World::new(None)
+    }
+    type Is = fn(&DefaultError) -> bool;
+    let invalid: Is = |error| matches!(error, DefaultError::Invalid(_));
+    let stale: Is = |error| matches!(error, DefaultError::Stale);
+    // The world, the edited role and baseline, the refusal, and the events under the lock.
+    type Case = (fn() -> World, Role, Option<&'static str>, Is, &'static str);
+    let cases: [Case; 8] = [
+        (
+            unlocked,
+            Role::Hub,
+            Some("1.0.0"),
+            |error| matches!(error, DefaultError::Busy(_)),
+            "lock",
+        ),
+        (
+            unreadable,
+            Role::Hub,
+            Some("1.0.0"),
+            |error| matches!(error, DefaultError::UnsafePath(_)),
+            "lock, read, unlock",
+        ),
+        (
+            malformed_default,
+            Role::Hub,
+            Some("1.0.0"),
+            invalid,
+            "lock, read, unlock",
+        ),
+        (
+            malformed_default_behind_a_pin,
+            Role::Workspace,
+            None,
+            invalid,
+            "lock, read, unlock",
+        ),
+        (
+            malformed_directory_choice,
+            Role::Hub,
+            Some("1.0.0"),
+            invalid,
+            "lock, read, unlock",
+        ),
+        (
+            unchanged,
+            Role::Hub,
+            Some("0.9.0"),
+            stale,
+            "lock, read, unlock",
+        ),
+        (unchanged, Role::Hub, None, stale, "lock, read, unlock"),
+        (
+            removed,
+            Role::Hub,
+            Some("1.0.0"),
+            stale,
+            "lock, read, unlock",
+        ),
+    ];
+    for (world, role, expected, is, locked) in cases {
+        for change in [
+            Change::Set(version("2.0.0")),
+            Change::Upgrade(version("2.0.0")),
+            Change::Clear,
+        ] {
+            let world = world();
+            let clear = change == Change::Clear;
+            let error = refused(world.commit(role, expected, change));
+            assert!(
+                matches!(&error, CommitError::Default(cause) if is(cause)),
+                "{error}"
+            );
+            let log = if clear {
+                events(&[locked])
+            } else {
+                let mut log = acquired("2.0.0").to_vec();
+                log.extend(events(&[locked, "release 2.0.0"]));
+                log
+            };
+            assert_eq!(world.log(), log);
+        }
+    }
+}
+
+#[test]
+fn a_lost_first_run_lets_both_guards_go_and_holds_the_winner() {
+    for file in [None, Some(DIRECTORY_FILE)] {
+        let mut world = World::new(file.is_none().then(|| selecting("hub", "3.0.0")));
+        if let Some(file) = file {
+            world.files = world.files.with(file, selecting("hub", "3.0.0"));
+        }
+        let done = committed(world.commit(Role::Hub, None, Change::First(version("2.0.0"))));
+        let Saved::FirstLost(winner) = done.saved else {
+            panic!("the competing selection wins");
+        };
+        assert_eq!(winner.version, version("3.0.0"));
+        assert!(done.overriding.is_none());
+        assert_eq!(done.entry.unwrap().release().version, version("3.0.0"));
+        assert_eq!(
+            world.log(),
+            events(&[
+                "inspect 2.0.0, install 2.0.0, hold 2.0.0, lock, read, unlock, release 2.0.0",
+                "inspect 3.0.0, install 3.0.0, hold 3.0.0, release 3.0.0",
+            ])
+        );
+    }
+}
+
+#[test]
+fn a_failed_save_holds_nothing_and_calls_the_cache_no_further() {
+    let mut world = World::new(None);
+    world.store = Store::Fails;
+    let error = refused(world.commit(Role::Hub, None, Change::First(version("2.0.0"))));
+    assert!(matches!(error, CommitError::Default(DefaultError::Io(..))));
+    assert_eq!(
+        world.log(),
+        events(&[
+            "inspect 2.0.0, install 2.0.0, hold 2.0.0, lock, read, store Hub none 2.0.0",
+            "unlock, release 2.0.0",
+        ])
+    );
+}
+
+#[test]
+fn a_publication_warning_still_commits_and_a_failed_acquisition_never_locks() {
+    let mut world = World::new(None);
+    world.store = Store::Warns;
+    let done = committed(world.commit(Role::Hub, None, Change::Set(version("2.0.0"))));
+    assert!(matches!(
+        done.saved,
+        Saved::Published(Publication::CommittedWithWarning(..))
+    ));
+    assert!(done.entry.is_some());
+
+    let mut world = World::new(None);
+    world.failing = &["2.0.0"];
+    let error = refused(world.commit(Role::Hub, None, Change::Set(version("2.0.0"))));
+    assert!(matches!(error, CommitError::Ready(ReadyError::Install(_))));
+    assert_eq!(world.log(), events(&["inspect 2.0.0, install 2.0.0"]));
+
+    let mut world = World::hub("3.0.0");
+    world.failing = &["3.0.0"];
+    let error = refused(world.commit(Role::Hub, None, Change::First(version("2.0.0"))));
+    assert!(matches!(error, CommitError::Ready(ReadyError::Install(_))));
+    assert_eq!(
+        world.log(),
+        events(&[
+            "inspect 2.0.0, install 2.0.0, hold 2.0.0, lock, read, unlock, release 2.0.0",
+            "inspect 3.0.0, install 3.0.0",
+        ])
+    );
+}
+
+#[test]
+fn every_fetch_warning_survives_however_the_commit_ends() {
+    let first = || Change::First(version("2.0.0"));
+    for store in [Store::Warns, Store::Fails] {
+        let mut world = World::new(None);
+        world.store = store;
+        world.warning = &["2.0.0"];
+        let commit = world.commit(Role::Hub, None, first());
+        assert_eq!(warned(&commit), ["2.0.0"]);
+        assert_eq!(commit.result.is_ok(), store == Store::Warns);
+    }
+    // A lost first run, whose winner is then held, lost before its hold, or never fetched.
+    for (lost, failing, warnings) in [
+        (&[][..], &[][..], &["2.0.0", "3.0.0"][..]),
+        (&["3.0.0"][..], &[][..], &["2.0.0", "3.0.0"][..]),
+        (&[][..], &["3.0.0"][..], &["2.0.0"][..]),
+    ] {
+        let mut world = World::hub("3.0.0");
+        world.warning = &["2.0.0", "3.0.0"];
+        world.lost = lost;
+        world.failing = failing;
+        let commit = world.commit(Role::Hub, None, first());
+        assert_eq!(warned(&commit), warnings);
+        assert_eq!(commit.result.is_ok(), lost.is_empty() && failing.is_empty());
     }
 }
