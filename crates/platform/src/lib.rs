@@ -6,7 +6,7 @@
 //! [`HostFiles`] adapter, which reads configuration files, component manifests and legacy
 //! sources, [`HostVersionCache`], which fetches, unpacks and publishes cached component releases,
 //! the [`GitHubReleases`] adapter, which fetches release files over HTTPS from release hosts,
-//! and three private legacy adapters: the venv adapter, which holds the lease and sync stamp of
+//! [`HostUserDefaults`], which locks, edits and publishes the user's default versions, and three private legacy adapters: the venv adapter, which holds the lease and sync stamp of
 //! the legacy CLI's environment, the uv synchronizer, and the bootstrap write of an absent
 //! workspace configuration. [`HostLegacySetup`] composes the legacy ones. Everything else
 //! performs no I/O and reads nothing from the process: callers pass argument vectors, an
@@ -97,7 +97,7 @@ pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
 pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, ViewFiles};
 pub use versions::{
     Access, CacheError, CacheView, CatalogError, CatalogFault, DefaultError, DiscoveryError, Entry,
-    EntryFault, FetchWarning, HeldEntry, LockedDefaults, Publication, Published, Readiness,
-    ReadyError, ReleaseCatalog, Removal, Removed, Retirement, UserDefaults, Wanted,
+    EntryFault, FetchWarning, HeldEntry, HostUserDefaults, LockedDefaults, Publication, Published,
+    Readiness, ReadyError, ReleaseCatalog, Removal, Removed, Retirement, UserDefaults, Wanted,
     compare_versions, ensure_ready, latest_stable, resolve_wanted, sort_published,
 };

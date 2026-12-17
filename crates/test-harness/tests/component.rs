@@ -1555,10 +1555,15 @@ mod legacy_launch {
     }
 }
 
+#[path = "component/defaults.rs"]
+mod defaults;
+#[path = "component/lock_holder.rs"]
+mod lock_holder;
+
 mod version_cache {
     use std::cell::RefCell;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use sha2::{Digest, Sha256};
     use winter_platform::{
@@ -1566,14 +1571,13 @@ mod version_cache {
         SourceError, Version, VersionCache, prepare,
     };
     use winter_test_harness::{
-        ArchiveVariant, FixtureArchive, HOST_TARGET, ReplyStream, RuntimeFixture, StandIn,
-        Termination, build_fixture_archive, start, write_cached_component,
+        ArchiveVariant, FixtureArchive, HOST_TARGET, RuntimeFixture, StandIn, Termination,
+        build_fixture_archive, write_cached_component,
     };
 
+    use super::lock_holder::hold_lock;
     use super::*;
 
-    const HOLD_LOCK: &str = "WINTER_TEST_HOLD_LOCK";
-    const HOLD_GATE: &str = "WINTER_TEST_HOLD_GATE";
     const FORK_URL: &str =
         "https://example.invalid/fork-owner/fork-repo/releases/download/v1.2.3/a.tar.xz";
 
@@ -2145,30 +2149,6 @@ mod version_cache {
         assert_eq!(mode & 0o7777, 0o700);
     }
 
-    /// Runs only as the child of the test below, which owns the lock it takes and the file that
-    /// releases it.
-    #[test]
-    fn lock_holder_child() {
-        let (Some(lock), Some(gate)) = (std::env::var_os(HOLD_LOCK), std::env::var_os(HOLD_GATE))
-        else {
-            return;
-        };
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock)
-            .unwrap();
-        // SAFETY: flock takes no pointers, and `file` is open.
-        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
-        println!("holding the lock");
-        // Ends by its own deadline when nobody releases it.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !Path::new(&gate).exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
     #[test]
     fn a_held_lock_times_out_and_dead_staging_is_swept() {
         let _gate = spawning();
@@ -2183,24 +2163,7 @@ mod version_cache {
         }
         let runtime = RuntimeFixture::new().unwrap();
         let release_file = runtime.path().join("release-the-lock");
-        let mut call = runtime.invocation(std::env::current_exe().unwrap());
-        call.args = [
-            "--exact",
-            "version_cache::lock_holder_child",
-            "--nocapture",
-            "--test-threads=1",
-        ]
-        .map(Into::into)
-        .to_vec();
-        call.env
-            .insert(HOLD_LOCK.into(), tree.lock().into_os_string());
-        call.env
-            .insert(HOLD_GATE.into(), release_file.clone().into_os_string());
-        call.timeout = Duration::from_secs(30);
-        let mut holder = start(call).unwrap();
-        holder
-            .wait_for(ReplyStream::Stdout, b"holding the lock")
-            .unwrap();
+        let holder = hold_lock(&runtime, &tree.lock(), &release_file);
 
         let source = Double::of(&archive(ArchiveVariant::Valid));
         let error = tree.install(quick(), &hub(), &source).unwrap_err();

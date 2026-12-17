@@ -9,6 +9,10 @@ use crate::{
     SourceError, Version, VersionCache,
 };
 
+mod defaults;
+
+pub use defaults::HostUserDefaults;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wanted {
     Exact(Version),

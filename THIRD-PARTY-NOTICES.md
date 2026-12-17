@@ -647,7 +647,9 @@ Used by:
 - serde_spanned 1.1.3
 - toml 1.2.3+spec-1.1.0
 - toml_datetime 1.1.3+spec-1.1.0
+- toml_edit 0.25.21+spec-1.1.0
 - toml_parser 1.1.7+spec-1.1.0
+- toml_writer 1.2.0+spec-1.1.0
 
 ````text
                                  Apache License
@@ -1708,8 +1710,11 @@ Used by:
 - cfg-if 1.0.4
 - core-foundation-sys 0.8.7
 - core-foundation 0.10.1
+- equivalent 1.0.3
 - filetime 0.2.30
+- hashbrown 0.17.2
 - httparse 1.10.1
+- indexmap 2.14.2
 - log 0.4.35
 - once_cell 1.21.4
 - openssl-probe 0.2.2

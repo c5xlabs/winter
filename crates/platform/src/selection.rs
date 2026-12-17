@@ -61,6 +61,16 @@ fn is_exact_release(value: &str) -> bool {
         && prerelease.is_none_or(|prerelease| prerelease.split('.').all(identifier))
 }
 
+/// The directory of the user configuration, below the config home.
+pub(crate) const USER_CONFIG_DIR: &str = "winter";
+/// The user configuration's name in [`USER_CONFIG_DIR`].
+pub(crate) const USER_CONFIG_FILE: &str = "config.toml";
+
+/// The user configuration below `config_home`.
+pub(crate) fn user_config(config_home: &Path) -> PathBuf {
+    config_home.join(USER_CONFIG_DIR).join(USER_CONFIG_FILE)
+}
+
 /// Port: reads the files that select versions and the manifests of cached components.
 pub trait ConfigFiles {
     /// The whole content of the file at `path`. Only [`io::ErrorKind::NotFound`] means the file
@@ -102,7 +112,7 @@ impl<'a> ViewFiles<'a> {
     ) -> Self {
         let view = Self::new(files);
         view.observed.borrow_mut().insert(
-            config_home.join("winter/config.toml"),
+            user_config(config_home),
             content.ok_or_else(|| (io::ErrorKind::NotFound, "file not found".to_owned())),
         );
         view
@@ -220,7 +230,7 @@ impl<'a> Search<'a> {
         &mut self,
         config_home: &Path,
     ) -> Result<Option<Found>, DispatchError> {
-        self.selected(config_home.join("winter/config.toml"))
+        self.selected(user_config(config_home))
     }
 
     pub(crate) fn into_searched(self) -> Vec<PathBuf> {

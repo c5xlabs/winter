@@ -5,12 +5,12 @@
 The workspace has exactly four members. `crates/test-harness/src/architecture.rs` enforces the allowed edges, and `cargo
 dev architecture` runs it.
 
-| Package               | Target                                                 | Responsibility                                                                                                                                                                                                             | May depend on     |
-| --------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `winter-platform`     | library                                                | Commands, replies, version resolution, cached-component preparation, component installation and its cache adapter, capture derivation, process, configuration-file, legacy-lookup and legacy-setup ports, launch contracts | nothing           |
-| `winter`              | binary `winter`                                        | Composition root: routing, host-input capture per route, the build-time target, streams and exit codes                                                                                                                     | `winter-platform` |
-| `winter-test-harness` | library, `winter-dev` driver, `winter-process-fixture` | Shared fixtures, the architecture checker, the driver                                                                                                                                                                      | `winter-platform` |
-| `winter-dev-sample`   | binary                                                 | Development-only sample executable                                                                                                                                                                                         | nothing           |
+| Package               | Target                                                 | Responsibility                                                                                                                                                                                                                                        | May depend on     |
+| --------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `winter-platform`     | library                                                | Commands, replies, version resolution, cached-component preparation, component installation and its cache adapter, the user-defaults adapter, capture derivation, process, configuration-file, legacy-lookup and legacy-setup ports, launch contracts | nothing           |
+| `winter`              | binary `winter`                                        | Composition root: routing, host-input capture per route, the build-time target, streams and exit codes                                                                                                                                                | `winter-platform` |
+| `winter-test-harness` | library, `winter-dev` driver, `winter-process-fixture` | Shared fixtures, the architecture checker, the driver                                                                                                                                                                                                 | `winter-platform` |
+| `winter-dev-sample`   | binary                                                 | Development-only sample executable                                                                                                                                                                                                                    | nothing           |
 
 Every declared edge counts, whatever its kind, `optional` flag, rename or target condition.
 
@@ -24,8 +24,11 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 - `versions.rs` owns release ordering and discovery, and the separate catalog, cache observation, retirement and user
   defaults ports. Entry, removal and defaults guards encapsulate adapter-owned handles; publication distinguishes a
   committed warning from a rejected write. It also owns `resolve_wanted`, the exact version a request names, and
-  `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it. The catalog,
-  cache observation, retirement and user defaults ports have no host adapters yet, and no command route uses these.
+  `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it. No command route
+  uses these yet. The catalog, cache observation and retirement ports have no host adapters yet. User defaults has one:
+  the private child `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock, the reread, the key
+  edit and the publishing rename, and a private commit seam for the file sync, the rename and the parent sync.
+  `selection.rs` judges what it reads and writes.
 - `install.rs` holds the install contract and `run_install`. It performs no effect itself: the version cache and the
   release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the adapter of the
   version-cache port. It owns every filesystem, `flock` and source call of an install: the entry judgement, the lock,
@@ -93,6 +96,7 @@ none adds an offline variable to the environment it hands over.
 | Legacy setup as a whole        | `LegacySetup`                                                                                                       | `HostLegacySetup`, which composes the two above |
 | Release source                 | `Host.releases`, building a `ReleaseSource` from the snapshot and any `ReleaseFork`; online install only            | `install/github.rs::GitHubReleases`             |
 | Process replacement            | `Process`                                                                                                           | `UnixProcess`, wrapped by `main.rs::Announcing` |
+| User defaults                  | `UserDefaults`; its adapter has a private commit port. No `Host` field yet                                          | `versions/defaults.rs::HostUserDefaults`        |
 | Launcher diagnostics           | `Host.diagnostics`                                                                                                  | `main.rs::Inherited` over descriptor 2          |
 
 The private ports are injected inside the platform: `prepare_launch` takes them as parameters, and `HostLegacySetup`
@@ -124,6 +128,10 @@ snapshot.
   and that the next lock holder removes. The one rename of the staged entry publishes it, and an entry judged anything
   but absent is never rewritten or removed. The adapter reads an existing entry only through `ConfigFiles`, as dispatch
   does, and never runs a component.
+- **User defaults.** `HostUserDefaults` alone writes a user default, and only at and below the `winter/` directory of
+  the config home it is given. It creates that directory and, when absent, the config home and every missing directory
+  above it. Inside it, `config.toml.lock` stays and is never truncated, a `.config.toml.tmp-<pid>` file is written only
+  by a lock holder and removed by the next one, and `config.toml` changes only by one rename.
 
 No route writes a `.winterrc` or a user default, and no modern or legacy route writes a cached release. The one file the
 launcher creates that selection also reads is `init`'s empty `.winter/config.toml`. For the paths a run of the checkout
