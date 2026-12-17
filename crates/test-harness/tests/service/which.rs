@@ -53,10 +53,17 @@ fn a_non_utf8_cache_home_yields_the_dispatched_executable_bytes_offline_and_onli
     let input = inputs();
     for online in [false, true] {
         let fixture = isolated();
+        // macOS filesystems reject names that are not valid UTF-8; use a non-ASCII name there.
+        let leaf: &[u8] = if cfg!(target_os = "macos") {
+            "\u{fc}\u{e9}".as_bytes()
+        } else {
+            b"\xff\xfe"
+        };
         let home = PathBuf::from(OsString::from_vec(
             [
                 fixture.path().join("cache").as_os_str().as_bytes(),
-                b"/\xff\xfe",
+                b"/",
+                leaf,
             ]
             .concat(),
         ));
