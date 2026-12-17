@@ -121,10 +121,16 @@ fn catalog_page(tag: &str) -> CollectionPage {
 }
 
 #[test]
-fn catalog_advances_past_quoted_link_delimiters() {
+fn catalog_advances_on_relative_links_and_valid_extension_parameters() {
     let page =
         |tag| CollectionPage::rows(&[ReleaseRow::new(tag).uploaded("winter-workspace", TARGET)]);
     for link in [
+        r#"<https://example.org/releases?page=2>; rel="next"; x-flag"#,
+        r#"</repos/c5xlabs/winter-workspace/releases?page=2>; rel=next"#,
+        r#"<https://example.org/releases?page=2>; rel="next https://example.org/relation/other""#,
+        r#"<?page=2>; x-flag; rel="urn:example:other NEXT"; another-flag, <../releases?page=1>; rel=first"#,
+        r#"<../releases?page=2#section>; rel=next"#,
+        r#"<//example.org/releases?page=2>; rel=next"#,
         r#"<https://example.org/releases?page=2>; rel="next"; title="Page two, continued""#,
         r#"<https://example.org/releases?page=2>; rel="next"; title="Page two; continued""#,
         r#"<https://example.org/a,b?page=2>; title="a \"quote\", then ; rel=last"; rel=next, <https://example.org/?page=2>; rel=last"#,

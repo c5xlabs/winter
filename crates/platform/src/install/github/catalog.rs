@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
+use fluent_uri::{Uri, UriRef};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer};
-use ureq::http::{HeaderValue, Uri};
+use ureq::http::HeaderValue;
 
-use super::{GitHubReleases, has_plain_authority, read_failure, role_entry};
+use super::{GitHubReleases, decode, read_failure, role_entry};
 use crate::{CatalogError, CatalogFault, Published, ReleaseCatalog, Role, Version, sort_published};
 
 const PAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -163,24 +164,22 @@ fn has_next(links: &[HeaderValue], page: u32) -> Result<bool, CatalogFault> {
                 .strip_prefix('<')
                 .and_then(|s| s.split_once('>'))
                 .ok_or(CatalogFault::InvalidPage)?;
-            let uri = target
-                .parse::<Uri>()
-                .map_err(|_| CatalogFault::InvalidPage)?;
-            if !has_plain_authority(&uri) || !matches!(uri.scheme_str(), Some("http" | "https")) {
+            // RFC 8288 §3.1: targets are URI references, not necessarily absolute
+            // URLs. Never resolve them; only the query contributes to traversal.
+            let uri = UriRef::parse(target).map_err(|_| CatalogFault::InvalidPage)?;
+            let http = uri.scheme().is_some_and(|scheme| {
+                scheme.as_str().eq_ignore_ascii_case("http")
+                    || scheme.as_str().eq_ignore_ascii_case("https")
+            });
+            if (http && uri.authority().is_none())
+                || uri.authority().is_some_and(|a| a.host().is_empty())
+            {
                 return Err(CatalogFault::InvalidPage);
             }
-            let (rel, rest) = relation(params)?;
-            if rel
-                .split_ascii_whitespace()
-                .any(|r| r.eq_ignore_ascii_case("next"))
-            {
-                let mut numbers = uri
-                    .query()
-                    .unwrap_or_default()
-                    .split('&')
-                    .filter_map(|pair| pair.strip_prefix("page="));
-                if numbers.next() != Some((page + 1).to_string().as_str())
-                    || numbers.next().is_some()
+            let (is_next, rest) = relation(params)?;
+            if is_next {
+                let query = uri.query().ok_or(CatalogFault::InvalidPage)?;
+                if !matches_page(query.as_str(), page + 1)
                     || next.replace(target).is_some_and(|prior| prior != target)
                 {
                     return Err(CatalogFault::InvalidPage);
@@ -193,6 +192,21 @@ fn has_next(links: &[HeaderValue], page: u32) -> Result<bool, CatalogFault> {
         }
     }
     Ok(next.is_some())
+}
+
+/// Split before percent decoding so encoded separators remain parameter data.
+fn matches_page(query: &str, expected: u32) -> bool {
+    let mut found = false;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode(name).as_deref() == Some("page") {
+            if found || decode(value).as_deref() != Some(expected.to_string().as_str()) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 /// HTTP token syntax (RFC 9110 §5.6.2) applies to every parameter name and
@@ -227,15 +241,24 @@ fn parameter_value(text: &str) -> Result<(&str, &str), CatalogFault> {
     Err(CatalogFault::InvalidPage)
 }
 
-fn relation(params: &str) -> Result<(&str, &str), CatalogFault> {
+/// RFC 8288 §3: extension parameters can stand alone. The relation requires
+/// a value, and the entire list must be valid even after finding `next`.
+fn relation(params: &str) -> Result<(bool, &str), CatalogFault> {
     let mut relation = None;
     let mut rest = params.trim_start();
     while let Some(param) = rest.strip_prefix(';') {
-        let (name, value) = param.split_once('=').ok_or(CatalogFault::InvalidPage)?;
+        let (name, tail) = param.split_at(param.find(['=', ';', ',']).unwrap_or(param.len()));
         let name = name.trim();
         if !is_token(name) {
             return Err(CatalogFault::InvalidPage);
         }
+        let Some(value) = tail.strip_prefix('=') else {
+            if name.eq_ignore_ascii_case("rel") {
+                return Err(CatalogFault::InvalidPage);
+            }
+            rest = tail;
+            continue;
+        };
         let (value, tail) = parameter_value(value.trim_start())?;
         rest = tail.trim_start();
         if name.eq_ignore_ascii_case("rel") && relation.replace(value).is_some() {
@@ -243,12 +266,30 @@ fn relation(params: &str) -> Result<(&str, &str), CatalogFault> {
         }
     }
     let rel = relation.ok_or(CatalogFault::InvalidPage)?;
-    if rel.trim().is_empty()
-        || !rel
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'.'))
-    {
+    // Remove quoted-pair escapes only after finding the parameter boundaries.
+    let mut chars = rel.chars();
+    let mut rel = String::new();
+    while let Some(ch) = chars.next() {
+        rel.push(if ch == '\\' {
+            chars.next().ok_or(CatalogFault::InvalidPage)?
+        } else {
+            ch
+        });
+    }
+    if rel.trim().is_empty() {
         return Err(CatalogFault::InvalidPage);
     }
-    Ok((rel, rest))
+    let mut next = false;
+    for kind in rel.split_ascii_whitespace() {
+        // Registered names are case insensitive; extension relations are URIs.
+        let registered = kind.as_bytes()[0].is_ascii_alphabetic()
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'));
+        if !registered && Uri::parse(kind).is_err() {
+            return Err(CatalogFault::InvalidPage);
+        }
+        next |= kind.eq_ignore_ascii_case("next");
+    }
+    Ok((next, rest))
 }

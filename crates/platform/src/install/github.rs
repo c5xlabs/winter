@@ -1067,6 +1067,23 @@ mod tests {
     }
 
     #[test]
+    fn catalog_accepts_uri_references_flags_and_extension_relations() {
+        for link in [
+            r#"<?page=2>; rel=next; x-flag"#,
+            r#"</releases?page=2>; x-flag; rel="https://example.org/other next""#,
+            r#"<../releases?%70age=%32>; rel="ne\xt urn:example:other""#,
+        ] {
+            let (source, seen) = scripted(
+                &[],
+                vec![page(&[row("v1.0.0")], &[link]), page(&[row("v2.0.0")], &[])],
+            );
+            let releases = source.releases(Role::Hub, "t-t").unwrap();
+            assert_eq!(releases.len(), 2, "{link}");
+            assert_eq!(seen.borrow().len(), 2);
+        }
+    }
+
+    #[test]
     fn catalog_only_recognizes_relations_outside_quoted_values() {
         let link = r#"<https://x/?page=1>; rel=first; title="a, b; rel=\"next\"""#;
         let (source, _) = scripted(&[], vec![page(&[], &[link])]);
@@ -1095,6 +1112,13 @@ mod tests {
             page(&missing, &[]),
             page(&[], &[NEXT]),
             page(&rows, &["broken"]),
+            page(&rows, &["<?page=2>; rel; x-flag"]),
+            page(&rows, &["<?page=2>; rel=next; bad flag"]),
+            page(&rows, &[r#"<?page=2>; rel="next /relative-relation""#]),
+            page(&rows, &[r#"<?page=2>; rel="next https://x/%ZZ""#]),
+            page(&rows, &["</bad%ZZ?page=2>; rel=next"]),
+            page(&rows, &["<?page=2&%70age=3>; rel=next"]),
+            page(&rows, &["<?page=2&page>; rel=next"]),
             page(&rows, &[r#"<https://x/?page=2>; rel=next; title="ok, here"junk"#]),
             page(&rows, &[r#"<https://x/?page=2>; rel=next; title="not; closed, yet"#]),
             page(&rows, &["<https://x/?page=2>; rel=next?"]),
