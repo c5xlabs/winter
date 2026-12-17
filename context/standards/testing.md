@@ -12,8 +12,9 @@ process fixtures, see `winter-context:/standards/testing/process-fixtures.md`.
 - Shared fixtures live in the `winter-test-harness` library and are never copied between suites.
 - Overlapping or held launches use the harness's `start` handle, and a venv lease is held only by a launched process: a
   lock taken in the test process is copied into other tests' forks.
-- The component suite's gate keeps a test that takes a lock in the test process, the version-cache tests, apart from a
-  test that spawns, the lock holder and `legacy_launch`. The platform's unit tests share one gate in `test_gate.rs`.
+- The component suite's gate keeps a test that takes a lock in the test process, the `version_cache` and `defaults`
+  tests, apart from a test that spawns, such as a lock holder's and `legacy_launch`. The platform's unit tests share one
+  gate in `test_gate.rs`.
 - Production code never depends on the harness.
 - Focus a run with `--filter TEXT`, for example `cargo dev test service --configuration development --filter
   executable_help_and_version`. `TEXT` matches any test whose path contains it, in every package the tier runs. A filter
@@ -30,7 +31,7 @@ never reads a selection, pin or cache outside its own fixture tree. Stand-ins ta
 | A cached component release        | `write_cached_component`, with a `StandIn`: `Copy` (a regular file) for a valid entry, `Link` for a deliberately linked one                                                                                                                                    |
 | A legacy workspace or source tree | `write_legacy_source` and `enable_legacy`                                                                                                                                                                                                                      |
 | Release archives and checksums    | `build_fixture_archive`, `FixtureArchive` and `ArchiveVariant`                                                                                                                                                                                                 |
-| A lock held by another install    | `version_cache::lock_holder_child`, the component test binary re-executed through `start`, ready on stdout, released by a gate file and bounded by its own deadline                                                                                            |
+| A lock held by another process    | `lock_holder::lock_holder_child`, the component test binary re-executed through `start`, ready on stdout, released by a gate file and bounded by its own deadline                                                                                              |
 | Release HTTP and HTTPS source     | `FixtureReleaseSource`, `SourceResponse`, `Hold` and `FIXTURE_CA`; collection pages from `CollectionPage` and `ReleaseRow`; a `RecordedRequest` log with each request's `RequestKind`, repository and page                                                     |
 | CONNECT proxy                     | `FixtureConnectProxy`, confined to configured loopback upstreams                                                                                                                                                                                               |
 | `uv`                              | `write_stub_uv` (a script ending as `UvEnd` says) or `write_linked_uv` (the process fixture)                                                                                                                                                                   |
@@ -77,6 +78,8 @@ The dispatch cases by subject, each focused by running its tier with its filter,
 | Install selection walk and the named form                                                               | Component                | `component.rs`, `install`                                          | `install::`                              | Both          |
 | Release resolution, guarded acquisition and the coordination port contracts                             | Component                | `component.rs`, `versions`                                         | `versions::`                             | Both          |
 | The version-cache adapter against a fixture `ReleaseSource`, in a temporary tree                        | Component                | `component.rs`, `version_cache`                                    | `version_cache::`                        | Both          |
+| User-defaults key edit, commit seam, barriers and temporary sweep                                       | Unit                     | `versions/defaults.rs`                                             | `versions::defaults::`                   | Both          |
+| The user-defaults adapter's refusals, privacy and lock, in a temporary tree                             | Component                | `component.rs`, `defaults`                                         | `defaults::`                             | Both          |
 | Release source against the fixture source and proxy: assets, bounds, lookup, fork, redirects, tunnel    | Component                | `component.rs`, `release_source`                                   | `release_source::`                       | Both          |
 | Legacy setup through `HostLegacySetup` to the process port                                              | Component                | `component.rs`, `legacy_launch`                                    | `legacy_launch::`                        | Both          |
 | XDG derivation and capture failures                                                                     | Component                | `component.rs`, `capture`                                          | `capture::`                              | Both          |
