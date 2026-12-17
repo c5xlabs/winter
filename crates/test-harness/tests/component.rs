@@ -13,6 +13,8 @@ use winter_platform::{
     control_reply, resolve, usage_reply,
 };
 
+#[path = "component/cache_view.rs"]
+mod cache_view;
 #[path = "component/release_source.rs"]
 mod release_source;
 #[path = "component/versions.rs"]
