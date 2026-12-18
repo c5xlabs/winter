@@ -188,7 +188,7 @@ official release is installed by selection, and last the latest release by name.
 	}
 	cd "$work/cwd"
 	printf '[versions]\nworkspace = "0.1.0-rc.1"\n' >.winterrc
-	target="$(env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" "$cli" workspace 2>&1 |
+	target="$(env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" "$cli" --offline workspace 2>&1 |
 		sed -n 's|.*; expected .*/||p')"
 	test -n "$target"
 
