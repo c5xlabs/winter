@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -34,11 +35,28 @@ fn assert_entry(launcher: &Launcher, role: &str, version: &str) {
         manifest.contains(&format!("version = \"{version}\"")),
         "{manifest}"
     );
+    assert!(
+        manifest.contains(&format!(
+            "target = \"{}\"",
+            winter_test_harness::HOST_TARGET
+        )),
+        "{manifest}"
+    );
+    assert!(manifest.contains("handoff = 1"), "{manifest}");
     let executable = manifest
         .lines()
         .find_map(|line| line.strip_prefix("executable = \"")?.strip_suffix('"'))
         .unwrap();
-    assert!(entry.join(executable).is_file());
+    assert_eq!(
+        std::path::Path::new(executable).file_name().unwrap(),
+        format!("winter-{role}").as_str()
+    );
+    let executable = entry.join(executable);
+    assert!(executable.is_file());
+    assert_ne!(
+        fs::metadata(executable).unwrap().permissions().mode() & 0o111,
+        0
+    );
 }
 
 fn asset(repo: &str, role: &str, version: &str) -> String {
@@ -604,7 +622,7 @@ fn retirement_removes_the_entry_published_by_a_held_latest_install() {
     check(&install.finish().unwrap(), 0, "hub 2.0.0 fetched\n", "");
     wait_locked(&launcher, &lock);
     wait_locked(&launcher, &entry);
-    assert!(entry.join("winter-hub").is_file());
+    assert_entry(&launcher, "hub", "2.0.0");
     fs::write(gate, "").unwrap();
     assert_eq!(holder.finish().unwrap().termination, Termination::Code(0));
     check(&retirement.finish().unwrap(), 0, "hub 2.0.0 removed\n", "");
