@@ -621,6 +621,9 @@ pub enum Management {
     Use { role: Role, choice: Choice },
     /// Report the effective selection of every role and whether its entry is installed.
     Current,
+    /// Move one role's user default, or every role's, to the latest stable release, or, with
+    /// `check`, only report whether there is a newer one.
+    Update { role: Option<Role>, check: bool },
 }
 
 /// What `use` does to a role's user default.
@@ -640,6 +643,7 @@ impl Management {
             Self::List { role, .. } => *role,
             Self::Use { role, .. } => Some(*role),
             Self::Current => None,
+            Self::Update { role, .. } => *role,
         }
     }
 
@@ -650,6 +654,7 @@ impl Management {
             Self::List { .. } => "list",
             Self::Use { .. } => "use",
             Self::Current => "inspect",
+            Self::Update { .. } => "update",
         }
     }
 }
@@ -929,18 +934,18 @@ pub fn list_available(
         .collect())
 }
 
-/// A user default that [`use_default`] saved or cleared.
+/// A user default that [`use_default`] or [`update_defaults`] saved or cleared.
 #[derive(Debug)]
-pub struct Used {
+pub struct DefaultWrite {
     /// How the publication went: `Unchanged` when the file already said so.
     pub publication: Publication,
     /// The pin or directory choice that hides the default, read under the configuration lock.
     pub overriding: Option<Selection>,
 }
 
-/// Why [`use_default`] changed nothing.
+/// Why a change to one role's user default changed nothing.
 #[derive(Debug, thiserror::Error)]
-pub enum UseError {
+pub enum ChangeError {
     /// A selection the change depends on could not be read.
     #[error(transparent)]
     Selection(DispatchError),
@@ -956,7 +961,7 @@ pub struct UseReport {
     pub target: &'static str,
     /// The exact version to save, once known; `None` for a clear or a failed discovery.
     pub version: Option<Version>,
-    pub result: Result<Used, UseError>,
+    pub result: Result<DefaultWrite, ChangeError>,
     /// The warning of every fetch committed on the way, however the change ended.
     pub warnings: Vec<FetchWarning>,
 }
@@ -991,7 +996,7 @@ pub fn use_default(
     let observed = seen
         .effective
         .and(seen.default)
-        .map_err(UseError::Selection);
+        .map_err(ChangeError::Selection);
     let expected = match observed {
         Ok(expected) => expected,
         Err(error) => return report(None, Err(error)),
@@ -1004,7 +1009,7 @@ pub fn use_default(
         Choice::Clear => Change::Clear,
         Choice::Set(wanted) => match resolve_wanted(wanted.clone(), role, env.target, catalog) {
             Ok(version) => Change::Set(version),
-            Err(error) => return report(None, Err(UseError::Discovery(error))),
+            Err(error) => return report(None, Err(ChangeError::Discovery(error))),
         },
     };
     let version = change.candidate().cloned();
@@ -1014,32 +1019,183 @@ pub fn use_default(
         change,
     };
     let commit = commit_default(&edit, env, files, defaults, view, cache, source);
-    let result = commit
-        .result
-        .map(|committed| {
-            let Committed {
-                saved,
-                entry,
-                overriding,
-            } = committed;
-            drop(entry);
-            let publication = match saved {
-                Saved::Published(publication) => publication,
-                Saved::FirstLost(_) => unreachable!("only a first run can lose to a selection"),
-            };
-            Used {
-                publication,
-                overriding,
-            }
-        })
-        .map_err(UseError::Commit);
     UseReport {
         role,
         target: env.target,
         version,
-        result,
+        result: written(commit.result),
         warnings: commit.warnings,
     }
+}
+
+/// What a committed change wrote, letting go of the entry it was guarded by.
+fn written(result: Result<Committed, CommitError>) -> Result<DefaultWrite, ChangeError> {
+    let Committed {
+        saved,
+        entry,
+        overriding,
+    } = result.map_err(ChangeError::Commit)?;
+    drop(entry);
+    let publication = match saved {
+        Saved::Published(publication) => publication,
+        Saved::FirstLost(_) => unreachable!("only a first run can lose to a selection"),
+    };
+    Ok(DefaultWrite {
+        publication,
+        overriding,
+    })
+}
+
+/// What [`update_defaults`] found or did for a role with a default.
+#[derive(Debug)]
+pub enum Upgrade {
+    /// A check found a newer stable release.
+    Available { default: Version, latest: Version },
+    /// No stable release is newer than the default.
+    UpToDate { default: Version, latest: Version },
+    /// The default now names the newer release.
+    Updated {
+        default: Version,
+        latest: Version,
+        write: DefaultWrite,
+    },
+}
+
+/// One role of an [`UpdateReport`].
+pub struct RoleUpdate {
+    pub role: Role,
+    /// The newer release chosen to save; `None` for a check, and before one is chosen.
+    pub candidate: Option<Version>,
+    pub result: Result<Upgrade, ChangeError>,
+    /// The warning of every fetch committed on the way, however the update ended.
+    pub warnings: Vec<FetchWarning>,
+}
+
+/// What [`update_defaults`] came to.
+pub struct UpdateReport {
+    /// The role asked for, or `None` when every role was.
+    pub role: Option<Role>,
+    pub check: bool,
+    pub target: &'static str,
+    /// In role order, every requested role that has a default or whose inputs could not be
+    /// read. Empty when none of them has a default.
+    pub roles: Vec<RoleUpdate>,
+}
+
+/// Moves the user default of `role`, or of every role, to the latest stable release, or with
+/// `check` only reports whether there is a newer one.
+///
+/// Every requested role is observed through one [`ViewFiles`] before the first discovery, and
+/// that default is the role's baseline, whatever selection is effective. A role without one is
+/// skipped without discovery, and one whose default or effective selection cannot be read fails.
+/// A check reads the selections and the catalog alone. Otherwise only a strictly newer stable
+/// release is acquired and committed through [`commit_default`], and only if the default is
+/// still the baseline, which is also reread before a role is reported up to date. Roles are
+/// independent, in role order: no guard or lock spans two of them, and one failing stops no
+/// other. No release is removed.
+#[allow(clippy::too_many_arguments)]
+pub fn update_defaults(
+    role: Option<Role>,
+    check: bool,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    defaults: &dyn UserDefaults,
+    view: &dyn CacheView,
+    cache: &dyn VersionCache,
+    access: Access<'_>,
+) -> UpdateReport {
+    let (catalog, source) = match access {
+        Access::Offline => (None, None),
+        Access::Online { catalog, source } => (Some(catalog), Some(source)),
+    };
+    let requested = match role {
+        Some(role) => vec![role],
+        None => Role::ALL.to_vec(),
+    };
+    let observed = ViewFiles::new(files);
+    let seen: Vec<_> = requested
+        .into_iter()
+        .map(|role| (role, observed.role(role, env)))
+        .collect();
+    let roles = seen
+        .into_iter()
+        .filter_map(|(role, seen)| {
+            let mut update = RoleUpdate {
+                role,
+                candidate: None,
+                result: Err(ChangeError::Discovery(DiscoveryError::OfflineCatalog)),
+                warnings: Vec::new(),
+            };
+            let default = match seen.default {
+                Ok(default) => default?,
+                Err(error) => {
+                    update.result = Err(ChangeError::Selection(error));
+                    return Some(update);
+                }
+            };
+            update.result = (|| {
+                seen.effective.map_err(ChangeError::Selection)?;
+                let latest =
+                    latest_stable(catalog, role, env.target).map_err(ChangeError::Discovery)?;
+                let newer = supersedes(&latest, &default);
+                if check {
+                    return Ok(if newer {
+                        Upgrade::Available { default, latest }
+                    } else {
+                        Upgrade::UpToDate { default, latest }
+                    });
+                }
+                if !newer {
+                    unchanged(role, &default, env, files)?;
+                    return Ok(Upgrade::UpToDate { default, latest });
+                }
+                update.candidate = Some(latest.clone());
+                let edit = Edit {
+                    role,
+                    expected: Some(default.clone()),
+                    change: Change::Upgrade(latest.clone()),
+                };
+                let commit = commit_default(&edit, env, files, defaults, view, cache, source);
+                update.warnings = commit.warnings;
+                let write = written(commit.result)?;
+                Ok(Upgrade::Updated {
+                    default,
+                    latest,
+                    write,
+                })
+            })();
+            Some(update)
+        })
+        .collect();
+    UpdateReport {
+        role,
+        check,
+        target: env.target,
+        roles,
+    }
+}
+
+/// Whether the latest stable release replaces `default`: only a strictly newer one does.
+fn supersedes(latest: &Version, default: &Version) -> bool {
+    compare_versions(latest, default).is_gt()
+}
+
+/// Rereads the default of `role`, which has to be `expected` still. Takes no lock and writes
+/// nothing.
+fn unchanged(
+    role: Role,
+    expected: &Version,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+) -> Result<(), ChangeError> {
+    let default = ViewFiles::new(files)
+        .role(role, env)
+        .default
+        .map_err(ChangeError::Selection)?;
+    if default.as_ref() != Some(expected) {
+        return Err(ChangeError::Commit(DefaultError::Stale.into()));
+    }
+    Ok(())
 }
 
 /// The dispatch failure of an entry that could not be held.
@@ -1537,6 +1693,21 @@ mod tests {
             list_available(Role::Hub, "t", Path::new("/k"), None, &view),
             Err(AvailableError::Discovery(DiscoveryError::OfflineCatalog))
         ));
+    }
+
+    #[test]
+    fn only_a_strictly_newer_stable_release_supersedes_a_default() {
+        let newer = |latest: &str, default: &str| supersedes(&version(latest), &version(default));
+        assert!(newer("1.10.0", "1.9.0"));
+        assert!(newer("2.0.0", "2.0.0-rc.1"), "stable beats its own RC");
+        assert!(!newer("2.0.0", "2.0.0"));
+        assert!(!newer("2.0.0", "2.1.0-rc.1"), "never a downgrade");
+
+        // A default the catalog no longer lists is still the baseline.
+        let catalog = Catalog(Ok(vec![row("1.0.0", false), row("1.5.0", false)]));
+        let latest = latest_stable(Some(&catalog), Role::Hub, "t").unwrap();
+        assert!(!supersedes(&latest, &version("1.7.0")));
+        assert!(supersedes(&latest, &version("1.4.0")));
     }
 
     #[test]
