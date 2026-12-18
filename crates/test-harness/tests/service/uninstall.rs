@@ -1,6 +1,7 @@
 //! Removal through the built launcher, with isolated selections and release endpoints.
 
 use std::fs;
+use std::os::unix::fs::symlink;
 
 use winter_test_harness::{
     FixtureReleaseSource, HOST_TARGET, StandIn, Termination, invoke, online_invocation,
@@ -8,6 +9,78 @@ use winter_test_harness::{
 };
 
 use super::{inputs, isolated};
+
+#[test]
+fn symlinked_cache_home_removes_only_unprotected_target() {
+    let input = inputs();
+    let fixture = isolated();
+    let root = fixture.path();
+    let cache = root.join("cache");
+    let linked_cache = root.join("linked-cache");
+    symlink(&cache, &linked_cache).unwrap();
+
+    let pin = root.join("cwd/.winter/config.toml");
+    fs::create_dir_all(pin.parent().unwrap()).unwrap();
+    let pin_bytes = b"[versions]\nworkspace = \"1.0.0\"\n";
+    fs::write(&pin, pin_bytes).unwrap();
+    let write = |version| {
+        write_cached_component(
+            &cache,
+            "workspace",
+            version,
+            StandIn::Copy(&input.process_fixture),
+        )
+        .unwrap()
+    };
+    let protected = write("1.0.0");
+    let removed = write("2.0.0");
+    let sibling = cache.join("winter/versions/workspace/2.0.0/other-target/marker");
+    fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+    fs::write(&sibling, b"sibling").unwrap();
+    let protected_bytes = fs::read(&protected).unwrap();
+
+    let call = |version: &str| {
+        let mut call = fixture.invocation(&input.cli);
+        call.args = ["uninstall", "workspace", version]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        call.env.insert(
+            "XDG_CACHE_HOME".into(),
+            linked_cache.clone().into_os_string(),
+        );
+        invoke(call).unwrap()
+    };
+    let refused = call("1.0.0");
+    assert_eq!(refused.termination, Termination::Code(1));
+    assert!(refused.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("1.0.0") && stderr.contains(&pin.display().to_string()),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&protected).unwrap(), protected_bytes);
+
+    let result = call("2.0.0");
+    assert_eq!(
+        result.termination,
+        Termination::Code(0),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"workspace 2.0.0 removed\n");
+    assert!(result.stderr.is_empty());
+    assert!(!removed.parent().unwrap().exists());
+    assert_eq!(fs::read(&protected).unwrap(), protected_bytes);
+    assert_eq!(fs::read(&sibling).unwrap(), b"sibling");
+    assert_eq!(fs::read(&pin).unwrap(), pin_bytes);
+    assert!(
+        fs::symlink_metadata(&linked_cache)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
 
 #[test]
 fn protected_and_unprotected_releases_are_handled_without_release_requests() {

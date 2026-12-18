@@ -1355,6 +1355,8 @@ pub trait Retirement {
 }
 
 pub trait Removal {
+    /// Whether another spelling names the same version directory. No directory is created.
+    fn same_version_dir(&self, version: &Version) -> Result<bool, CacheError>;
     /// Detach at the rename commit point. Unchanged means the entry was absent. A sync failure
     /// after rename is CommittedWithWarning, never an error that suggests removal was rejected.
     fn detach(&mut self) -> Result<Publication, CacheError>;
@@ -1410,18 +1412,31 @@ pub fn uninstall(
         let locked = defaults.lock(&env.config_home)?;
         let content = locked.read()?;
         let fresh = ViewFiles::with_user_file(files, &env.config_home, content).role(role, env);
-        let effective = fresh
-            .effective
-            .map_err(DefaultError::Invalid)?
-            .filter(|selection| selection.version == *version);
-        let default = fresh
-            .default
-            .map_err(DefaultError::Invalid)?
-            .filter(|selected| selected == version)
-            .map(|_| env.config_home.join("winter").join("config.toml"));
-        if effective.is_some() || default.is_some() {
-            return Err(UninstallError::Protected { effective, default });
-        }
+        let effective = fresh.effective.map_err(DefaultError::Invalid)?;
+        let default = fresh.default.map_err(DefaultError::Invalid)?;
+        let alias = |selected: Option<&Version>| -> Result<bool, CacheError> {
+            match selected {
+                Some(selected)
+                    if selected != version
+                        && selected.as_str().eq_ignore_ascii_case(version.as_str()) =>
+                {
+                    removal.same_version_dir(selected)
+                }
+                _ => Ok(false),
+            }
+        };
+        let effective_alias = alias(effective.as_ref().map(|s| &s.version))?;
+        let default_alias = alias(default.as_ref())?;
+        judge_retirement(
+            RoleView {
+                effective: Ok(effective),
+                default: Ok(default),
+            },
+            version,
+            &env.config_home,
+            effective_alias,
+            default_alias,
+        )?;
         if let Publication::CommittedWithWarning(path, error) = removal.detach()? {
             warning = Some((path, error));
         }
@@ -1433,6 +1448,30 @@ pub fn uninstall(
         version: version.clone(),
         result,
         warning,
+    }
+}
+
+/// Judge both loaded selections using the adapter's version-directory alias observations.
+fn judge_retirement(
+    fresh: RoleView,
+    version: &Version,
+    config_home: &Path,
+    effective_alias: bool,
+    default_alias: bool,
+) -> Result<(), UninstallError> {
+    let effective = fresh
+        .effective
+        .map_err(DefaultError::Invalid)?
+        .filter(|selection| selection.version == *version || effective_alias);
+    let default = fresh
+        .default
+        .map_err(DefaultError::Invalid)?
+        .filter(|selected| selected == version || default_alias)
+        .map(|_| config_home.join("winter").join("config.toml"));
+    if effective.is_some() || default.is_some() {
+        Err(UninstallError::Protected { effective, default })
+    } else {
+        Ok(())
     }
 }
 
@@ -1669,6 +1708,73 @@ mod tests {
         Published {
             version: version(s),
             prerelease,
+        }
+    }
+
+    #[test]
+    fn retirement_protects_case_variants_of_both_selections() {
+        let target = version("1.2.3-RC.1");
+        let selection = Selection {
+            role: Role::Workspace,
+            version: version("1.2.3-rc.1"),
+            source: SelectionSource::Pin {
+                file: "/w/.winter/config.toml".into(),
+            },
+        };
+        for (effective, default, want_effective, want_default) in [
+            (Some(selection.clone()), None, true, false),
+            (None, Some(version("1.2.3-rc.1")), false, true),
+            (Some(selection), Some(version("1.2.3-rc.1")), true, true),
+        ] {
+            let result = judge_retirement(
+                RoleView {
+                    effective: Ok(effective),
+                    default: Ok(default),
+                },
+                &target,
+                Path::new("/config"),
+                want_effective,
+                want_default,
+            );
+            match result {
+                Err(UninstallError::Protected { effective, default }) => {
+                    assert_eq!(effective.is_some(), want_effective);
+                    assert_eq!(
+                        default,
+                        want_default.then(|| PathBuf::from("/config/winter/config.toml"))
+                    );
+                }
+                _ => panic!("case variant must be protected"),
+            }
+        }
+        assert!(
+            judge_retirement(
+                RoleView {
+                    effective: Ok(None),
+                    default: Ok(Some(version("1.2.3-rc.2"))),
+                },
+                &target,
+                Path::new("/config"),
+                false,
+                false,
+            )
+            .is_ok()
+        );
+        for (selected, protected) in [("1.2.3-rc.1", false), ("1.2.3-RC.1", true)] {
+            let result = judge_retirement(
+                RoleView {
+                    effective: Ok(None),
+                    default: Ok(Some(version(selected))),
+                },
+                &target,
+                Path::new("/config"),
+                false,
+                false,
+            );
+            assert_eq!(
+                matches!(result, Err(UninstallError::Protected { .. })),
+                protected
+            );
         }
     }
 

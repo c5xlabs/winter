@@ -29,7 +29,8 @@ use winter_platform::{
     list_available, list_local, manage_capture_failure_reply, manage_failure_reply,
     note_closed_standard_streams, prepare_launch, prepare_run, rehearsal_reply, release_access,
     replace_selected, run_install, run_legacy, standard_stream_was_closed, terminate_by_signal,
-    uninstall, uninstall_reply, update_defaults, update_reply, usage_reply, use_default, use_reply, which, which_reply, xdg_homes,
+    uninstall, uninstall_reply, update_defaults, update_reply, usage_reply, use_default, use_reply,
+    which, which_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};

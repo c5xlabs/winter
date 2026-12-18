@@ -22,8 +22,8 @@ use crate::selection::Version;
 use crate::versions::{
     AvailableError, AvailableRow, CacheError, ChangeError, Choice, CommitError, Current,
     DefaultError, DefaultWrite, DiscoveryError, FetchWarning, Installation, LaunchFailure,
-    Management, Publication, ReadyError, Removed, RoleCurrent, RoleInventory, RunRequest, SavedDefault,
-    UninstallError, UninstallReport, UpdateOutcome, UpdateReport, UseReport, Wanted,
+    Management, Publication, ReadyError, Removed, RoleCurrent, RoleInventory, RunRequest,
+    SavedDefault, UninstallError, UninstallReport, UpdateOutcome, UpdateReport, UseReport, Wanted,
 };
 
 /// Identity of the executable hosting the platform.

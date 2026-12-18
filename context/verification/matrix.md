@@ -41,8 +41,8 @@ online exact installs sweep only matching removal staging without following a li
 makes no request and online fetches the absent entry. See
 [the production exercise](./exercises.md#production-terminal-exercise) and
 [the install exercise](./exercises.md#install-exercise). The [uninstall exercise](./exercises.md#uninstall-exercise)
-  additionally checks protected selections, offline removal, idempotence and preservation of a sibling target and
-  selection files.
+additionally checks protected selections, offline removal, idempotence and preservation of a sibling target and
+selection files.
 
 ### `winter:manual-cache-upgrade`
 

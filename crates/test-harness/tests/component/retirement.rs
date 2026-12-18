@@ -259,6 +259,43 @@ impl ReleaseSource for ArchiveSource {
 }
 
 #[test]
+fn linked_home_and_ancestor_support_install_recovery_and_retirement() {
+    let _gate = locking();
+    let archive = build_fixture_archive(
+        "winter-hub",
+        HOST_TARGET,
+        b"#!/bin/sh\nexit 0\n",
+        ArchiveVariant::Valid,
+    )
+    .unwrap();
+    let source = ArchiveSource(archive.archive);
+    for linked_home in [false, true] {
+        let tree = Tree::new();
+        let link = tree.dir.path().join("link");
+        symlink(&tree.home, &link).unwrap();
+        let home = if linked_home {
+            link
+        } else {
+            link.join("nested")
+        };
+        assert!(matches!(
+            cache().install(&release(), &home, &source).unwrap(),
+            InstallOutcome::Fetched { .. }
+        ));
+        let version = home.join("winter/versions/hub/1.2.3");
+        let abandoned = version.join(format!(".staging-{HOST_TARGET}-remove-123-456"));
+        fs::create_dir(&abandoned).unwrap();
+        fs::write(abandoned.join("garbage"), "remove").unwrap();
+        let mut removal = cache().begin(&home, &release()).unwrap();
+        assert!(!abandoned.exists());
+        assert!(matches!(removal.detach().unwrap(), Publication::Committed));
+        assert!(matches!(removal.finish().unwrap(), Removed::Detached));
+        assert!(!version.join(HOST_TARGET).exists());
+        assert!(version.join(format!("{HOST_TARGET}.lock")).is_file());
+    }
+}
+
+#[test]
 fn install_waits_for_detached_removal_guard() {
     let _gate = locking();
     let tree = Tree::new();
