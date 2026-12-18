@@ -37,14 +37,14 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-struct Launcher {
-    input: Inputs,
-    fixture: RuntimeFixture,
-    source: FixtureReleaseSource,
+pub(super) struct Launcher {
+    pub(super) input: Inputs,
+    pub(super) fixture: RuntimeFixture,
+    pub(super) source: FixtureReleaseSource,
 }
 
 impl Launcher {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             input: inputs(),
             fixture: isolated(),
@@ -58,7 +58,7 @@ impl Launcher {
 
     /// Publishes `role` at each version in `repo`, labelled `label <version>`, and lists them
     /// as its whole release collection.
-    fn publish(&self, repo: &str, role: &str, versions: &[&str], label: &str) {
+    pub(super) fn publish(&self, repo: &str, role: &str, versions: &[&str], label: &str) {
         let executable = Self::executable(role);
         let mut rows = Vec::new();
         for version in versions {
@@ -93,7 +93,7 @@ impl Launcher {
             .set_collection(repo, vec![CollectionPage::rows(&rows)]);
     }
 
-    fn call(&self, online: Option<&[OnlineInput]>, args: &[&str]) -> Invocation {
+    pub(super) fn call(&self, online: Option<&[OnlineInput]>, args: &[&str]) -> Invocation {
         let mut call = match online {
             Some(inputs) => online_invocation(&self.fixture, &self.input.cli, &self.source, inputs),
             None => {
@@ -106,19 +106,19 @@ impl Launcher {
         call
     }
 
-    fn run(&self, online: Option<&[OnlineInput]>, args: &[&str]) -> Observation {
+    pub(super) fn run(&self, online: Option<&[OnlineInput]>, args: &[&str]) -> Observation {
         invoke(self.call(online, args)).unwrap()
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.fixture.path().join(name)
     }
 
-    fn user(&self) -> PathBuf {
+    pub(super) fn user(&self) -> PathBuf {
         self.path("config/winter/config.toml")
     }
 
-    fn write(&self, name: &str, content: &str) -> PathBuf {
+    pub(super) fn write(&self, name: &str, content: &str) -> PathBuf {
         let file = self.path(name);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, content).unwrap();

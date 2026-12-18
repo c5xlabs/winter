@@ -22,8 +22,8 @@ use winter_platform::{
     LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource, Prepared, Process,
     ReleaseAccess, ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request, Route, RunRequest,
     UnixProcess, UserDefaults, VersionCache, available_reply, capture_failure_reply, classify,
-    control_reply, dispatch_failure_reply, fetch_warning_notice, group_failure_reply,
-    install_capture_failure_reply, install_reply, invalid_offline_reply,
+    control_reply, current, current_reply, dispatch_failure_reply, fetch_warning_notice,
+    group_failure_reply, install_capture_failure_reply, install_reply, invalid_offline_reply,
     invalid_release_repo_reply, inventory_reply, launch_notice, legacy_failure_reply,
     list_available, list_local, manage_capture_failure_reply, manage_failure_reply,
     note_closed_standard_streams, prepare_launch, prepare_run, rehearsal_reply, release_access,
@@ -349,7 +349,7 @@ fn one_off(request: RunRequest, verbose: bool, offline: bool, host: Host) -> Out
 }
 
 /// Answers a management command. It captures the snapshot, the working directory and the XDG
-/// directories once and never replaces the process. `which` and `list` read selections through
+/// directories once and never replaces the process. `which`, `list` and `current` read selections through
 /// `Host.files` and the cache through `Host.view` only, and install and write nothing; an
 /// online available listing builds a release client for its catalog alone and reads no
 /// selection. `use` alone writes, and only the user default through `Host.defaults`; an online
@@ -398,6 +398,7 @@ fn manage(request: Management, offline: bool, host: Host) -> Outcome {
         Management::List { role, .. } => {
             inventory_reply(&list_local(*role, &env, host.files, host.view))
         }
+        Management::Current => current_reply(&current(&env, host.files, host.view)),
         Management::Use { role, choice } => {
             let client = match (access, choice) {
                 (ReleaseAccess::Online, Choice::Set(_)) => {
@@ -1136,6 +1137,11 @@ mod tests {
             (&["run", "fleet", "1.0.0", "--"], 2),
             (&["run", "hub", "1.0.0", "extra", "--"], 2),
             (&["--winter=x", "run", "hub", "1.0.0", "--"], 2),
+            (&["current", "--help"], 0),
+            (&["--offline", "current", "-h"], 0),
+            (&["current", "hub"], 2),
+            (&["current", "--all"], 2),
+            (&["--winter=x", "current"], 2),
             (&["use", "--help"], 0),
             (&["--offline", "use", "hub", "latest", "-h"], 0),
             (&["use"], 2),
@@ -1494,6 +1500,50 @@ mod tests {
             "workspace - unselected\nworkspace none installed\n\
              hub 1.0.0 installed selected directory /work/.winterrc\n\
              runner - unselected\nrunner none installed\n"
+        );
+    }
+
+    #[test]
+    fn current_inspects_only_the_selected_entry_and_reads_no_release_client_or_default_writer() {
+        for args in [&["current"][..], &["--offline", "current"]] {
+            let ran = Scenario::default().run(args);
+            assert_eq!(count(&ran, "environment"), 1, "{args:?}");
+            assert_eq!(count(&ran, "cwd"), 1, "{args:?}");
+            let inspected: Vec<_> = ran
+                .events
+                .iter()
+                .filter(|e| e.starts_with("inspect") || e.starts_with("versions"))
+                .collect();
+            assert_eq!(inspected, ["inspect /cache Hub 1.0.0"], "{args:?}");
+            assert!(
+                ran.events.iter().all(|e| !e.starts_with("releases")
+                    && !e.starts_with("catalog")
+                    && !e.starts_with("hold")
+                    && !e.starts_with("lock")
+                    && !e.starts_with("store")
+                    && !e.starts_with("cache")),
+                "{:?}",
+                ran.events
+            );
+            assert!(ran.replaced.is_empty() && ran.setup.is_empty());
+            assert_eq!(
+                String::from_utf8(ran.outcome.reply.stdout).unwrap(),
+                "workspace - unselected (first online run resolves latest stable)\n\
+                 hub 1.0.0 directory /work/.winterrc installed\n\
+                 runner - unselected (first online run resolves latest stable)\n"
+            );
+            assert_eq!(ran.outcome.reply.exit_code, 0);
+        }
+        let no_home = Scenario {
+            env: vec![],
+            ..Scenario::default()
+        };
+        let ran = no_home.run(&["current"]);
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        assert!(
+            stderr(&ran).starts_with("winter: cannot inspect: "),
+            "{}",
+            stderr(&ran)
         );
     }
 

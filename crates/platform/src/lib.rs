@@ -94,8 +94,8 @@ pub use capture::{
 pub use cli::launch_failure_reply;
 pub use cli::{
     Classification, CliIdentity, Control, Reply, Request, Route, UsageError, available_reply,
-    classify, control_reply, dispatch_failure_reply, fetch_warning_notice, group_failure_reply,
-    install_reply, invalid_release_repo_reply, inventory_reply, launch_notice,
+    classify, control_reply, current_reply, dispatch_failure_reply, fetch_warning_notice,
+    group_failure_reply, install_reply, invalid_release_repo_reply, inventory_reply, launch_notice,
     legacy_failure_reply, manage_failure_reply, rehearsal_reply, usage_reply, use_reply,
     which_reply,
 };
@@ -118,12 +118,12 @@ pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
 pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, ViewFiles};
 pub use versions::{
     Access, AvailableError, AvailableRow, CacheError, CacheView, CatalogError, CatalogFault,
-    Change, Choice, CommitError, Committed, DefaultCommit, DefaultError, DiscoveryError,
+    Change, Choice, CommitError, Committed, Current, DefaultCommit, DefaultError, DiscoveryError,
     Dispatched, Edit, Entry, EntryFault, FetchWarning, HeldEntry, HostUserDefaults, Installation,
     Launch, LaunchFailure, ListError, Listing, LocalRow, LockedDefaults, Management, Prepared,
     Publication, Published, Readiness, ReadyError, ReleaseCatalog, Removal, Removed, Retirement,
-    RoleInventory, RunRequest, Saved, SavedDefault, UseError, UseReport, Used, UserDefaults,
-    Wanted, commit_default, compare_versions, ensure_ready, latest_stable, list_available,
-    list_local, prepare_dispatch, prepare_launch, prepare_run, resolve_wanted, sort_published,
-    use_default, which,
+    RoleCurrent, RoleInventory, RunRequest, Saved, SavedDefault, UseError, UseReport, Used,
+    UserDefaults, Wanted, commit_default, compare_versions, current, ensure_ready, latest_stable,
+    list_available, list_local, prepare_dispatch, prepare_launch, prepare_run, resolve_wanted,
+    sort_published, use_default, which,
 };

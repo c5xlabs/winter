@@ -20,9 +20,9 @@ use crate::legacy::{LegacyError, LegacyRequest};
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
 use crate::selection::Version;
 use crate::versions::{
-    AvailableError, AvailableRow, CacheError, Choice, CommitError, DefaultError, DiscoveryError,
-    FetchWarning, Installation, LaunchFailure, Management, Publication, ReadyError, RoleInventory,
-    RunRequest, SavedDefault, UseError, UseReport, Wanted,
+    AvailableError, AvailableRow, CacheError, Choice, CommitError, Current, DefaultError,
+    DiscoveryError, FetchWarning, Installation, LaunchFailure, Management, Publication, ReadyError,
+    RoleCurrent, RoleInventory, RunRequest, SavedDefault, UseError, UseReport, Wanted,
 };
 
 /// Identity of the executable hosting the platform.
@@ -46,6 +46,8 @@ pub enum Control {
     RunHelp,
     /// The help of the `use` subcommand.
     UseHelp,
+    /// The help of the `current` subcommand.
+    CurrentHelp,
 }
 
 /// A parsed command-line request.
@@ -170,6 +172,7 @@ fn command(identity: &CliIdentity) -> Command {
         .subcommand(list_command())
         .subcommand(run_command())
         .subcommand(use_command())
+        .subcommand(current_command())
         .after_help(after_help)
 }
 
@@ -277,6 +280,16 @@ fn use_command() -> Command {
         .after_help(
             "Installs the release first if it is not cached, then saves its exact version in your \
              user\nconfiguration only. A workspace pin or .winterrc selecting ROLE still wins.",
+        )
+}
+
+/// The `current` subcommand: no operand.
+fn current_command() -> Command {
+    Command::new("current")
+        .about("Show the version each role would run here, where it was selected and its state")
+        .after_help(
+            "Reads only the selections that win here and inspects only their cached entries;\n\
+             it works offline and installs, runs and saves nothing.",
         )
 }
 
@@ -445,6 +458,10 @@ fn select_route(
         reject_override(command, source_override.is_some(), &token)?;
         return use_route(command, &args[position..]);
     }
+    if token == "current" {
+        reject_override(command, source_override.is_some(), &token)?;
+        return current_route(command, &args[position..]);
+    }
     if command.find_subcommand(&token).is_some() {
         reject_override(command, source_override.is_some(), &token)?;
         return answer(control(
@@ -514,6 +531,16 @@ fn list_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, Usage
             })
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::ListHelp),
+        Err(err) => return Err(UsageError(err.render().to_string())),
+    };
+    Ok(Route::Foundation(request))
+}
+
+/// Reads the `current` subcommand, `tokens` starting at its name.
+fn current_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageError> {
+    let request = match command.try_get_matches_from_mut(tokens) {
+        Ok(_) => Request::Manage(Management::Current),
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::CurrentHelp),
         Err(err) => return Err(UsageError(err.render().to_string())),
     };
     Ok(Route::Foundation(request))
@@ -660,6 +687,7 @@ pub fn control_reply(request: Control, identity: CliIdentity) -> Reply {
         Control::ListHelp => trimmed(subcommand_help(identity, "list")),
         Control::RunHelp => trimmed(subcommand_help(identity, "run")),
         Control::UseHelp => trimmed(subcommand_help(identity, "use")),
+        Control::CurrentHelp => trimmed(subcommand_help(identity, "current")),
     };
     Reply {
         stdout: stdout.into_bytes(),
@@ -819,6 +847,56 @@ pub fn inventory_reply(report: &[RoleInventory]) -> Reply {
         }
         if !listing.installed {
             stdout.extend(format!("{role} none installed\n").into_bytes());
+        }
+    }
+    let exit_code = u8::from(!stderr.is_empty());
+    Reply {
+        stdout,
+        stderr,
+        exit_code,
+    }
+}
+
+/// Renders the effective selection of each role, exit 0, or 1 when any role or entry is invalid.
+///
+/// One row per role in role order: `<role> <version> <pin|directory|default> <file>
+/// <installed|missing|invalid>`, or `<role> - unselected (first online run resolves latest
+/// stable)`. A selection that cannot be read is `<role> - invalid` with `winter: cannot inspect
+/// <role>: <cause>` on stderr, and an invalid entry adds `winter: cannot inspect <role>
+/// <version>: <cause>`; neither stops the later roles.
+pub fn current_reply(report: &[RoleCurrent]) -> Reply {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    for row in report {
+        let role = row.role.name();
+        match &row.current {
+            Err(error) => {
+                stdout.extend(format!("{role} - invalid\n").into_bytes());
+                stderr.extend(format!("winter: cannot inspect {role}: {error}\n").into_bytes());
+            }
+            Ok(Current::Unselected) => stdout.extend(
+                format!("{role} - unselected (first online run resolves latest stable)\n")
+                    .into_bytes(),
+            ),
+            Ok(Current::Selected {
+                selection,
+                installation,
+            }) => {
+                let version = selection.version.as_str();
+                let mut line =
+                    format!("{role} {version} {}", source_kind(&selection.source)).into_bytes();
+                if let Some(file) = selection.source.file() {
+                    line.push(b' ');
+                    line.extend_from_slice(file.as_os_str().as_bytes());
+                }
+                line.extend(format!(" {}\n", installation_word(installation)).into_bytes());
+                stdout.extend(line);
+                if let Installation::Invalid(cause) = installation {
+                    stderr.extend(
+                        format!("winter: cannot inspect {role} {version}: {cause}\n").into_bytes(),
+                    );
+                }
+            }
         }
     }
     let exit_code = u8::from(!stderr.is_empty());
@@ -2171,6 +2249,37 @@ mod tests {
             assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
         }
 
+        #[test]
+        fn current_takes_no_operand_and_answers_its_help_alone() {
+            let current = Route::Foundation(Request::Manage(Management::Current));
+            assert_eq!(route(&["current"]), current);
+            let classification = run(&["--offline", "-v", "current"]).unwrap();
+            assert!(classification.offline && classification.verbose);
+            assert_eq!(classification.route, current);
+            for args in [
+                &["current", "--help"][..],
+                &["current", "-h"],
+                &["-v", "current", "-h"],
+            ] {
+                assert_eq!(route(args), answered(Control::CurrentHelp), "{args:?}");
+            }
+            assert_usage(&["current", "hub"], "hub");
+            assert_usage(&["current", "hub", "runner"], "hub");
+            assert_usage(&["current", "--available"], "--available");
+            assert_usage(&["--winter=x", "current"], "current");
+            assert!(!is_legacy_command(OsStr::new("current")));
+
+            let root = String::from_utf8(help_for(argv(&[])).stdout).unwrap();
+            let (_, commands) = root.split_once("Commands:\n").expect("a commands section");
+            assert!(commands.contains("\n  current "), "{root}");
+            let reply = help_for(argv(&["current", "--help"]));
+            assert!(reply.stderr.is_empty() && reply.exit_code == 0);
+            let text = String::from_utf8(reply.stdout).unwrap();
+            assert!(text.contains("Usage: winter current\n"), "{text}");
+            assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
+            assert!(text.lines().all(|l| l.chars().count() <= 100), "{text}");
+        }
+
         fn one_off(role: Role, version: &str, args: Vec<OsString>) -> Route {
             Route::Foundation(Request::Run(RunRequest {
                 role,
@@ -2525,6 +2634,104 @@ mod tests {
 
         const WHICH: Management = Management::Which(Role::Hub);
         const WAIT: Duration = Duration::from_secs(30);
+
+        fn selected(
+            role: Role,
+            version: &str,
+            source: SelectionSource,
+            installation: Installation,
+        ) -> RoleCurrent {
+            RoleCurrent {
+                role,
+                current: Ok(Current::Selected {
+                    selection: Selection {
+                        role,
+                        version: Version::parse(version).unwrap(),
+                        source,
+                    },
+                    installation,
+                }),
+            }
+        }
+
+        #[test]
+        fn current_renders_missing_and_unselected_rows_as_success() {
+            let reply = current_reply(&[
+                selected(
+                    Role::Workspace,
+                    "1.9.0",
+                    SelectionSource::Pin {
+                        file: "/w/.winter/config.toml".into(),
+                    },
+                    Installation::Installed,
+                ),
+                selected(
+                    Role::Hub,
+                    "2.0.0",
+                    SelectionSource::UserDefault {
+                        file: "/c/winter/config.toml".into(),
+                    },
+                    Installation::Missing,
+                ),
+                RoleCurrent {
+                    role: Role::Runner,
+                    current: Ok(Current::Unselected),
+                },
+            ]);
+            assert_eq!(
+                String::from_utf8(reply.stdout).unwrap(),
+                "workspace 1.9.0 pin /w/.winter/config.toml installed\n\
+                 hub 2.0.0 default /c/winter/config.toml missing\n\
+                 runner - unselected (first online run resolves latest stable)\n"
+            );
+            assert!(reply.stderr.is_empty());
+            assert_eq!(reply.exit_code, 0);
+        }
+
+        #[test]
+        fn current_keeps_invalid_rows_with_their_diagnostic_and_the_later_roles() {
+            let reply = current_reply(&[
+                RoleCurrent {
+                    role: Role::Workspace,
+                    current: Err(DispatchError::InvalidConfig {
+                        role: Role::Workspace,
+                        file: "/w/.winterrc".into(),
+                        reason: "bad".into(),
+                    }),
+                },
+                selected(
+                    Role::Hub,
+                    "2.0.0",
+                    SelectionSource::Directory {
+                        file: "/w/.winterrc".into(),
+                    },
+                    Installation::Invalid(CacheError::Missing),
+                ),
+                RoleCurrent {
+                    role: Role::Runner,
+                    current: Ok(Current::Unselected),
+                },
+            ]);
+            let stdout = String::from_utf8(reply.stdout).unwrap();
+            assert_eq!(
+                stdout,
+                "workspace - invalid\nhub 2.0.0 directory /w/.winterrc invalid\n\
+                 runner - unselected (first online run resolves latest stable)\n"
+            );
+            let stderr = String::from_utf8(reply.stderr).unwrap();
+            let lines: Vec<_> = stderr.lines().collect();
+            assert_eq!(lines.len(), 2, "{stderr}");
+            assert_eq!(
+                lines[0],
+                "winter: cannot inspect workspace: invalid configuration /w/.winterrc: bad"
+            );
+            assert!(
+                lines[1].starts_with("winter: cannot inspect hub 2.0.0: "),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("latest"), "{stderr}");
+            assert_eq!(reply.exit_code, 1);
+        }
 
         fn v(s: &str) -> Version {
             Version::parse(s).unwrap()

@@ -619,6 +619,8 @@ pub enum Management {
     List { role: Option<Role>, available: bool },
     /// Set or clear one role's user default.
     Use { role: Role, choice: Choice },
+    /// Report the effective selection of every role and whether its entry is installed.
+    Current,
 }
 
 /// What `use` does to a role's user default.
@@ -637,6 +639,7 @@ impl Management {
             Self::Which(role) => Some(*role),
             Self::List { role, .. } => *role,
             Self::Use { role, .. } => Some(*role),
+            Self::Current => None,
         }
     }
 
@@ -646,6 +649,7 @@ impl Management {
             Self::Which(_) => "locate",
             Self::List { .. } => "list",
             Self::Use { .. } => "use",
+            Self::Current => "inspect",
         }
     }
 }
@@ -801,6 +805,62 @@ fn inspection(view: &dyn CacheView, home: &Path, release: &Release) -> Installat
         Ok(Entry::Invalid(fault)) => Installation::Invalid(CacheError::Invalid(fault)),
         Err(error) => Installation::Invalid(error),
     }
+}
+
+/// One role's effective selection, as [`current`] observes it.
+#[derive(Debug)]
+pub enum Current {
+    /// No file selects a version; the first online invocation resolves one.
+    Unselected,
+    /// The winning selection and one inspection of its entry.
+    Selected {
+        selection: Selection,
+        installation: Installation,
+    },
+}
+
+/// One role of a [`current`] report.
+#[derive(Debug)]
+pub struct RoleCurrent {
+    pub role: Role,
+    /// Why the effective selection could not be read, when it could not.
+    pub current: Result<Current, DispatchError>,
+}
+
+/// The effective selection of every role in role order, and the state of its cached entry.
+///
+/// One [`ViewFiles`] over `files` serves every role, and only the effective selection is
+/// resolved, so a default hidden by a pin or a directory selection is never read. Only the
+/// selected version's entry is inspected. A failed role does not stop the others. Nothing is
+/// fetched, installed, held, written or run.
+pub fn current(
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    view: &dyn CacheView,
+) -> Vec<RoleCurrent> {
+    let observed = ViewFiles::new(files);
+    Role::ALL
+        .into_iter()
+        .map(|role| RoleCurrent {
+            role,
+            current: observed
+                .effective(role, env)
+                .map(|selection| match selection {
+                    None => Current::Unselected,
+                    Some(selection) => {
+                        let release = Release {
+                            role,
+                            version: selection.version.clone(),
+                            target: env.target,
+                        };
+                        Current::Selected {
+                            installation: inspection(view, &env.cache_home, &release),
+                            selection,
+                        }
+                    }
+                }),
+        })
+        .collect()
 }
 
 /// One published release of a [`list_available`] report.
