@@ -417,6 +417,15 @@ impl Running {
         stream: ReplyStream,
         marker: &[u8],
     ) -> Result<(), InvocationFailure> {
+        self.wait_for_inner(stream, marker, || {})
+    }
+
+    fn wait_for_inner(
+        &mut self,
+        stream: ReplyStream,
+        marker: &[u8],
+        mut descendant_wait: impl FnMut(),
+    ) -> Result<(), InvocationFailure> {
         if self.group.reaped || marker.is_empty() || marker.len() > OUTPUT_LIMIT {
             return Err(self.fail(FailureKind::InvalidInvocation));
         }
@@ -449,7 +458,10 @@ impl Running {
             }
             match exited {
                 Ok(false) => self.pause()?,
-                Ok(true) if draining && stream == ReplyStream::Stderr => self.pause()?,
+                Ok(true) if draining && stream == ReplyStream::Stderr => {
+                    descendant_wait();
+                    self.pause()?
+                }
                 Ok(true) => return Err(self.fail(FailureKind::ExitBeforeReadiness)),
                 Err(error) => return Err(self.fail(FailureKind::Cleanup(error))),
             }
@@ -577,6 +589,14 @@ impl Drop for Running {
 }
 
 fn full_pipe(dir: &std::path::Path) -> io::Result<(File, File, usize)> {
+    full_pipe_inner(dir, |_| {})
+}
+
+fn full_pipe_inner(
+    dir: &std::path::Path,
+    // Called directly after each descriptor is created, before any close-on-exec fixup.
+    mut opened: impl FnMut(&File),
+) -> io::Result<(File, File, usize)> {
     // macOS lacks pipe2(O_CLOEXEC). Opening both ends of a private FIFO with
     // O_CLOEXEC avoids the pipe/fcntl race with unrelated concurrent execs.
     let path = dir.join("stderr-gate");
@@ -589,10 +609,12 @@ fn full_pipe(dir: &std::path::Path) -> io::Result<(File, File, usize)> {
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(&path)?;
+    opened(&reader);
     let mut writer = OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(&path)?;
+    opened(&writer);
     std::fs::remove_file(path)?;
     let read_fd = reader.as_raw_fd();
     // SAFETY: the reader descriptor is open.
@@ -859,8 +881,50 @@ mod tests {
 
     #[test]
     fn stderr_gate_pipe_is_full_and_close_on_exec() {
+        const CHILD: &str = "WINTER_CLOEXEC_PROBE";
+        if let Ok(value) = std::env::var(CHILD) {
+            let parts: Vec<u64> = value.split(':').map(|s| s.parse().unwrap()).collect();
+            // SAFETY: an all-zero stat is valid storage for fstat to fill.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: stat is writable, even if the descriptor is closed.
+            let result = unsafe { libc::fstat(parts[0] as libc::c_int, &mut stat) };
+            assert!(
+                result != 0 || stat.st_dev as u64 != parts[1] || stat.st_ino as u64 != parts[2],
+                "gate descriptor survived exec"
+            );
+            return;
+        }
         let dir = tempdir().unwrap();
-        let (reader, mut writer, filled) = full_pipe(dir.path()).unwrap();
+        let mut probes = 0;
+        let (reader, mut writer, filled) = full_pipe_inner(dir.path(), |file| {
+            // Probe immediately after creation, before any subsequent descriptor operations.
+            // SAFETY: an all-zero stat is valid storage for fstat to fill.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: the descriptor is open and stat points to writable storage.
+            assert_eq!(unsafe { libc::fstat(file.as_raw_fd(), &mut stat) }, 0);
+            let fixture = RuntimeFixture::new().unwrap();
+            let mut call = fixture.invocation(std::env::current_exe().unwrap());
+            call.args = vec![
+                "--exact".into(),
+                "running::tests::stderr_gate_pipe_is_full_and_close_on_exec".into(),
+                "--nocapture".into(),
+            ];
+            call.env.insert(
+                CHILD.into(),
+                format!(
+                    "{}:{}:{}",
+                    file.as_raw_fd(),
+                    stat.st_dev as u64,
+                    stat.st_ino as u64
+                )
+                .into(),
+            );
+            let observed = invoke(call).unwrap();
+            assert_eq!(observed.termination, Termination::Code(0), "{observed:?}");
+            probes += 1;
+        })
+        .unwrap();
+        assert_eq!(probes, 2);
         assert!(filled > 0);
         for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
             // SAFETY: both descriptors remain open throughout this check.
@@ -888,7 +952,7 @@ mod tests {
         let mut call = fixture.invocation("/bin/sh");
         call.args = vec![
             "-c".into(),
-            "(while [ ! -f proceed ]; do /bin/sleep 0.01; done; printf descendant >&2) & exit 0"
+            "(i=0; while [ ! -f proceed ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); /bin/sleep 0.01; done; [ -f proceed ] && printf descendant >&2) & exit 0"
                 .into(),
         ];
         let mut running = start_stderr_gated(call).unwrap();
@@ -898,11 +962,69 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(POLL);
         }
+        assert!(capture(&running.stderr).unwrap().0.is_empty());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (result_sender, result_receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let mut notified = false;
+            let result = running
+                .wait_for_inner(ReplyStream::Stderr, b"descendant", || {
+                    if !notified {
+                        let _ = sender.send(());
+                        notified = true;
+                    }
+                })
+                .and_then(|()| running.finish());
+            let _ = result_sender.send(result);
+        });
+        let waiting = receiver.recv_timeout(Duration::from_secs(5));
+        // Release even on failure, so a stuck worker has a chance to clean up.
         fs::write(fixture.path().join("cwd/proceed"), "").unwrap();
-        running
-            .wait_for(ReplyStream::Stderr, b"descendant")
-            .unwrap();
-        assert_eq!(running.finish().unwrap().stderr, b"descendant");
+        let result = result_receiver.recv_timeout(Duration::from_secs(5));
+        if result.is_ok() {
+            worker.join().unwrap();
+        }
+        waiting.expect("wait_for did not wait for the descendant");
+        let result = result.expect("descendant wait did not finish");
+        assert_eq!(result.unwrap().stderr, b"descendant");
+    }
+
+    #[test]
+    fn stderr_gate_descendant_wait_times_out_and_cleans_up() {
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation("/bin/sh");
+        call.args = vec![
+            "-c".into(),
+            "(i=0; while [ ! -f proceed ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); /bin/sleep 0.01; done; [ -f proceed ] && printf descendant >&2) & echo $! > grandchild; exit 0".into(),
+        ];
+        call.timeout = Duration::from_secs(2);
+        let mut running = start_stderr_gated(call).unwrap();
+        running.release_stderr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !running.has_exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL);
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let mut waited = false;
+            let result =
+                running.wait_for_inner(ReplyStream::Stderr, b"descendant", || waited = true);
+            let _ = sender.send((waited, result));
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(5));
+        if result.is_err() {
+            // Give a deadline-ignoring waiter an opportunity to exit and clean up.
+            fs::write(fixture.path().join("cwd/proceed"), "").unwrap();
+        } else {
+            worker.join().unwrap();
+        }
+        let (waited, result) = result.expect("descendant timeout did not finish");
+        let failure = result.unwrap_err();
+        assert!(waited);
+        assert!(matches!(failure.kind, FailureKind::Timeout));
+        assert!(failure.cleanup_error.is_none());
+        assert_gone(failure.spawned_pid.unwrap(), grandchild(&fixture));
     }
 
     #[test]
@@ -911,7 +1033,7 @@ mod tests {
         let mut call = fixture.invocation("/bin/sh");
         call.args = vec![
             "-c".into(),
-            "(while [ ! -f proceed ]; do /bin/sleep 0.01; done; printf descendant >&2) & echo leader-ready; exit 0".into(),
+            "(i=0; while [ ! -f proceed ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); /bin/sleep 0.01; done; [ -f proceed ] && printf descendant >&2) & echo leader-ready; exit 0".into(),
         ];
         let mut running = start_stderr_gated(call).unwrap();
         running.release_stderr().unwrap();
@@ -936,7 +1058,7 @@ mod tests {
         let mut call = fixture.invocation("/bin/sh");
         call.args = vec![
             "-c".into(),
-            "(while [ ! -f proceed ]; do /bin/sleep 0.01; done; printf descendant >&2) & echo leader-ready; exit 0".into(),
+            "(i=0; while [ ! -f proceed ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); /bin/sleep 0.01; done; [ -f proceed ] && printf descendant >&2) & echo leader-ready; exit 0".into(),
         ];
         let mut running = start_stderr_gated(call).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
