@@ -1838,8 +1838,14 @@ mod legacy_launch {
 
 #[path = "component/defaults.rs"]
 mod defaults;
-#[path = "component/lock_holder.rs"]
-mod lock_holder;
+mod lock_holder {
+    pub(super) use winter_test_harness::lock_holder::hold_lock;
+
+    #[test]
+    fn lock_holder_child() {
+        winter_test_harness::lock_holder::lock_holder_child();
+    }
+}
 
 mod version_cache {
     use std::cell::RefCell;

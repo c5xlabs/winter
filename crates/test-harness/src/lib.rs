@@ -69,6 +69,7 @@
 
 pub mod architecture;
 mod dispatch;
+pub mod lock_holder;
 mod online;
 mod release_fixtures;
 mod running;
@@ -84,7 +85,7 @@ pub use release_fixtures::{
     FixtureReleaseSource, Hold, RecordedRequest, ReleaseRow, RequestKind, SourceResponse,
     build_fixture_archive,
 };
-pub use running::{Running, invoke, live_processes, start};
+pub use running::{Running, invoke, live_processes, start, start_stderr_gated};
 pub use script::write_script;
 
 use std::collections::BTreeMap;

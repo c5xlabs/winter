@@ -5,14 +5,14 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use winter_test_harness::{ReplyStream, Running, RuntimeFixture, start};
+use crate::{ReplyStream, Running, RuntimeFixture, start};
 
 const HOLD_LOCK: &str = "WINTER_TEST_HOLD_LOCK";
 const HOLD_GATE: &str = "WINTER_TEST_HOLD_GATE";
 
 /// Starts [`lock_holder_child`] and returns once it holds `lock`, which it keeps until `gate`
 /// exists.
-pub(super) fn hold_lock(runtime: &RuntimeFixture, lock: &Path, gate: &Path) -> Running {
+pub fn hold_lock(runtime: &RuntimeFixture, lock: &Path, gate: &Path) -> Running {
     let mut call = runtime.invocation(std::env::current_exe().unwrap());
     call.args = [
         "--exact",
@@ -34,8 +34,7 @@ pub(super) fn hold_lock(runtime: &RuntimeFixture, lock: &Path, gate: &Path) -> R
 
 /// Runs only as the child of [`hold_lock`], which owns the lock it takes and the file that
 /// releases it.
-#[test]
-fn lock_holder_child() {
+pub fn lock_holder_child() {
     let (Some(lock), Some(gate)) = (std::env::var_os(HOLD_LOCK), std::env::var_os(HOLD_GATE))
     else {
         return;
@@ -46,8 +45,22 @@ fn lock_holder_child() {
         .truncate(false)
         .open(lock)
         .unwrap();
-    // SAFETY: flock takes no pointers, and `file` is open.
-    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        // SAFETY: flock takes no pointers, and `file` is open.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out acquiring fixture lock"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     println!("holding the lock");
     // Ends by its own deadline when nobody releases it.
     let deadline = Instant::now() + Duration::from_secs(15);

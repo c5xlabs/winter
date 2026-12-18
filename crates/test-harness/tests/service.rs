@@ -23,6 +23,14 @@ mod legacy_fixture;
 mod legacy_leases;
 #[path = "service/list.rs"]
 mod list;
+mod lock_holder {
+    pub(super) use winter_test_harness::lock_holder::hold_lock;
+
+    #[test]
+    fn lock_holder_child() {
+        winter_test_harness::lock_holder::lock_holder_child();
+    }
+}
 #[path = "service/one_off.rs"]
 mod one_off;
 #[path = "service/process_adapter.rs"]
@@ -39,6 +47,8 @@ mod uninstall;
 mod update_defaults;
 #[path = "service/use_default.rs"]
 mod use_default;
+#[path = "service/version_contention.rs"]
+mod version_contention;
 #[path = "service/which.rs"]
 mod which;
 
