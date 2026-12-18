@@ -23,7 +23,7 @@ use crate::versions::{
     AvailableError, AvailableRow, CacheError, ChangeError, Choice, CommitError, Current,
     DefaultError, DefaultWrite, DiscoveryError, FetchWarning, Installation, LaunchFailure,
     Management, Publication, ReadyError, RoleCurrent, RoleInventory, RunRequest, SavedDefault,
-    UpdateReport, Upgrade, UseReport, Wanted,
+    UpdateOutcome, UpdateReport, UseReport, Wanted,
 };
 
 /// Identity of the executable hosting the platform.
@@ -1186,12 +1186,12 @@ pub fn update_reply(
             stderr.extend(fetch_warning_notice(warning));
         }
         match &update.result {
-            Ok(Upgrade::Available { default, latest }) => stdout.push_str(&format!(
+            Ok(UpdateOutcome::Available { default, latest }) => stdout.push_str(&format!(
                 "{role} {} -> {} available\n",
                 default.as_str(),
                 latest.as_str()
             )),
-            Ok(Upgrade::UpToDate { default, latest }) => {
+            Ok(UpdateOutcome::UpToDate { default, latest }) => {
                 let compared = if report.check {
                     format!(" latest-stable {}", latest.as_str())
                 } else {
@@ -1202,7 +1202,7 @@ pub fn update_reply(
                     default.as_str()
                 ));
             }
-            Ok(Upgrade::Updated {
+            Ok(UpdateOutcome::Updated {
                 default,
                 latest,
                 write,
@@ -3286,7 +3286,7 @@ mod tests {
             }
         }
 
-        fn outcome(role: Role, result: Result<Upgrade, ChangeError>) -> RoleUpdate {
+        fn outcome(role: Role, result: Result<UpdateOutcome, ChangeError>) -> RoleUpdate {
             RoleUpdate {
                 role,
                 candidate: None,
@@ -3304,8 +3304,8 @@ mod tests {
             }
         }
 
-        fn updated(write: DefaultWrite) -> Result<Upgrade, ChangeError> {
-            Ok(Upgrade::Updated {
+        fn updated(write: DefaultWrite) -> Result<UpdateOutcome, ChangeError> {
+            Ok(UpdateOutcome::Updated {
                 default: v("1.9.0"),
                 latest: v("1.10.0"),
                 write,
@@ -3326,15 +3326,15 @@ mod tests {
 
         #[test]
         fn update_renders_each_outcome_line() {
-            let available = Ok(Upgrade::Available {
+            let available = Ok(UpdateOutcome::Available {
                 default: v("1.9.0"),
                 latest: v("1.10.0"),
             });
-            let ahead = Ok(Upgrade::UpToDate {
+            let ahead = Ok(UpdateOutcome::UpToDate {
                 default: v("2.1.0-rc.1"),
                 latest: v("2.0.0"),
             });
-            let equal = Ok(Upgrade::UpToDate {
+            let equal = Ok(UpdateOutcome::UpToDate {
                 default: v("2.0.0"),
                 latest: v("2.0.0"),
             });
@@ -3359,7 +3359,7 @@ mod tests {
                 )
             );
 
-            let current = Ok(Upgrade::UpToDate {
+            let current = Ok(UpdateOutcome::UpToDate {
                 default: v("2.0.0"),
                 latest: v("2.0.0"),
             });
@@ -3394,7 +3394,7 @@ mod tests {
         }
 
         #[test]
-        fn one_role_keeps_its_notices_in_order_and_hides_no_other_failure() {
+        fn update_keeps_a_roles_notices_in_order_and_hides_no_other_failure() {
             let release = |role| crate::install::Release {
                 role,
                 version: v("1.10.0"),

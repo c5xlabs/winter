@@ -125,7 +125,7 @@ pub use versions::{
     HostUserDefaults, Installation, Launch, LaunchFailure, ListError, Listing, LocalRow,
     LockedDefaults, Management, Prepared, Publication, Published, Readiness, ReadyError,
     ReleaseCatalog, Removal, Removed, Retirement, RoleCurrent, RoleInventory, RoleUpdate,
-    RunRequest, Saved, SavedDefault, UpdateReport, Upgrade, UseReport, UserDefaults, Wanted,
+    RunRequest, Saved, SavedDefault, UpdateOutcome, UpdateReport, UseReport, UserDefaults, Wanted,
     commit_default, compare_versions, current, ensure_ready, latest_stable, list_available,
     list_local, prepare_dispatch, prepare_launch, prepare_run, resolve_wanted, sort_published,
     update_defaults, use_default, which,

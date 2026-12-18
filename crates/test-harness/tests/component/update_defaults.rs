@@ -265,11 +265,13 @@ fn an_unreadable_selection_fails_its_role_before_discovery() {
         let report = run(&tree, None, check, &catalog, &host_defaults());
         let (code, stdout, stderr) = rendered(&report);
         assert_eq!((code, stdout.as_str()), (1, ""), "{stderr}");
-        for role in ["workspace", "hub"] {
-            let line = format!("winter: cannot update {role}: invalid configuration ");
-            assert!(stderr.contains(&line), "{stderr}");
+        let lines: Vec<_> = stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "runner is skipped: {stderr}");
+        for (line, role) in lines.iter().zip(["workspace", "hub"]) {
+            let prefix = format!("winter: cannot update {role}: invalid configuration ");
+            assert!(line.starts_with(&prefix), "{stderr}");
+            assert!(line.contains(".winterrc"), "{stderr}");
         }
-        assert!(stderr.contains(".winterrc"), "{stderr}");
     }
     assert!(catalog.seen.borrow().is_empty());
     assert_eq!(fs::read_to_string(&tree.user).unwrap(), user);
@@ -400,10 +402,12 @@ fn a_lock_timeout_leaves_that_default_alone_and_keeps_the_other_commits() {
     );
 }
 
-/// The host cache view, counting the entries it has handed out and not yet had back.
+/// The host cache view, counting the entries it has handed out: all of them, and those not yet
+/// had back.
 struct Counting<'a> {
     cache: HostVersionCache<'a>,
     held: Rc<Cell<usize>>,
+    taken: Cell<usize>,
 }
 
 struct Counted(Box<dyn HeldEntry>, Rc<Cell<usize>>);
@@ -441,6 +445,7 @@ impl CacheView for Counting<'_> {
     fn hold(&self, home: &Path, release: &Release) -> Result<Box<dyn HeldEntry>, CacheError> {
         let entry = self.cache.hold(home, release)?;
         self.held.set(self.held.get() + 1);
+        self.taken.set(self.taken.get() + 1);
         Ok(Box::new(Counted(entry, self.held.clone())))
     }
 }
@@ -455,6 +460,7 @@ fn no_entry_guard_outlives_its_role() {
     let view = Counting {
         cache: HostVersionCache::new(&HostFiles, Limits::DEFAULT),
         held: held.clone(),
+        taken: Cell::default(),
     };
     let mut catalog = Catalog::new([Some("2.0.0"); 3]);
     let observed = held.clone();
@@ -475,5 +481,6 @@ fn no_entry_guard_outlives_its_role() {
     );
 
     assert_eq!(rendered(&report).0, 0);
+    assert_eq!(view.taken.get(), 2, "one guard for each updated role");
     assert_eq!(held.get(), 0);
 }

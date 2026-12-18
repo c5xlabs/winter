@@ -34,9 +34,10 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   only, and `use_default`, which observes both selections of one role, resolves `latest` through the catalog alone and
   hands the observed default to `commit_default`, and `current`, which resolves only the effective selection of every
   role through one `ViewFiles` and inspects only the selected entries. `update_defaults` observes every requested role
-  through one `ViewFiles` before its first discovery and hands each initial default to `commit_default` with a strictly
-  newer stable release, or rereads it before reporting the role up to date. The catalog's host adapter is
-  `install/github/catalog.rs` on `GitHubReleases`. The user defaults port has one host adapter: the private child
+  through one `ViewFiles` before its first discovery and compares each initial default with the latest stable release.
+  Under `check` it stops there; otherwise it hands the default to `commit_default` with a strictly newer release, or
+  rereads it before reporting the role up to date. The catalog's host adapter is `install/github/catalog.rs` on
+  `GitHubReleases`. The user defaults port has one host adapter: the private child
   `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock, the reread, the key edit and the
   publishing rename, and a private commit seam for the file sync, the rename and the parent sync. `selection.rs` judges
   what it reads and writes.
@@ -70,7 +71,7 @@ Each step of a dispatch has one owner. A route's rules are the doc comments on t
 | Step               | Owner                                                      | Owns                                                                                                                                      |
 | ------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | Classification     | `cli.rs::classify`                                         | The `Route` (`Foundation`, `Modern` or `Legacy`), `Classification.verbose` and `.offline`, from tokens alone                              |
-| Release access     | `capture.rs::release_access`                               | `ReleaseAccess` from the leading `--offline` and `WINTER_OFFLINE` in the snapshot, for dispatch and install only                          |
+| Release access     | `capture.rs::release_access`                               | `ReleaseAccess` from the leading `--offline` and `WINTER_OFFLINE` in the snapshot, for dispatch, install and management commands          |
 | Version selection  | `dispatch.rs::resolve`, reading through `selection.rs`     | The `Selection` of a `Role` and the `SelectionSource` file that supplied it; `selection.rs` reads every file that selects one             |
 | Version cache      | `versions.rs::prepare_launch` and `dispatch.rs::prepare`   | The acquisition and hold of the selected entry, the first default, and the executable it must name; the release's `WINTER_INVOKED_AS`     |
 | Install            | `install.rs::run_install` and `install/cache.rs`           | Which releases a request installs; the entry judgement, fetch, unpacking and publication of one release                                   |
@@ -102,10 +103,10 @@ Each step of a dispatch has one owner. A route's rules are the doc comments on t
 
 A route's inputs and effects are injected through these seams. `crates/cli/src/main.rs` alone reads `std::env` and fills
 `Host` with the host adapters; a test fills the same seam with a double. `main.rs` captures the working directory and
-one environment snapshot only for a route that needs them, and only component dispatch and install derive release access
-and XDG directories, access first. Install captures the working directory only when no release is named. Controls, usage
-errors, legacy and sample never read `WINTER_OFFLINE`; every route loses the leading `--offline` in classification, and
-none adds an offline variable to the environment it hands over.
+one environment snapshot only for a route that needs them, and only component dispatch, install and management commands
+derive release access and XDG directories, access first. Install captures the working directory only when no release is
+named. Controls, usage errors, legacy and sample never read `WINTER_OFFLINE`; every route loses the leading `--offline`
+in classification, and none adds an offline variable to the environment it hands over.
 
 | Seam                           | Port                                                                                                                                                               | Host adapter                                    |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------- |

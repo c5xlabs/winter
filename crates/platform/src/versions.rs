@@ -1048,7 +1048,7 @@ fn written(result: Result<Committed, CommitError>) -> Result<DefaultWrite, Chang
 
 /// What [`update_defaults`] found or did for a role with a default.
 #[derive(Debug)]
-pub enum Upgrade {
+pub enum UpdateOutcome {
     /// A check found a newer stable release.
     Available { default: Version, latest: Version },
     /// No stable release is newer than the default.
@@ -1066,7 +1066,7 @@ pub struct RoleUpdate {
     pub role: Role,
     /// The newer release chosen to save; `None` for a check, and before one is chosen.
     pub candidate: Option<Version>,
-    pub result: Result<Upgrade, ChangeError>,
+    pub result: Result<UpdateOutcome, ChangeError>,
     /// The warning of every fetch committed on the way, however the update ended.
     pub warnings: Vec<FetchWarning>,
 }
@@ -1077,8 +1077,8 @@ pub struct UpdateReport {
     pub role: Option<Role>,
     pub check: bool,
     pub target: &'static str,
-    /// In role order, every requested role that has a default or whose inputs could not be
-    /// read. Empty when none of them has a default.
+    /// In role order, every requested role that has a default, and every one whose default
+    /// could not be read. Empty when each of them reads as having none.
     pub roles: Vec<RoleUpdate>,
 }
 
@@ -1087,7 +1087,8 @@ pub struct UpdateReport {
 ///
 /// Every requested role is observed through one [`ViewFiles`] before the first discovery, and
 /// that default is the role's baseline, whatever selection is effective. A role without one is
-/// skipped without discovery, and one whose default or effective selection cannot be read fails.
+/// skipped without discovery, even if its effective selection cannot be read. A role fails when
+/// its default cannot be read, or when it has one and its effective selection cannot be read.
 /// A check reads the selections and the catalog alone. Otherwise only a strictly newer stable
 /// release is acquired and committed through [`commit_default`], and only if the default is
 /// still the baseline, which is also reread before a role is reported up to date. Roles are
@@ -1120,51 +1121,47 @@ pub fn update_defaults(
     let roles = seen
         .into_iter()
         .filter_map(|(role, seen)| {
-            let mut update = RoleUpdate {
-                role,
-                candidate: None,
-                result: Err(ChangeError::Discovery(DiscoveryError::OfflineCatalog)),
-                warnings: Vec::new(),
-            };
-            let default = match seen.default {
-                Ok(default) => default?,
-                Err(error) => {
-                    update.result = Err(ChangeError::Selection(error));
-                    return Some(update);
-                }
-            };
-            update.result = (|| {
+            let default = seen.default.transpose()?;
+            let mut candidate = None;
+            let mut warnings = Vec::new();
+            let result = (|| {
+                let default = default.map_err(ChangeError::Selection)?;
                 seen.effective.map_err(ChangeError::Selection)?;
                 let latest =
                     latest_stable(catalog, role, env.target).map_err(ChangeError::Discovery)?;
                 let newer = supersedes(&latest, &default);
                 if check {
                     return Ok(if newer {
-                        Upgrade::Available { default, latest }
+                        UpdateOutcome::Available { default, latest }
                     } else {
-                        Upgrade::UpToDate { default, latest }
+                        UpdateOutcome::UpToDate { default, latest }
                     });
                 }
                 if !newer {
                     unchanged(role, &default, env, files)?;
-                    return Ok(Upgrade::UpToDate { default, latest });
+                    return Ok(UpdateOutcome::UpToDate { default, latest });
                 }
-                update.candidate = Some(latest.clone());
+                candidate = Some(latest.clone());
                 let edit = Edit {
                     role,
                     expected: Some(default.clone()),
                     change: Change::Upgrade(latest.clone()),
                 };
                 let commit = commit_default(&edit, env, files, defaults, view, cache, source);
-                update.warnings = commit.warnings;
+                warnings = commit.warnings;
                 let write = written(commit.result)?;
-                Ok(Upgrade::Updated {
+                Ok(UpdateOutcome::Updated {
                     default,
                     latest,
                     write,
                 })
             })();
-            Some(update)
+            Some(RoleUpdate {
+                role,
+                candidate,
+                result,
+                warnings,
+            })
         })
         .collect();
     UpdateReport {
@@ -1696,18 +1693,91 @@ mod tests {
     }
 
     #[test]
-    fn only_a_strictly_newer_stable_release_supersedes_a_default() {
+    fn update_takes_only_a_strictly_newer_stable_release() {
         let newer = |latest: &str, default: &str| supersedes(&version(latest), &version(default));
         assert!(newer("1.10.0", "1.9.0"));
         assert!(newer("2.0.0", "2.0.0-rc.1"), "stable beats its own RC");
         assert!(!newer("2.0.0", "2.0.0"));
         assert!(!newer("2.0.0", "2.1.0-rc.1"), "never a downgrade");
+    }
 
-        // A default the catalog no longer lists is still the baseline.
+    /// Serves `.0` as the user configuration under `/c`, and no other file.
+    struct UserFile(&'static str);
+    impl ConfigFiles for UserFile {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            if path == Path::new("/c/winter/config.toml") {
+                return Ok(self.0.into());
+            }
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+
+    /// The ports a check never reaches.
+    struct Unreached;
+    impl UserDefaults for Unreached {
+        fn lock(&self, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+            panic!("a check locks nothing")
+        }
+    }
+    impl VersionCache for Unreached {
+        fn install(
+            &self,
+            _: &Release,
+            _: &Path,
+            _: &dyn ReleaseSource,
+        ) -> Result<InstallOutcome, InstallError> {
+            panic!("a check installs nothing")
+        }
+    }
+    impl ReleaseSource for Unreached {
+        fn checksum(&self, _: &Release) -> Result<[u8; 32], SourceError> {
+            panic!("a check acquires nothing")
+        }
+        fn download(&self, _: &Release, _: &mut dyn io::Write) -> Result<String, SourceError> {
+            panic!("a check acquires nothing")
+        }
+    }
+
+    #[test]
+    fn update_keeps_a_default_the_catalog_does_not_list_as_the_baseline() {
+        let env = DispatchEnv {
+            cwd: "/w".into(),
+            config_home: "/c".into(),
+            cache_home: "/k".into(),
+            target: "t",
+            inherited: vec![],
+        };
         let catalog = Catalog(Ok(vec![row("1.0.0", false), row("1.5.0", false)]));
-        let latest = latest_stable(Some(&catalog), Role::Hub, "t").unwrap();
-        assert!(!supersedes(&latest, &version("1.7.0")));
-        assert!(supersedes(&latest, &version("1.4.0")));
+        let view = Listed {
+            cached: vec![],
+            inspected: Default::default(),
+        };
+        let checked = |user: &'static str| {
+            let access = Access::Online {
+                catalog: &catalog,
+                source: &Unreached,
+            };
+            let report = update_defaults(
+                Some(Role::Hub),
+                true,
+                &env,
+                &UserFile(user),
+                &Unreached,
+                &view,
+                &Unreached,
+                access,
+            );
+            report.roles.into_iter().next().unwrap().result.unwrap()
+        };
+        assert!(matches!(
+            checked("[versions]\nhub = \"1.7.0\"\n"),
+            UpdateOutcome::UpToDate { default, latest }
+                if default == version("1.7.0") && latest == version("1.5.0")
+        ));
+        assert!(matches!(
+            checked("[versions]\nhub = \"1.4.0\"\n"),
+            UpdateOutcome::Available { default, .. } if default == version("1.4.0")
+        ));
     }
 
     #[test]
