@@ -169,8 +169,17 @@ fn each_cached_component_launches_with_the_others_absent() {
         assert_eq!(sorted(record.env), expected);
 
         for other in ROLES.into_iter().filter(|other| *other != role) {
-            let call = launcher(&fixture, &input, &[other]);
-            refused(call, 127, &["winter: cannot run", other]);
+            let mut call = launcher(&fixture, &input, &[other]);
+            call.env.insert("WINTER_OFFLINE".into(), "1".into());
+            refused(
+                call,
+                127,
+                &[
+                    "winter: cannot run",
+                    other,
+                    &format!("`winter use {other} <version>`"),
+                ],
+            );
         }
     }
 }

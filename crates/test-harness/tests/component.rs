@@ -15,6 +15,8 @@ use winter_platform::{
 
 #[path = "component/cache_view.rs"]
 mod cache_view;
+#[path = "component/first_launch.rs"]
+mod first_launch;
 #[path = "component/list.rs"]
 mod list;
 #[path = "component/one_off.rs"]

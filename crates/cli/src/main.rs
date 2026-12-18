@@ -17,15 +17,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use winter_platform::{
     Access, CacheView, CaptureError, Choice, CliIdentity, ConfigFiles, DispatchEnv,
-    DispatchRequest, ExecRequest, GitHubReleases, HostFiles, HostLegacySetup, HostUserDefaults,
-    HostVersionCache, InstallRequest, InstallScope, Launch, LegacyEnv, LegacyError, LegacyRequest,
-    LegacySetup, Limits, Management, OfflineSource, Prepared, Process, ReleaseAccess,
-    ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request, Route, RunRequest, UnixProcess,
-    UserDefaults, VersionCache, available_reply, capture_failure_reply, classify, control_reply,
-    dispatch_failure_reply, fetch_warning_notice, install_capture_failure_reply, install_reply,
-    invalid_offline_reply, invalid_release_repo_reply, inventory_reply, legacy_failure_reply,
+    DispatchRequest, Dispatched, ExecRequest, GitHubReleases, HostFiles, HostLegacySetup,
+    HostUserDefaults, HostVersionCache, InstallRequest, InstallScope, Launch, LegacyEnv,
+    LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource, Prepared, Process,
+    ReleaseAccess, ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request, Route, RunRequest,
+    UnixProcess, UserDefaults, VersionCache, available_reply, capture_failure_reply, classify,
+    control_reply, dispatch_failure_reply, fetch_warning_notice, group_failure_reply,
+    install_capture_failure_reply, install_reply, invalid_offline_reply,
+    invalid_release_repo_reply, inventory_reply, launch_notice, legacy_failure_reply,
     list_available, list_local, manage_capture_failure_reply, manage_failure_reply,
-    note_closed_standard_streams, prepare_dispatch, prepare_run, rehearsal_reply, release_access,
+    note_closed_standard_streams, prepare_launch, prepare_run, rehearsal_reply, release_access,
     replace_selected, run_install, run_legacy, standard_stream_was_closed, terminate_by_signal,
     usage_reply, use_default, use_reply, which, which_reply, xdg_homes,
 };
@@ -132,7 +133,7 @@ struct Host<'a> {
     cache: &'a dyn VersionCache,
     /// The read side of the same cache, which dispatch holds its entry through.
     view: &'a dyn CacheView,
-    /// The user's configuration, which only `use` writes.
+    /// The user's configuration, which `use` and a first ordinary invocation write.
     defaults: &'a dyn UserDefaults,
 }
 
@@ -185,7 +186,11 @@ fn run(argv: Vec<OsString>, launched: SystemTime, identity: CliIdentity, host: H
     }
 }
 
-/// Dispatches a component group to its cached release.
+/// Dispatches a component group to its selected release, fetching that exact release first when
+/// it is absent and release access is allowed. Online, a role with no selection launches its
+/// latest stable release once it is saved as the user default through `Host.defaults`, the
+/// route's only write besides the version cache. Fetch warnings and the saved default are
+/// written to stderr before the replacement; a notice that cannot be written stops it.
 fn modern(request: DispatchRequest, verbose: bool, offline: bool, host: Host) -> Outcome {
     let role = request.role;
     let refused = |error| Outcome::from(capture_failure_reply(Some(role), error));
@@ -209,16 +214,60 @@ fn modern(request: DispatchRequest, verbose: bool, offline: bool, host: Host) ->
         target: TARGET,
         inherited,
     };
-    let failure = |error| Outcome::from(dispatch_failure_reply(error, &env.inherited, access));
-    let prepared = prepare_dispatch(request, &env, host.files, host.view);
+    let client = match access {
+        ReleaseAccess::Online => Some((host.releases)(&env.inherited, None)),
+        ReleaseAccess::Offline => None,
+    };
+    let release = match client.as_deref() {
+        Some(client) => Access::Online {
+            catalog: client,
+            source: client,
+        },
+        None => Access::Offline,
+    };
+    let Dispatched {
+        prepared,
+        warnings,
+        saved,
+    } = prepare_launch(
+        request,
+        &env,
+        host.files,
+        host.defaults,
+        host.view,
+        host.cache,
+        release,
+    );
+    let notice = launch_notice(&warnings, saved.as_ref());
     let Prepared {
         request,
         selection,
         entry,
     } = match prepared {
         Ok(prepared) => prepared,
-        Err(error) => return failure(error),
+        Err(failure) => {
+            let mut reply = group_failure_reply(
+                failure,
+                &env.inherited,
+                access,
+                TARGET,
+                Limits::DEFAULT.lock_wait,
+            );
+            let mut stderr = notice;
+            stderr.append(&mut reply.stderr);
+            reply.stderr = stderr;
+            return reply.into();
+        }
     };
+    if !notice.is_empty()
+        && host
+            .diagnostics
+            .write_all(&notice)
+            .and_then(|()| host.diagnostics.flush())
+            .is_err()
+    {
+        return unwritten().into();
+    }
     let mut process = Announcing::new(verbose, host.process, host.diagnostics);
     // `entry` is held across the replacement, which releases it by closing its descriptor.
     let error = replace_selected(request, selection, &mut process);
@@ -226,7 +275,7 @@ fn modern(request: DispatchRequest, verbose: bool, offline: bool, host: Host) ->
     if process.failed {
         return unwritten().into();
     }
-    failure(error)
+    Outcome::from(dispatch_failure_reply(error, &env.inherited, access))
 }
 
 /// Runs an exact release named on the command line, fetching it into the version cache first
@@ -836,18 +885,25 @@ mod tests {
         }
     }
 
-    /// The online source: it has no release to give. Its catalog lists hub 2.0.0 and 1.0.0.
-    struct UnusedSource(Rc<RefCell<Vec<String>>>);
+    /// The online source: it has no release to give. Its catalog lists hub 2.0.0 and 1.0.0,
+    /// or only 1.0.0 when `.1`.
+    struct UnusedSource(Rc<RefCell<Vec<String>>>, bool);
 
     impl ReleaseCatalog for UnusedSource {
         fn releases(&self, role: Role, _: &'static str) -> Result<Vec<Published>, CatalogError> {
             self.0.borrow_mut().push(format!("catalog {role:?}"));
-            Ok(["1.0.0", "2.0.0"]
+            let published: &[&str] = if self.1 {
+                &["1.0.0"]
+            } else {
+                &["1.0.0", "2.0.0"]
+            };
+            Ok(published
+                .iter()
                 .map(|version| Published {
                     version: Version::parse(version).unwrap(),
                     prerelease: false,
                 })
-                .into())
+                .collect())
         }
     }
 
@@ -863,21 +919,35 @@ mod tests {
         }
     }
 
-    /// An empty user configuration that records each lock and store, and commits every store.
-    struct Defaults<'a>(&'a Log);
+    /// How the user configuration double answers once locked.
+    #[derive(Clone, Copy, Default, PartialEq)]
+    enum Store {
+        /// Empty, and every store commits.
+        #[default]
+        Commits,
+        /// Empty, and every store commits without syncing its directory.
+        Unsynced,
+        /// Empty, and every store fails before its rename.
+        Fails,
+        /// It already selects hub 1.0.0, as a competing first run left it.
+        Won,
+    }
+
+    /// A user configuration that records each lock and store.
+    struct Defaults<'a>(&'a Log, Store);
 
     impl UserDefaults for Defaults<'_> {
         fn lock(&self, home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
             self.0.push(format!("lock {}", home.display()));
-            Ok(Box::new(Locked(self.0.0.clone())))
+            Ok(Box::new(Locked(self.0.0.clone(), self.1)))
         }
     }
 
-    struct Locked(Rc<RefCell<Vec<String>>>);
+    struct Locked(Rc<RefCell<Vec<String>>>, Store);
 
     impl LockedDefaults for Locked {
         fn read(&self) -> Result<Option<Vec<u8>>, DefaultError> {
-            Ok(None)
+            Ok((self.1 == Store::Won).then(|| b"[versions]\nhub = \"1.0.0\"\n".to_vec()))
         }
 
         fn store(
@@ -890,7 +960,17 @@ mod tests {
             self.0
                 .borrow_mut()
                 .push(format!("store {role:?} {} {}", name(expected), name(next)));
-            Ok(Publication::Committed)
+            match self.1 {
+                Store::Fails => Err(DefaultError::Io(
+                    "/config/winter/config.toml".into(),
+                    io::Error::other("save-cause"),
+                )),
+                Store::Unsynced => Ok(Publication::CommittedWithWarning(
+                    "/config/winter".into(),
+                    io::Error::other("durability-cause"),
+                )),
+                _ => Ok(Publication::Committed),
+            }
         }
     }
 
@@ -910,6 +990,9 @@ mod tests {
         unwritable: bool,
         /// Hub 1.0.0 is absent until the cache fetches it.
         fetched: bool,
+        /// The catalog's latest stable release is 1.0.0 rather than 2.0.0.
+        latest_cached: bool,
+        store: Store,
     }
 
     impl Default for Scenario {
@@ -921,6 +1004,8 @@ mod tests {
                 launched: UNIX_EPOCH + Duration::new(1_700_000_000, 5_000),
                 unwritable: false,
                 fetched: false,
+                latest_cached: false,
+                store: Store::default(),
             }
         }
     }
@@ -963,11 +1048,11 @@ mod tests {
                     }
                     None => "releases".to_owned(),
                 });
-                Box::new(UnusedSource(log.0.clone())) as Box<dyn ReleaseClient>
+                Box::new(UnusedSource(log.0.clone(), self.latest_cached)) as Box<dyn ReleaseClient>
             };
             let cache = Cache(&log, self.fetched);
             let view = View(&log, self.fetched);
-            let defaults = Defaults(&log);
+            let defaults = Defaults(&log, self.store);
             let host = Host {
                 cwd: &mut cwd,
                 environment: &mut environment,
@@ -1156,7 +1241,7 @@ mod tests {
             env: entries(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "relative")]),
             ..Scenario::default()
         };
-        let ran = scenario.run(&["hub"]);
+        let ran = scenario.run(&["--offline", "hub"]);
         assert_eq!(count(&ran, "environment"), 1);
         assert!(
             ran.events
@@ -2092,6 +2177,171 @@ mod tests {
         assert!(ran.replaced.is_empty());
         assert_eq!(ran.outcome.reply, unwritten());
         assert_eq!(count(&ran, "unhold"), 1);
+    }
+
+    /// Hub has no selection from `/elsewhere`, and its latest stable release is cached 1.0.0.
+    fn unselected() -> Scenario {
+        Scenario {
+            cwd: Some("/elsewhere"),
+            latest_cached: true,
+            ..Scenario::default()
+        }
+    }
+
+    const SAVED: &str = "winter: saved hub 1.0.0 as your default\n";
+
+    /// The events after the inputs were captured and the release client built.
+    fn effects(ran: &Ran) -> Vec<&str> {
+        ran.events
+            .iter()
+            .map(String::as_str)
+            .filter(|event| {
+                !matches!(*event, "cwd" | "environment" | "releases") && !event.starts_with("read ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_selected_hit_reads_no_catalog_fetches_nothing_and_locks_no_default() {
+        let ran = Scenario::default().run(&["hub"]);
+        assert_eq!(
+            effects(&ran),
+            [
+                "inspect /cache Hub 1.0.0",
+                "hold /cache",
+                "replace",
+                "unhold"
+            ]
+        );
+        assert!(ran.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn a_first_run_saves_the_latest_stable_release_before_the_replacement() {
+        let ran = unselected().run(&["hub", "--flag"]);
+        assert_eq!(
+            effects(&ran),
+            [
+                "catalog Hub",
+                "inspect /cache Hub 1.0.0",
+                "hold /cache",
+                "lock /config",
+                "store Hub - 1.0.0",
+                "replace",
+                "unhold"
+            ]
+        );
+        assert_eq!(ran.diagnostics, SAVED);
+        assert_eq!(replaced_once(&ran).args, ["--flag"]);
+        // A failed replacement exits 126 and leaves the saved default alone: one store, ever.
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        assert!(
+            stderr(&ran).starts_with(
+                "winter: cannot run hub 1.0.0 (from /config/winter/config.toml): cannot replace"
+            ),
+            "{}",
+            stderr(&ran)
+        );
+        assert!(!stderr(&ran).contains("saved"), "{}", stderr(&ran));
+    }
+
+    #[test]
+    fn a_first_run_that_loses_launches_the_winner_without_a_save_notice() {
+        let scenario = Scenario {
+            store: Store::Won,
+            ..unselected()
+        };
+        let ran = scenario.run(&["hub"]);
+        assert_eq!(count(&ran, "store Hub - 1.0.0"), 0);
+        assert_eq!(
+            effects(&ran)[effects(&ran).len() - 6..],
+            [
+                "lock /config",
+                "unhold",
+                "inspect /cache Hub 1.0.0",
+                "hold /cache",
+                "replace",
+                "unhold"
+            ]
+        );
+        assert!(ran.diagnostics.is_empty());
+        assert!(!stderr(&ran).contains("saved"), "{}", stderr(&ran));
+        replaced_once(&ran);
+    }
+
+    #[test]
+    fn a_fetch_warning_precedes_the_save_notice_and_its_durability() {
+        let scenario = Scenario {
+            fetched: true,
+            store: Store::Unsynced,
+            ..unselected()
+        };
+        let ran = scenario.run(&["hub"]);
+        assert_eq!(
+            ran.diagnostics,
+            format!(
+                "{WARNING}{SAVED}winter: /config/winter changed but durability is uncertain: \
+                 durability-cause\n"
+            )
+        );
+        replaced_once(&ran);
+    }
+
+    #[test]
+    fn a_failed_save_replaces_nothing_and_follows_the_fetch_warning() {
+        let scenario = Scenario {
+            fetched: true,
+            store: Store::Fails,
+            ..unselected()
+        };
+        let ran = scenario.run(&["hub"]);
+        assert!(ran.replaced.is_empty());
+        assert!(ran.diagnostics.is_empty());
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        assert_eq!(
+            stderr(&ran),
+            format!(
+                "{WARNING}winter: cannot run hub 1.0.0: cannot save it as your default: defaults \
+                 I/O at /config/winter/config.toml: save-cause\n"
+            )
+        );
+        assert_eq!(count(&ran, "unhold"), 1);
+    }
+
+    #[test]
+    fn an_unwritable_save_notice_exits_1_before_the_replacement_and_keeps_the_default() {
+        let scenario = Scenario {
+            unwritable: true,
+            ..unselected()
+        };
+        let ran = scenario.run(&["hub"]);
+        assert!(ran.replaced.is_empty());
+        assert_eq!(ran.outcome.reply, unwritten());
+        assert_eq!(count(&ran, "store Hub - 1.0.0"), 1);
+        assert_eq!(count(&ran, "unhold"), 1);
+    }
+
+    #[test]
+    fn an_offline_unselected_dispatch_names_use_and_neither_looks_up_nor_saves() {
+        for (args, pairs) in [
+            (&["--offline", "hub"][..], &[][..]),
+            (&["hub"], &[("WINTER_OFFLINE", "1")]),
+        ] {
+            let mut scenario = unselected();
+            scenario.env.extend(entries(pairs));
+            let ran = scenario.run(args);
+            assert_eq!(ran.outcome.reply.exit_code, 127, "{args:?}");
+            assert_eq!(count(&ran, "releases"), 0);
+            assert!(effects(&ran).is_empty(), "{:?}", ran.events);
+            let text = stderr(&ran);
+            assert!(text.starts_with("winter: cannot run hub: no version is selected"));
+            assert!(
+                text.ends_with(
+                    "winter: select an installed version with `winter use hub <version>`\n"
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]
