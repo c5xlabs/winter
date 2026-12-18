@@ -598,6 +598,9 @@ fn check(result: libc::c_int) -> io::Result<()> {
 mod tests {
     use std::cell::RefCell;
     use std::os::unix::fs::symlink;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -1002,6 +1005,127 @@ mod tests {
             release.send(()).unwrap();
         }
         writer.join().unwrap();
+    }
+
+    const INTERRUPTED_ORIGINAL: &str =
+        "# retained\ntheme = \"dark\"\n[versions]\nhub = \"1.0.0\" # pinned\nrunner = \"2.0.0\"\n";
+    const INTERRUPTED_EDITED: &str =
+        "# retained\ntheme = \"dark\"\n[versions]\nhub = \"9.0.0\" # pinned\nrunner = \"2.0.0\"\n";
+    const CHILD_HOME: &str = "WINTER_DEFAULTS_INTERRUPT_HOME";
+    const CHILD_BOUNDARY: &str = "WINTER_DEFAULTS_INTERRUPT_BOUNDARY";
+
+    struct OwnedChild(Child);
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn interruption_child() {
+        let Some(home) = std::env::var_os(CHILD_HOME) else {
+            return;
+        };
+        let home = PathBuf::from(home);
+        let boundary = std::env::var(CHILD_BOUNDARY).unwrap();
+        let barrier: Hook = Box::new(move || {
+            let mut stream = UnixStream::connect(home.join("barrier.sock")).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            stream.write_all(b"ready").unwrap();
+            let mut byte = [0];
+            // The parent kills this process while it is blocked at the commit boundary.
+            stream.read_exact(&mut byte).unwrap();
+        });
+        let probe = Probe::default();
+        if boundary == "before" {
+            *probe.before_rename.borrow_mut() = Some(barrier);
+        } else {
+            assert_eq!(boundary, "after");
+            *probe.after_rename.borrow_mut() = Some(barrier);
+        }
+        store(
+            Path::new(&std::env::var_os(CHILD_HOME).unwrap()),
+            probe,
+            Some("1.0.0"),
+        )
+        .unwrap();
+        panic!("parent released the interruption barrier");
+    }
+
+    #[test]
+    fn killed_publication_recovers_at_each_rename_boundary() {
+        let _gate = crate::test_gate::spawning();
+        for boundary in ["before", "after"] {
+            let home = home(Some(INTERRUPTED_ORIGINAL));
+            let listener = UnixListener::bind(home.path().join("barrier.sock")).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{module}::interruption_child"),
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env(CHILD_HOME, home.path())
+                .env(CHILD_BOUNDARY, boundary)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut child = OwnedChild(child);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(
+                            child.0.try_wait().unwrap().is_none(),
+                            "child exited before barrier"
+                        );
+                        assert!(Instant::now() < deadline, "child did not reach barrier");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("barrier accept: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut ready = [0; 5];
+            stream.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"ready");
+            let temporary = home
+                .path()
+                .join(USER_CONFIG_DIR)
+                .join(format!("{TEMPORARY}{}", child.0.id()));
+            let expected = if boundary == "before" {
+                INTERRUPTED_ORIGINAL
+            } else {
+                INTERRUPTED_EDITED
+            };
+            assert_eq!(config(home.path()), expected);
+            assert_eq!(temporary.exists(), boundary == "before");
+            if boundary == "before" {
+                assert_eq!(fs::read(&temporary).unwrap(), INTERRUPTED_EDITED.as_bytes());
+            }
+            child.0.kill().unwrap();
+            assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+            assert_eq!(config(home.path()), expected);
+            assert_eq!(temporary.exists(), boundary == "before");
+            let defaults = HostUserDefaults::new(Limits::DEFAULT);
+            let holder = defaults.lock(home.path()).unwrap();
+            assert_eq!(holder.read().unwrap().unwrap(), expected.as_bytes());
+            assert!(!temporary.exists());
+            drop(holder);
+            let holder = defaults.lock(home.path()).unwrap();
+            assert_eq!(holder.read().unwrap().unwrap(), expected.as_bytes());
+        }
     }
 
     #[test]
