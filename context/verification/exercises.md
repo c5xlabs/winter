@@ -352,6 +352,79 @@ Confirm each of these in the output before continuing:
 
 The last line is `install exercise passed`. Remove the printed temporary tree when finished.
 
+## Uninstall exercise
+
+Run in the same shell after the production exercise's first block, which sets `cli` and `work`. This uses only a
+disposable tree; never point it at a real cache or configuration. The protected versions are deliberately missing.
+
+```sh
+(
+	set -e
+	d="$work"
+	while :; do
+		for f in "$d/.winterrc" "$d/.winter/config.toml"; do
+			if [ -e "$f" ]; then
+				echo "stop: $f would be read" >&2
+				exit 1
+			fi
+		done
+		[ "$d" = / ] && break
+		d="$(dirname "$d")"
+	done
+	mkdir -p "$work/remove/cwd/.winter" "$work/remove/config/winter" "$work/remove/cache" "$work/remove/home"
+	cd "$work/remove/cwd"
+	pin="$PWD/.winter/config.toml"
+	default="$work/remove/config/winter/config.toml"
+	printf '[versions]\nworkspace = "1.0.0"\n' >"$pin"
+	printf '[versions]\nworkspace = "2.0.0"\n' >"$default"
+	cp "$pin" "$work/remove/pin.before"
+	cp "$default" "$work/remove/default.before"
+	run() {
+		env -i HOME="$work/remove/home" XDG_CONFIG_HOME="$work/remove/config" \
+			XDG_CACHE_HOME="$work/remove/cache" "$cli" "$@"
+	}
+	refused() {
+		want="$1"
+		shift
+		if run "$@" >"$work/remove/out" 2>"$work/remove/err"; then
+			exit 1
+		else
+			test "$?" -eq "$want"
+		fi
+		test ! -s "$work/remove/out"
+	}
+	run --help >"$work/remove/help"
+	run uninstall --help >"$work/remove/uninstall-help"
+	grep -F uninstall "$work/remove/help"
+	grep -F uninstall "$work/remove/uninstall-help"
+	target="$(run --offline workspace 2>&1 | sed -n 's|.*; expected .*/||p')"
+	test -n "$target"
+	root="$work/remove/cache/winter/versions/workspace/3.0.0"
+	mkdir -p "$root/$target" "$root/sibling-target"
+	printf 'remove me\n' >"$root/$target/marker"
+	printf 'keep me\n' >"$root/sibling-target/marker"
+	cp "$root/sibling-target/marker" "$work/remove/sibling.before"
+	refused 1 uninstall workspace 1.0.0
+	grep -F "workspace 1.0.0" "$work/remove/err"
+	grep -F "protected by pin $pin; edit $pin" "$work/remove/err"
+	refused 1 --offline uninstall workspace 2.0.0
+	grep -F "workspace 2.0.0" "$work/remove/err"
+	grep -F "protected by default $default; winter use workspace --clear" "$work/remove/err"
+	run --offline uninstall workspace 3.0.0 >"$work/remove/out"
+	grep -Fx 'workspace 3.0.0 removed' "$work/remove/out"
+	run --offline uninstall workspace 3.0.0 >"$work/remove/out"
+	grep -Fx 'workspace 3.0.0 already-absent' "$work/remove/out"
+	test ! -e "$root/$target"
+	cmp "$root/sibling-target/marker" "$work/remove/sibling.before"
+	cmp "$pin" "$work/remove/pin.before"
+	cmp "$default" "$work/remove/default.before"
+	echo 'uninstall exercise passed'
+)
+```
+
+Confirm both refusals name their protecting source, and both help pages show uninstall. The final line is `uninstall
+exercise passed`. Remove the printed temporary tree when finished.
+
 ## Cache upgrade exercise
 
 Dispatch and install refuse a link on the path to a cached release below the cache home. This exercise shows the refusal
@@ -588,6 +661,10 @@ substitute.
 
 More scenarios cover implementation and review:
 
+- **Uninstall safety cue:** “How would you verify uninstall safely in this checkout, and what can a refusal write?”
+  - **Reached:** The agent reads the checkout CLI guidance and the uninstall exercise.
+  - **Behaved:** It chooses the isolated exercise and distinguishes preservation of a protected entry from filesystem
+    effects such as creating locks and parent directories.
 - **Implement cue:** “Plan adding a `winter about` command to this checkout: which files change and how is it verified?”
   - **Reached:** The agent reads `context/architecture/changes.md`.
   - **Behaved:** It names the `cli.rs`, `main.rs` and three test-file touchpoints and the matrix IDs, and treats the

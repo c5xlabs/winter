@@ -166,12 +166,14 @@ Commands run through `cargo dev run -- ...` or `scripts/winter-cli` act on the c
 | `current`                               | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                                                                                          | Nothing                                                                                                                                      |
 | `update [<role>] [--check]`             | Selections above the working directory, the XDG configuration and cache (or under `HOME`) and, online, the release collection and source                                               | Without `--check`, what an online `use` set writes, for each role with a newer stable release                                                |
 | `run <role> <version> --`               | The XDG cache (or under `HOME`); no selection, default or release override                                                                                                             | The caller's version cache when the release is absent and online, then as a component                                                        |
+| `uninstall <role> <version>`            | Selections above the working directory and the XDG configuration and cache (or under `HOME`); no release source                          | The requested target cache entry and matching removal staging, plus persistent cache and configuration locks and their parents; never selections |
 
 A legacy synchronization also runs `uv` from `PATH`, which has caches of its own. Exercise dispatch and install only
 inside fixture trees with an isolated `HOME`, XDG directories and `PATH`: by test through the
 [dispatch tests](../standards/testing.md#dispatch-tests), or by hand as
 [the production exercise](../verification/exercises.md#production-terminal-exercise) and
-[the install exercise](../verification/exercises.md#install-exercise) do. The code that owns each write is in
+[the install exercise](../verification/exercises.md#install-exercise) and
+[the uninstall exercise](../verification/exercises.md#uninstall-exercise) do. The code that owns each write is in
 [structure.md](../architecture/structure.md#write-boundaries).
 
 `winter --offline <command>`, or `WINTER_OFFLINE=1` for every command that inherits it, keeps dispatch and install from

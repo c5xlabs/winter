@@ -21,7 +21,7 @@ use winter_platform::{
     HostUserDefaults, HostVersionCache, InstallRequest, InstallScope, InstallTarget, Launch,
     LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource,
     Prepared, Process, ReleaseAccess, ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request,
-    Resolution, Route, RunRequest, UnixProcess, UserDefaults, VersionCache, Wanted,
+    Resolution, Retirement, Route, RunRequest, UnixProcess, UserDefaults, VersionCache, Wanted,
     available_reply, capture_failure_reply, classify, control_reply, current, current_reply,
     dispatch_failure_reply, fetch_warning_notice, group_failure_reply,
     install_capture_failure_reply, install_reply, install_resolved, invalid_offline_reply,
@@ -29,8 +29,7 @@ use winter_platform::{
     list_available, list_local, manage_capture_failure_reply, manage_failure_reply,
     note_closed_standard_streams, prepare_launch, prepare_run, rehearsal_reply, release_access,
     replace_selected, run_install, run_legacy, standard_stream_was_closed, terminate_by_signal,
-    update_defaults, update_reply, usage_reply, use_default, use_reply, which, which_reply,
-    xdg_homes,
+    uninstall, uninstall_reply, update_defaults, update_reply, usage_reply, use_default, use_reply, which, which_reply, xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};
@@ -105,6 +104,7 @@ fn main() -> ExitCode {
         releases: &mut releases,
         cache: &cache,
         view: &cache,
+        retirement: &cache,
         defaults: &defaults,
     };
     let outcome = run(std::env::args_os().collect(), launched, identity, host);
@@ -136,6 +136,7 @@ struct Host<'a> {
     cache: &'a dyn VersionCache,
     /// The read side of the same cache, which dispatch holds its entry through.
     view: &'a dyn CacheView,
+    retirement: &'a dyn Retirement,
     /// The user's configuration, which `use`, `update` and a first ordinary invocation write.
     defaults: &'a dyn UserDefaults,
 }
@@ -453,6 +454,17 @@ fn manage(request: Management, offline: bool, host: Host) -> Outcome {
             );
             update_reply(&report, &env.inherited, access, Limits::DEFAULT.lock_wait)
         }
+        Management::Uninstall(role, version) => {
+            let report = uninstall(
+                *role,
+                version,
+                &env,
+                host.files,
+                host.defaults,
+                host.retirement,
+            );
+            uninstall_reply(&report, Limits::DEFAULT.lock_wait)
+        }
     }
     .into()
 }
@@ -661,7 +673,7 @@ mod tests {
 
     use winter_platform::{
         CacheError, CatalogError, DefaultError, Entry, HeldEntry, InstallError, InstallOutcome,
-        LockedDefaults, Publication, Published, Release, Role, SourceError, Version,
+        LockedDefaults, Publication, Published, Release, Removal, Role, SourceError, Version,
     };
 
     use super::*;
@@ -773,6 +785,20 @@ mod tests {
     /// Caches hub 1.0.0 under `/cache`, and records each look, hold and release of it. When
     /// `.1`, the first look finds it absent, as before a fetch.
     struct View<'a>(&'a Log, bool);
+
+    struct Retire<'a>(&'a Log);
+
+    impl Retirement for Retire<'_> {
+        fn begin(&self, home: &Path, release: &Release) -> Result<Box<dyn Removal>, CacheError> {
+            self.0.push(format!(
+                "retire {} {:?} {}",
+                home.display(),
+                release.role,
+                release.version.as_str()
+            ));
+            Err(CacheError::Missing)
+        }
+    }
 
     impl<'a> CacheView for View<'a> {
         fn versions(
@@ -1125,6 +1151,7 @@ mod tests {
                 releases: &mut releases,
                 cache: &cache,
                 view: &view,
+                retirement: &Retire(&log),
                 defaults: &defaults,
             };
             let argv = std::iter::once("winter")
@@ -1139,6 +1166,19 @@ mod tests {
                 replaced: process.seen,
                 diagnostics: String::from_utf8(written).unwrap(),
             }
+        }
+    }
+
+    #[test]
+    fn uninstall_captures_inputs_without_constructing_a_release_client() {
+        for args in [
+            &["uninstall", "hub", "1.0.0"][..],
+            &["--offline", "uninstall", "hub", "1.0.0"],
+        ] {
+            let ran = Scenario::default().run(args);
+            assert_eq!(ran.outcome.reply.exit_code, 1);
+            assert!(ran.events.iter().any(|event| event.starts_with("retire ")));
+            assert!(!ran.events.iter().any(|event| event.starts_with("releases")));
         }
     }
 

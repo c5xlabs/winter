@@ -35,6 +35,8 @@ mod scope_child;
 mod stand_ins;
 #[path = "service/update_defaults.rs"]
 mod update_defaults;
+#[path = "service/uninstall.rs"]
+mod uninstall;
 #[path = "service/use_default.rs"]
 mod use_default;
 #[path = "service/which.rs"]

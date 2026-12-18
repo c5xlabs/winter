@@ -699,6 +699,8 @@ pub enum Management {
     /// Move one role's user default, or every role's, to the latest stable release, or, with
     /// `check`, only report whether there is a newer one.
     Update { role: Option<Role>, check: bool },
+    /// Remove an exact cached release.
+    Uninstall(Role, Version),
 }
 
 /// What `use` does to a role's user default.
@@ -719,6 +721,7 @@ impl Management {
             Self::Use { role, .. } => Some(*role),
             Self::Current => None,
             Self::Update { role, .. } => *role,
+            Self::Uninstall(role, _) => Some(*role),
         }
     }
 
@@ -730,6 +733,7 @@ impl Management {
             Self::Use { .. } => "use",
             Self::Current => "inspect",
             Self::Update { .. } => "update",
+            Self::Uninstall(..) => "uninstall",
         }
     }
 }
@@ -1363,6 +1367,73 @@ pub enum Removed {
     Absent,
     Detached,
     CleanupPending(PathBuf, io::Error),
+}
+
+/// The result of retirement, including any warning after its commit point.
+pub struct UninstallReport {
+    pub role: Role,
+    pub version: Version,
+    pub result: Result<Removed, UninstallError>,
+    pub warning: Option<(PathBuf, io::Error)>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UninstallError {
+    #[error(transparent)]
+    Cache(#[from] CacheError),
+    #[error(transparent)]
+    Default(#[from] DefaultError),
+    #[error("release is protected by a selection")]
+    Protected {
+        effective: Option<Selection>,
+        default: Option<PathBuf>,
+    },
+}
+
+/// Retire only after checking both selection sources under the defaults lock.
+pub fn uninstall(
+    role: Role,
+    version: &Version,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    defaults: &dyn UserDefaults,
+    retirement: &dyn Retirement,
+) -> UninstallReport {
+    let mut warning = None;
+    let result = (|| {
+        let release = Release {
+            role,
+            version: version.clone(),
+            target: env.target,
+        };
+        let mut removal = retirement.begin(&env.cache_home, &release)?;
+        let locked = defaults.lock(&env.config_home)?;
+        let content = locked.read()?;
+        let fresh = ViewFiles::with_user_file(files, &env.config_home, content).role(role, env);
+        let effective = fresh
+            .effective
+            .map_err(DefaultError::Invalid)?
+            .filter(|selection| selection.version == *version);
+        let default = fresh
+            .default
+            .map_err(DefaultError::Invalid)?
+            .filter(|selected| selected == version)
+            .map(|_| env.config_home.join("winter").join("config.toml"));
+        if effective.is_some() || default.is_some() {
+            return Err(UninstallError::Protected { effective, default });
+        }
+        if let Publication::CommittedWithWarning(path, error) = removal.detach()? {
+            warning = Some((path, error));
+        }
+        drop(locked);
+        removal.finish().map_err(Into::into)
+    })();
+    UninstallReport {
+        role,
+        version: version.clone(),
+        result,
+        warning,
+    }
 }
 
 pub trait UserDefaults {

@@ -22,8 +22,8 @@ use crate::selection::Version;
 use crate::versions::{
     AvailableError, AvailableRow, CacheError, ChangeError, Choice, CommitError, Current,
     DefaultError, DefaultWrite, DiscoveryError, FetchWarning, Installation, LaunchFailure,
-    Management, Publication, ReadyError, RoleCurrent, RoleInventory, RunRequest, SavedDefault,
-    UpdateOutcome, UpdateReport, UseReport, Wanted,
+    Management, Publication, ReadyError, Removed, RoleCurrent, RoleInventory, RunRequest, SavedDefault,
+    UninstallError, UninstallReport, UpdateOutcome, UpdateReport, UseReport, Wanted,
 };
 
 /// Identity of the executable hosting the platform.
@@ -51,6 +51,8 @@ pub enum Control {
     CurrentHelp,
     /// The help of the `update` subcommand.
     UpdateHelp,
+    /// The help of the `uninstall` subcommand.
+    UninstallHelp,
 }
 
 /// A parsed command-line request.
@@ -177,6 +179,7 @@ fn command(identity: &CliIdentity) -> Command {
         .subcommand(use_command())
         .subcommand(current_command())
         .subcommand(update_command())
+        .subcommand(uninstall_command())
         .after_help(after_help)
 }
 
@@ -188,6 +191,24 @@ fn role_parser() -> impl TypedValueParser<Value = Role> {
             .find(|role| role.name() == name)
             .expect("the parser accepts role names only")
     })
+}
+
+fn uninstall_command() -> Command {
+    Command::new("uninstall")
+        .about("Remove an unselected cached component release")
+        .arg(
+            Arg::new("role")
+                .value_name("ROLE")
+                .value_parser(role_parser())
+                .required(true)
+                .hide_possible_values(true),
+        )
+        .arg(
+            Arg::new("version")
+                .value_name("VERSION")
+                .value_parser(Version::parse)
+                .required(true),
+        )
 }
 
 /// The `which` subcommand: exactly one role.
@@ -494,6 +515,10 @@ fn select_route(
         reject_override(command, source_override.is_some(), &token)?;
         return update_route(command, &args[position..]);
     }
+    if token == "uninstall" {
+        reject_override(command, source_override.is_some(), &token)?;
+        return uninstall_route(command, &args[position..]);
+    }
     if command.find_subcommand(&token).is_some() {
         reject_override(command, source_override.is_some(), &token)?;
         return answer(control(
@@ -514,6 +539,28 @@ fn select_route(
         source_override,
         init_index: None,
     }))
+}
+
+fn uninstall_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageError> {
+    let request = match command.try_get_matches_from_mut(tokens) {
+        Ok(matches) => {
+            let matches = matches
+                .subcommand_matches("uninstall")
+                .expect("uninstall matched");
+            Request::Manage(Management::Uninstall(
+                *matches.get_one::<Role>("role").expect("role required"),
+                matches
+                    .get_one::<Version>("version")
+                    .expect("version required")
+                    .clone(),
+            ))
+        }
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => {
+            Request::Control(Control::UninstallHelp)
+        }
+        Err(err) => return Err(UsageError(err.render().to_string())),
+    };
+    Ok(Route::Foundation(request))
 }
 
 /// Reads the `install` subcommand and its arguments, `tokens` starting at its name.
@@ -742,6 +789,7 @@ pub fn control_reply(request: Control, identity: CliIdentity) -> Reply {
         Control::UseHelp => trimmed(subcommand_help(identity, "use")),
         Control::CurrentHelp => trimmed(subcommand_help(identity, "current")),
         Control::UpdateHelp => trimmed(subcommand_help(identity, "update")),
+        Control::UninstallHelp => trimmed(subcommand_help(identity, "uninstall")),
     };
     Reply {
         stdout: stdout.into_bytes(),
@@ -770,6 +818,65 @@ pub fn which_reply(executable: &Path) -> Reply {
         stdout,
         stderr: Vec::new(),
         exit_code: 0,
+    }
+}
+
+/// Renders a retirement without implying that a committed removal was rolled back.
+pub fn uninstall_reply(report: &UninstallReport, lock_wait: Duration) -> Reply {
+    let role = report.role.name();
+    let version = report.version.as_str();
+    let mut stderr = String::new();
+    if let Some((path, error)) = &report.warning {
+        stderr.push_str(&format!(
+            "winter: {} changed but durability is uncertain: {error}\n",
+            path.display()
+        ));
+    }
+    let (stdout, exit_code) = match &report.result {
+        Ok(Removed::Absent) => (format!("{role} {version} already-absent\n"), 0),
+        Ok(Removed::Detached) => (format!("{role} {version} removed\n"), 0),
+        Ok(Removed::CleanupPending(path, error)) => {
+            stderr.push_str(&format!("winter: cannot uninstall {role} {version}: removed; cleanup pending at {}: {error}\n", path.display()));
+            (String::new(), 1)
+        }
+        Err(error) => {
+            let detail = match error {
+                UninstallError::Protected { effective, default } => {
+                    let mut parts = Vec::new();
+                    if let Some(selection) = effective
+                        && !matches!(selection.source, SelectionSource::UserDefault { .. })
+                    {
+                        parts.push(format!(
+                            "{} {}; edit {}",
+                            source_kind(&selection.source),
+                            selection.source.describe(),
+                            selection.source.describe()
+                        ));
+                    }
+                    if let Some(path) = default {
+                        parts.push(format!(
+                            "default {}; winter use {role} --clear",
+                            path.display()
+                        ));
+                    }
+                    format!("protected by {}", parts.join("; "))
+                }
+                UninstallError::Cache(CacheError::Busy(path))
+                | UninstallError::Default(DefaultError::Busy(path)) => {
+                    format!("{} busy after {:?}; retry", path.display(), lock_wait)
+                }
+                _ => error.to_string(),
+            };
+            stderr.push_str(&format!(
+                "winter: cannot uninstall {role} {version}: {detail}\n"
+            ));
+            (String::new(), 1)
+        }
+    };
+    Reply {
+        stdout: stdout.into_bytes(),
+        stderr: stderr.into_bytes(),
+        exit_code,
     }
 }
 
@@ -2331,6 +2438,35 @@ mod tests {
         }
 
         #[test]
+        fn uninstall_requires_exact_role_and_version() {
+            for role in Role::ALL {
+                assert_eq!(
+                    route(&["uninstall", role.name(), "1.2.3"]),
+                    Route::Foundation(Request::Manage(Management::Uninstall(
+                        role,
+                        Version::parse("1.2.3").unwrap()
+                    )))
+                );
+            }
+            assert_eq!(
+                route(&["uninstall", "--help"]),
+                answered(Control::UninstallHelp)
+            );
+            for args in [
+                &["uninstall"][..],
+                &["uninstall", "hub"],
+                &["uninstall", "fleet", "1.2.3"],
+                &["uninstall", "hub", "latest"],
+                &["uninstall", "hub", "v1.2.3"],
+                &["uninstall", "hub", "1.2.3", "extra"],
+                &["uninstall", "hub", "1.2.3", "--force"],
+                &["--winter=x", "uninstall", "hub", "1.2.3"],
+            ] {
+                assert!(run(args).is_err(), "{args:?}");
+            }
+        }
+
+        #[test]
         fn which_takes_exactly_one_role() {
             for role in Role::ALL {
                 assert_eq!(route(&["which", role.name()]), which(role));
@@ -2881,6 +3017,73 @@ mod tests {
     }
 
     mod manage {
+        #[test]
+        fn uninstall_protection_names_each_source_and_remedy() {
+            use super::*;
+            let version = Version::parse("1.2.3").unwrap();
+            let selection = Selection {
+                role: Role::Workspace,
+                version: version.clone(),
+                source: SelectionSource::Pin {
+                    file: "/project/.winter/config.toml".into(),
+                },
+            };
+            for (effective, default, expected) in [
+                (
+                    Some(selection.clone()),
+                    None,
+                    vec![
+                        "pin /project/.winter/config.toml",
+                        "edit /project/.winter/config.toml",
+                    ],
+                ),
+                (
+                    None,
+                    Some(PathBuf::from("/config/winter/config.toml")),
+                    vec![
+                        "default /config/winter/config.toml",
+                        "winter use workspace --clear",
+                    ],
+                ),
+                (
+                    Some(selection.clone()),
+                    Some(PathBuf::from("/config/winter/config.toml")),
+                    vec![
+                        "pin /project/.winter/config.toml",
+                        "default /config/winter/config.toml",
+                        "winter use workspace --clear",
+                    ],
+                ),
+            ] {
+                let report = UninstallReport {
+                    role: Role::Workspace,
+                    version: version.clone(),
+                    result: Err(UninstallError::Protected { effective, default }),
+                    warning: None,
+                };
+                let reply = uninstall_reply(&report, Duration::from_secs(300));
+                assert_eq!(reply.exit_code, 1);
+                assert!(reply.stdout.is_empty());
+                let text = String::from_utf8(reply.stderr).unwrap();
+                for part in expected {
+                    assert!(text.contains(part), "{text}");
+                }
+            }
+            for (removed, expected) in [
+                (Removed::Absent, "already-absent"),
+                (Removed::Detached, "removed"),
+            ] {
+                let report = UninstallReport {
+                    role: Role::Workspace,
+                    version: version.clone(),
+                    result: Ok(removed),
+                    warning: None,
+                };
+                let reply = uninstall_reply(&report, Duration::from_secs(300));
+                assert_eq!(reply.exit_code, 0);
+                assert!(String::from_utf8(reply.stdout).unwrap().contains(expected));
+            }
+        }
         use super::*;
         use crate::versions::{
             CatalogError, CatalogFault, ListError, Listing, LocalRow, Published, RoleUpdate,
