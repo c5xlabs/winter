@@ -6,6 +6,8 @@ use winter_test_harness::{
     Observation, ReplyStream, RuntimeFixture, Termination, assert_no_ancestor_selection, invoke,
 };
 
+#[path = "service/current.rs"]
+mod current;
 #[path = "service/dispatch.rs"]
 mod dispatch;
 #[path = "service/first_launch.rs"]
