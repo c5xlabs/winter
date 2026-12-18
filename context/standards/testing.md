@@ -12,9 +12,8 @@ process fixtures, see `winter-context:/standards/testing/process-fixtures.md`.
 - Shared fixtures live in the `winter-test-harness` library and are never copied between suites.
 - Overlapping or held launches use the harness's `start` handle, and a venv lease is held only by a launched process: a
   lock taken in the test process is copied into other tests' forks.
-- The component suite's gate keeps a test that takes a lock in the test process, the `version_cache`, `defaults` and
-  host-cache `dispatch` tests, apart from a test that spawns, such as a lock holder's and `legacy_launch`. The
-  platform's unit tests share one gate in `test_gate.rs`.
+- The component suite's gate serializes tests that take a lock in the test process or spawn, including script fixture
+  probes inside lock-taking tests. The platform's unit tests share one gate in `test_gate.rs`.
 - Production code never depends on the harness.
 - Focus a run with `--filter TEXT`, for example `cargo dev test service --configuration development --filter
   executable_help_and_version`. `TEXT` matches any test whose path contains it, in every package the tier runs. A filter
