@@ -972,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn install_keeps_existing_linked_home_compatibility_without_sweeping_it() {
+    fn install_sweeps_staging_through_linked_home() {
         use std::os::unix::fs::symlink;
         let _gate = leasing();
         let tree = tempfile::tempdir().unwrap();
@@ -990,16 +990,14 @@ mod tests {
         fs::create_dir(&collision).unwrap();
         let result = install(&linked, &Failing::default(), &source()).unwrap();
         assert!(matches!(result, InstallOutcome::Fetched { .. }));
-        assert!(staging.exists());
-        assert!(collision.exists());
+        assert!(!staging.exists());
+        assert!(!collision.exists());
     }
 
     #[test]
     fn generated_staging_is_reclaimed_by_normal_sweep() {
         let _gate = leasing();
         let home = tempfile::tempdir().unwrap();
-        // macOS temporary directories commonly have a /var -> /private/var ancestor.
-        // The safe sweep deliberately refuses paths containing any symlink.
         let home_dir = home.path().canonicalize().unwrap();
         let release = release();
         let place = Place::new(&release, &home_dir);
@@ -1013,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn sweep_refuses_symlink_ancestor_but_reclaims_through_real_path() {
+    fn sweep_reclaims_through_symlinked_home() {
         use std::os::unix::fs::symlink;
         let _gate = leasing();
         let tree = tempfile::tempdir().unwrap();
@@ -1031,9 +1029,6 @@ mod tests {
         fs::write(staging.join("leftover"), b"data").unwrap();
 
         sweep(&linked_place, &lock.0).unwrap();
-        assert!(staging.join("leftover").is_file());
-        let real_place = Place::new(&release, &real);
-        sweep(&real_place, &lock.0).unwrap();
         assert!(!staging.exists());
     }
 

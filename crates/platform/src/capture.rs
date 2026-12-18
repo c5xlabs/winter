@@ -114,9 +114,14 @@ pub fn capture_failure_reply(role: Option<Role>, error: CaptureError) -> Reply {
 
 /// Renders the reply for a failed capture of a management command, exit 126.
 pub fn manage_capture_failure_reply(request: &Management, error: CaptureError) -> Reply {
-    let subject = match request.role() {
-        Some(role) => format!("{} {}", request.action(), role.name()),
-        None => request.action().to_owned(),
+    let subject = match request {
+        Management::Uninstall(role, version) => {
+            format!("uninstall {} {}", role.name(), version.as_str())
+        }
+        _ => match request.role() {
+            Some(role) => format!("{} {}", request.action(), role.name()),
+            None => request.action().to_owned(),
+        },
     };
     Reply {
         stdout: Vec::new(),

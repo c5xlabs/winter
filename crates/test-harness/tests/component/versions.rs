@@ -2,13 +2,15 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 use winter_platform::{
     CacheError, CacheView, CatalogError, CatalogFault, Change, CommitError, Committed, ConfigFiles,
     DefaultCommit, DefaultError, DiscoveryError, DispatchEnv, DispatchError, DispatchRequest, Edit,
     Entry, EntryFault, HeldEntry, InstallError, InstallOutcome, LockedDefaults, Prepared,
     Publication, Published, Readiness, ReadyError, Release, ReleaseCatalog, ReleaseSource, Removal,
-    Removed, Retirement, Role, Saved, SelectionSource, SourceError, UserDefaults, Version,
-    VersionCache, Wanted, commit_default, ensure_ready, prepare_dispatch, resolve_wanted,
+    Removed, Retirement, Role, Saved, SelectionSource, SourceError, UninstallError,
+    UninstallReport, UserDefaults, Version, VersionCache, Wanted, commit_default, ensure_ready,
+    prepare_dispatch, resolve_wanted, uninstall, uninstall_reply,
 };
 
 use super::MemoryFiles;
@@ -68,6 +70,9 @@ impl Drop for RemovalGuard {
     }
 }
 impl Removal for RemovalGuard {
+    fn same_version_dir(&self, _: &Version) -> Result<bool, CacheError> {
+        Ok(false)
+    }
     fn detach(&mut self) -> Result<Publication, CacheError> {
         if self.1 {
             return Ok(Publication::Unchanged);
@@ -1328,5 +1333,381 @@ fn a_dispatch_is_prepared_from_nothing_but_the_entry_it_selected() {
         let error = cache.prepare(&selected_hub()).err().unwrap();
         assert!(expected(&error), "{flaw:?}: {error:?}");
         assert_eq!(cache.taken.get(), cache.dropped.get(), "{flaw:?}");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Detach {
+    Commit,
+    Warn,
+    Fail,
+}
+
+/// Script the selection changing when retirement begins and observe both lock boundaries.
+struct RetirementWorld {
+    files: MemoryFiles,
+    user: Rc<RefCell<Option<String>>>,
+    on_begin: Option<String>,
+    pin: RefCell<Option<String>>,
+    pin_on_begin: Option<String>,
+    log: Log,
+    locked: Rc<Cell<bool>>,
+    published: Rc<Cell<bool>>,
+    lock_fails: bool,
+    read_fails: bool,
+    detach: Detach,
+    pending: bool,
+    requested: &'static str,
+    alias: Option<bool>,
+}
+
+impl RetirementWorld {
+    fn new(stale: &str, fresh: &str) -> Self {
+        Self {
+            files: MemoryFiles::default().with(USER_FILE, selecting("workspace", stale)),
+            user: Rc::new(RefCell::new(Some(selecting("workspace", stale)))),
+            on_begin: Some(selecting("workspace", fresh)),
+            pin: RefCell::new(None),
+            pin_on_begin: None,
+            log: Log::default(),
+            locked: Rc::default(),
+            published: Rc::new(Cell::new(true)),
+            lock_fails: false,
+            read_fails: false,
+            detach: Detach::Commit,
+            pending: false,
+            requested: "2.0.0",
+            alias: Some(false),
+        }
+    }
+
+    fn remove(&self) -> UninstallReport {
+        let env = DispatchEnv {
+            cwd: "/work".into(),
+            config_home: "/xdg/config".into(),
+            cache_home: "/xdg/cache".into(),
+            target: "target",
+            inherited: Vec::new(),
+        };
+        uninstall(
+            Role::Workspace,
+            &version(self.requested),
+            &env,
+            self,
+            self,
+            self,
+        )
+    }
+}
+
+impl ConfigFiles for RetirementWorld {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if path == Path::new(PIN_FILE)
+            && let Some(pin) = self.pin.borrow().as_ref()
+        {
+            note(&self.log, format!("pin {pin}"));
+            return Ok(pin.as_bytes().to_vec());
+        }
+        self.files.read(path)
+    }
+}
+
+struct RetirementDefaults {
+    user: Rc<RefCell<Option<String>>>,
+    log: Log,
+    locked: Rc<Cell<bool>>,
+    read_fails: bool,
+}
+
+impl Drop for RetirementDefaults {
+    fn drop(&mut self) {
+        assert!(self.locked.replace(false));
+        note(&self.log, "unlock");
+    }
+}
+
+impl UserDefaults for RetirementWorld {
+    fn lock(&self, home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+        assert_eq!(home, Path::new("/xdg/config"));
+        note(&self.log, "lock");
+        if self.lock_fails {
+            return Err(DefaultError::Busy("/config".into()));
+        }
+        assert!(!self.locked.replace(true));
+        Ok(Box::new(RetirementDefaults {
+            user: self.user.clone(),
+            log: self.log.clone(),
+            locked: self.locked.clone(),
+            read_fails: self.read_fails,
+        }))
+    }
+}
+
+impl LockedDefaults for RetirementDefaults {
+    fn read(&self) -> Result<Option<Vec<u8>>, DefaultError> {
+        assert!(self.locked.get());
+        note(&self.log, "read");
+        if self.read_fails {
+            return Err(DefaultError::UnsafePath("/config".into()));
+        }
+        Ok(self.user.borrow().clone().map(String::into_bytes))
+    }
+    fn store(
+        &mut self,
+        _: Role,
+        _: Option<&Version>,
+        _: Option<&Version>,
+    ) -> Result<Publication, DefaultError> {
+        panic!("removal never edits defaults")
+    }
+}
+
+struct Retiring {
+    log: Log,
+    locked: Rc<Cell<bool>>,
+    published: Rc<Cell<bool>>,
+    detach: Detach,
+    pending: bool,
+    detached: bool,
+    alias: Option<bool>,
+}
+
+impl Retirement for RetirementWorld {
+    fn begin(&self, home: &Path, release: &Release) -> Result<Box<dyn Removal>, CacheError> {
+        assert_eq!(home, Path::new("/xdg/cache"));
+        assert_eq!(
+            (release.role, &release.version, release.target),
+            (Role::Workspace, &version(self.requested), "target")
+        );
+        note(&self.log, "begin");
+        if let Some(content) = &self.on_begin {
+            *self.user.borrow_mut() = Some(content.clone());
+        }
+        if let Some(pin) = &self.pin_on_begin {
+            *self.pin.borrow_mut() = Some(pin.clone());
+        }
+        Ok(Box::new(Retiring {
+            log: self.log.clone(),
+            locked: self.locked.clone(),
+            published: self.published.clone(),
+            detach: self.detach,
+            pending: self.pending,
+            detached: false,
+            alias: self.alias,
+        }))
+    }
+}
+
+impl Drop for Retiring {
+    fn drop(&mut self) {
+        note(&self.log, "end");
+    }
+}
+
+impl Removal for Retiring {
+    fn same_version_dir(&self, _: &Version) -> Result<bool, CacheError> {
+        assert!(self.locked.get());
+        note(&self.log, "alias");
+        self.alias
+            .ok_or_else(|| CacheError::Io("/version".into(), io::Error::other("lookup")))
+    }
+    fn detach(&mut self) -> Result<Publication, CacheError> {
+        assert!(self.locked.get(), "detach must hold the defaults guard");
+        note(&self.log, "detach");
+        if matches!(self.detach, Detach::Fail) {
+            return Err(CacheError::Io("/entry".into(), io::Error::other("rename")));
+        }
+        if !self.published.replace(false) {
+            return Ok(Publication::Unchanged);
+        }
+        self.detached = true;
+        Ok(if matches!(self.detach, Detach::Warn) {
+            Publication::CommittedWithWarning("/entry".into(), io::Error::other("sync"))
+        } else {
+            Publication::Committed
+        })
+    }
+    fn finish(self: Box<Self>) -> Result<Removed, CacheError> {
+        assert!(
+            !self.locked.get(),
+            "cleanup must not hold the defaults guard"
+        );
+        note(&self.log, "finish");
+        Ok(if self.pending {
+            Removed::CleanupPending("/staging-remove".into(), io::Error::other("cleanup"))
+        } else if self.detached {
+            Removed::Detached
+        } else {
+            Removed::Absent
+        })
+    }
+}
+
+#[test]
+fn retirement_case_alias_identity_controls_protection_and_fails_closed() {
+    for (alias, protected, failed) in [
+        (Some(true), true, false),
+        (Some(false), false, false),
+        (None, false, true),
+    ] {
+        let mut world = RetirementWorld::new("1.0.0", "2.0.0-rc.1");
+        world.requested = "2.0.0-RC.1";
+        world.alias = alias;
+        let report = world.remove();
+        if protected {
+            assert!(matches!(
+                report.result,
+                Err(UninstallError::Protected { .. })
+            ));
+        } else if failed {
+            assert!(matches!(report.result, Err(UninstallError::Cache(_))));
+        } else {
+            assert!(matches!(report.result, Ok(Removed::Detached)));
+        }
+        assert_eq!(world.published.get(), protected || failed);
+    }
+}
+
+#[test]
+fn retirement_checks_the_fresh_locked_selection_not_the_stale_snapshot() {
+    // A stale read would permit this removal; the selection changes at begin.
+    let world = RetirementWorld::new("1.0.0", "2.0.0");
+    let report = world.remove();
+    assert!(matches!(
+        report.result,
+        Err(UninstallError::Protected {
+            effective: Some(_),
+            default: Some(_)
+        })
+    ));
+    assert!(world.published.get());
+    assert_eq!(
+        *world.log.borrow(),
+        events(&["begin, lock, read, unlock, end"])
+    );
+
+    // Conversely, a stale selected default must not prevent an unprotected removal.
+    let world = RetirementWorld::new("2.0.0", "1.0.0");
+    assert!(matches!(world.remove().result, Ok(Removed::Detached)));
+    assert!(!world.published.get());
+    assert_eq!(
+        *world.log.borrow(),
+        events(&["begin, lock, read, detach, unlock, finish, end"])
+    );
+}
+
+#[test]
+fn retirement_checks_the_pin_changed_before_the_locked_selection_read() {
+    let mut world = RetirementWorld::new("1.0.0", "1.0.0");
+    *world.pin.borrow_mut() = Some(selecting("workspace", "1.0.0"));
+    world.pin_on_begin = Some(selecting("workspace", "2.0.0"));
+    let report = world.remove();
+    assert!(matches!(
+        report.result,
+        Err(UninstallError::Protected {
+            effective: Some(_),
+            default: None
+        })
+    ));
+    assert!(world.published.get());
+    assert_eq!(
+        *world.log.borrow(),
+        events(&[
+            "begin, lock, read",
+            &format!("pin {}", selecting("workspace", "2.0.0")),
+            "unlock, end",
+        ])
+    );
+}
+
+#[test]
+fn retirement_checks_both_selection_results_and_refuses_errors() {
+    let mut effective = RetirementWorld::new("1.0.0", "1.0.0");
+    effective.files = effective
+        .files
+        .with(PIN_FILE, selecting("workspace", "2.0.0"));
+    effective.published.set(false);
+    assert!(matches!(
+        effective.remove().result,
+        Err(UninstallError::Protected {
+            effective: Some(_),
+            default: None
+        })
+    ));
+
+    let mut masked = RetirementWorld::new("1.0.0", "2.0.0");
+    masked.files = masked.files.with(PIN_FILE, selecting("workspace", "3.0.0"));
+    assert!(matches!(
+        masked.remove().result,
+        Err(UninstallError::Protected {
+            effective: None,
+            default: Some(_)
+        })
+    ));
+    assert!(masked.published.get());
+
+    let mut invalid = RetirementWorld::new("1.0.0", "latest");
+    invalid.files = invalid
+        .files
+        .with(PIN_FILE, selecting("workspace", "3.0.0"));
+    assert!(matches!(
+        invalid.remove().result,
+        Err(UninstallError::Default(DefaultError::Invalid(_)))
+    ));
+    assert!(invalid.published.get());
+
+    let mut invalid_effective = RetirementWorld::new("1.0.0", "1.0.0");
+    invalid_effective.files = invalid_effective.files.with(PIN_FILE, "not toml [");
+    assert!(matches!(
+        invalid_effective.remove().result,
+        Err(UninstallError::Default(DefaultError::Invalid(_)))
+    ));
+    assert!(invalid_effective.published.get());
+
+    for failure in 0..3 {
+        let mut world = RetirementWorld::new("1.0.0", "1.0.0");
+        world.lock_fails = failure == 0;
+        world.read_fails = failure == 1;
+        if failure == 2 {
+            world.detach = Detach::Fail;
+        }
+        assert!(world.remove().result.is_err());
+        assert!(world.published.get());
+        assert!(!world.log.borrow().iter().any(|event| event == "finish"));
+    }
+}
+
+#[test]
+fn retirement_reports_committed_sync_and_cleanup_failures_without_restoring() {
+    for pending in [false, true] {
+        let mut world = RetirementWorld::new("1.0.0", "1.0.0");
+        world.detach = Detach::Warn;
+        world.pending = pending;
+        let report = world.remove();
+        let reply = uninstall_reply(&report, Duration::from_secs(1));
+        let stderr = String::from_utf8(reply.stderr).unwrap();
+        assert!(stderr.contains("durability is uncertain"));
+        if pending {
+            assert_eq!(reply.exit_code, 1);
+            assert!(reply.stdout.is_empty());
+            assert!(stderr.contains("removed; cleanup pending at /staging-remove"));
+        } else {
+            assert_eq!(reply.exit_code, 0);
+        }
+        let (path, warning) = report.warning.unwrap();
+        assert_eq!(path, Path::new("/entry"));
+        assert_eq!(warning.to_string(), "sync");
+        if pending {
+            assert!(
+                matches!(report.result, Ok(Removed::CleanupPending(path, _)) if path == Path::new("/staging-remove"))
+            );
+        } else {
+            assert!(matches!(report.result, Ok(Removed::Detached)));
+        }
+        assert!(!world.published.get());
+        assert_eq!(
+            *world.log.borrow(),
+            events(&["begin, lock, read, detach, unlock, finish, end"])
+        );
     }
 }

@@ -85,30 +85,14 @@ fn walk_parent(
 ) -> Result<(OwnedFd, PathBuf), CacheError> {
     validate_target(home, release.target)?;
     let names = entry_names(release);
-    let absolute = std::path::absolute(home).map_err(|e| CacheError::Io(home.to_owned(), e))?;
-    let root = c_name(OsStr::new("/")).unwrap();
-    // SAFETY: root is a valid C string.
-    let fd = unsafe { libc::open(root.as_ptr(), DIR_FLAGS) };
-    if fd < 0 {
-        return Err(CacheError::Io(
-            PathBuf::from("/"),
-            io::Error::last_os_error(),
-        ));
+    if create {
+        std::fs::create_dir_all(home).map_err(|e| CacheError::Io(home.to_owned(), e))?;
     }
-    // SAFETY: fd is freshly opened.
-    let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut path = PathBuf::from("/");
-    let parts = absolute
-        .components()
-        .filter_map(|component| match component {
-            Component::RootDir | Component::CurDir => None,
-            Component::Normal(name) => Some(Ok(name)),
-            _ => Some(Err(CacheError::Invalid(EntryFault::UnsafePath(
-                absolute.clone(),
-            )))),
-        });
-    for part in parts.chain(names[..4].iter().map(|name| Ok(OsStr::new(name)))) {
-        let name = part?;
+    let mut dir: OwnedFd = File::open(home)
+        .map_err(|e| CacheError::Io(home.to_owned(), e))?
+        .into();
+    let mut path = home.to_owned();
+    for name in names[..4].iter().map(OsStr::new) {
         path.push(name);
         dir = descend(&dir, name, &path, create)?;
     }
@@ -270,6 +254,28 @@ struct Guard {
     detached: Option<OsString>,
 }
 impl Removal for Guard {
+    fn same_version_dir(&self, version: &Version) -> Result<bool, CacheError> {
+        check_scope(&self.home, &self.release, &self.dir, &self.lock)?;
+        let other = Release {
+            version: version.clone(),
+            ..self.release.clone()
+        };
+        let names = entry_names(&other);
+        let same = match locate(&self.home, &names[..4])? {
+            Located::Absent => false,
+            Located::Unsafe(path) => return Err(CacheError::Invalid(EntryFault::UnsafePath(path))),
+            Located::Dir(dir) => {
+                let held = fstat(self.dir.as_raw_fd())
+                    .map_err(|e| CacheError::Io(self.root.clone(), e))?;
+                let seen =
+                    fstat(dir.as_raw_fd()).map_err(|e| CacheError::Io(self.root.clone(), e))?;
+                (held.st_dev, held.st_ino) == (seen.st_dev, seen.st_ino)
+            }
+        };
+        check_scope(&self.home, &self.release, &self.dir, &self.lock)?;
+        Ok(same)
+    }
+
     fn detach(&mut self) -> Result<Publication, CacheError> {
         let Some(entry) = &self.entry else {
             return Ok(Publication::Unchanged);
@@ -452,6 +458,38 @@ mod tests {
     }
 
     #[test]
+    fn version_directory_alias_check_is_read_only_and_confined() {
+        let _gate = leasing();
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let requested = Release {
+            version: Version::parse("1.2.3-RC.1").unwrap(),
+            ..release()
+        };
+        let alternate = Version::parse("1.2.3-rc.1").unwrap();
+        let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+        let guard = cache.begin(&home, &requested).unwrap();
+        let other = home.join("winter/versions/hub/1.2.3-rc.1");
+        let insensitive = other.exists();
+        assert_eq!(guard.same_version_dir(&alternate).unwrap(), insensitive);
+        assert!(
+            !home
+                .join("winter/versions/hub/1.2.3-RC.1/test-target")
+                .exists()
+        );
+        if !insensitive {
+            fs::create_dir(&other).unwrap();
+            assert!(!guard.same_version_dir(&alternate).unwrap());
+            fs::remove_dir(&other).unwrap();
+            symlink(home.join("winter/versions/hub/1.2.3-RC.1"), &other).unwrap();
+            assert!(matches!(
+                guard.same_version_dir(&alternate),
+                Err(CacheError::Invalid(EntryFault::UnsafePath(_)))
+            ));
+        }
+    }
+
+    #[test]
     fn path_targets_are_rejected_without_creating_cache() {
         let _gate = leasing();
         let fixture = tempfile::tempdir().unwrap();
@@ -522,17 +560,40 @@ mod tests {
     }
 
     #[test]
-    fn linked_home_ancestor_is_refused_before_creating_anything() {
+    fn linked_home_and_ancestor_allow_retirement_and_detect_retargeting() {
         let _gate = leasing();
         let root = tempfile::tempdir().unwrap();
         let root_dir = root.path().canonicalize().unwrap();
-        let outside = root_dir.as_path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        let link = root_dir.as_path().join("link");
-        symlink(&outside, &link).unwrap();
-        let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
-        assert!(cache.begin(&link.join("new/cache"), &release()).is_err());
-        assert!(!outside.join("new").exists());
+        for linked_home in [false, true] {
+            let real = root_dir.join(format!("real-{linked_home}"));
+            fs::create_dir(&real).unwrap();
+            let link = root_dir.join(format!("link-{linked_home}"));
+            symlink(&real, &link).unwrap();
+            let home = if linked_home {
+                link.clone()
+            } else {
+                link.join("cache")
+            };
+            let entry = home.join("winter/versions/hub/1.2.3/test-target");
+            fs::create_dir_all(&entry).unwrap();
+            fs::write(entry.join("data"), "keep").unwrap();
+            let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+            let mut guard = cache.begin(&home, &release()).unwrap();
+            let replacement = root_dir.join(format!("replacement-{linked_home}"));
+            fs::create_dir(&replacement).unwrap();
+            fs::remove_file(&link).unwrap();
+            symlink(&replacement, &link).unwrap();
+            assert!(matches!(guard.detach(), Err(CacheError::Changed)));
+            assert_eq!(
+                fs::read(real.join(if linked_home {
+                    "winter/versions/hub/1.2.3/test-target/data"
+                } else {
+                    "cache/winter/versions/hub/1.2.3/test-target/data"
+                }))
+                .unwrap(),
+                b"keep"
+            );
+        }
     }
 
     #[test]

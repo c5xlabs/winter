@@ -102,8 +102,8 @@ pub use cli::{
     Classification, CliIdentity, Control, Reply, Request, Route, UsageError, available_reply,
     classify, control_reply, current_reply, dispatch_failure_reply, fetch_warning_notice,
     group_failure_reply, install_reply, invalid_release_repo_reply, inventory_reply, launch_notice,
-    legacy_failure_reply, manage_failure_reply, rehearsal_reply, update_reply, usage_reply,
-    use_reply, which_reply,
+    legacy_failure_reply, manage_failure_reply, rehearsal_reply, uninstall_reply, update_reply,
+    usage_reply, use_reply, which_reply,
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,
@@ -130,8 +130,9 @@ pub use versions::{
     HostUserDefaults, Installation, Launch, LaunchFailure, ListError, Listing, LocalRow,
     LockedDefaults, Management, Prepared, Publication, Published, Readiness, ReadyError,
     ReleaseCatalog, Removal, Removed, Resolution, Retirement, RoleCurrent, RoleInventory,
-    RoleUpdate, RunRequest, Saved, SavedDefault, UpdateOutcome, UpdateReport, UseReport,
-    UserDefaults, Wanted, commit_default, compare_versions, current, ensure_ready,
-    install_resolved, latest_stable, list_available, list_local, prepare_dispatch, prepare_launch,
-    prepare_run, resolve_wanted, sort_published, update_defaults, use_default, which,
+    RoleUpdate, RunRequest, Saved, SavedDefault, UninstallError, UninstallReport, UpdateOutcome,
+    UpdateReport, UseReport, UserDefaults, Wanted, commit_default, compare_versions, current,
+    ensure_ready, install_resolved, latest_stable, list_available, list_local, prepare_dispatch,
+    prepare_launch, prepare_run, resolve_wanted, sort_published, uninstall, update_defaults,
+    use_default, which,
 };
