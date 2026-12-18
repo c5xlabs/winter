@@ -1295,6 +1295,8 @@ fn change_cause(
 ) -> String {
     let name = role.name();
     match error {
+        // A change to a default says that discovery failed ahead of the catalog's own cause.
+        ChangeError::Discovery(DiscoveryError::Catalog(_)) => error.to_string(),
         ChangeError::Discovery(error) => discovery_cause(name, Some(target), error),
         ChangeError::Commit(CommitError::Default(DefaultError::Stale)) => {
             format!("{name} default changed; inspect `winter list {name}` and retry")
@@ -3256,7 +3258,7 @@ mod tests {
                 ReleaseAccess,
                 &'a str,
             );
-            let cases: [Case; 7] = [
+            let cases: [Case; 8] = [
                 (
                     used(None, Err(ChangeError::Commit(DefaultError::Stale.into()))),
                     &[],
@@ -3306,6 +3308,22 @@ mod tests {
                     ReleaseAccess::Online,
                     "winter: cannot use hub: no stable hub release for t; inspect `winter list hub \
                      --available`\n",
+                ),
+                (
+                    used(
+                        None,
+                        Err(ChangeError::Discovery(DiscoveryError::Catalog(
+                            crate::versions::CatalogError {
+                                repository: "c5xlabs/winter-fleet",
+                                page: 2,
+                                cause: crate::versions::CatalogFault::InvalidPage,
+                            },
+                        ))),
+                    ),
+                    &[],
+                    ReleaseAccess::Online,
+                    "winter: cannot use hub: release discovery failed: catalog \
+                     c5xlabs/winter-fleet, page 2: invalid catalog page\n",
                 ),
                 (
                     used(

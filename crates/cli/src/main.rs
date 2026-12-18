@@ -129,8 +129,9 @@ struct Host<'a> {
     /// Receives the launcher's verbose line.
     diagnostics: &'a mut dyn Write,
     /// Builds the one live release client of an online route that needs it, from its snapshot
-    /// and rehearsal fork: the exact source and release catalog of an install, or the catalog
-    /// of an available listing. An offline route, and every route that reads only local state, never calls it.
+    /// and rehearsal fork: the exact source and release catalog of an install, a one-off run, a
+    /// component invocation or a default change to a version, or the catalog of an available
+    /// listing. An offline route, and every route that reads only local state, never calls it.
     releases: &'a mut ReleaseSources<'a>,
     cache: &'a dyn VersionCache,
     /// The read side of the same cache, which dispatch holds its entry through.
