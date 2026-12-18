@@ -32,6 +32,8 @@ mod refused_entries;
 mod scope_child;
 #[path = "service/stand_ins.rs"]
 mod stand_ins;
+#[path = "service/update_defaults.rs"]
+mod update_defaults;
 #[path = "service/use_default.rs"]
 mod use_default;
 #[path = "service/which.rs"]

@@ -28,7 +28,8 @@ use winter_platform::{
     list_available, list_local, manage_capture_failure_reply, manage_failure_reply,
     note_closed_standard_streams, prepare_launch, prepare_run, rehearsal_reply, release_access,
     replace_selected, run_install, run_legacy, standard_stream_was_closed, terminate_by_signal,
-    usage_reply, use_default, use_reply, which, which_reply, xdg_homes,
+    update_defaults, update_reply, usage_reply, use_default, use_reply, which, which_reply,
+    xdg_homes,
 };
 #[cfg(feature = "dev-sample")]
 use winter_platform::{launch_failure_reply, run_sample};
@@ -133,7 +134,7 @@ struct Host<'a> {
     cache: &'a dyn VersionCache,
     /// The read side of the same cache, which dispatch holds its entry through.
     view: &'a dyn CacheView,
-    /// The user's configuration, which `use` and a first ordinary invocation write.
+    /// The user's configuration, which `use`, `update` and a first ordinary invocation write.
     defaults: &'a dyn UserDefaults,
 }
 
@@ -352,8 +353,9 @@ fn one_off(request: RunRequest, verbose: bool, offline: bool, host: Host) -> Out
 /// directories once and never replaces the process. `which`, `list` and `current` read selections through
 /// `Host.files` and the cache through `Host.view` only, and install and write nothing; an
 /// online available listing builds a release client for its catalog alone and reads no
-/// selection. `use` alone writes, and only the user default through `Host.defaults`; an online
-/// set builds one client without a fork, and a clear builds none.
+/// selection. `use` and `update` alone write, and only the user default through
+/// `Host.defaults`. An online `use` set and an online `update` build one client without a fork,
+/// and a clear builds none.
 fn manage(request: Management, offline: bool, host: Host) -> Outcome {
     let refused = |error| Outcome::from(manage_capture_failure_reply(&request, error));
     let inherited = (host.environment)();
@@ -424,6 +426,30 @@ fn manage(request: Management, offline: bool, host: Host) -> Outcome {
                 release,
             );
             use_reply(&report, &env.inherited, access, Limits::DEFAULT.lock_wait)
+        }
+        Management::Update { role, check } => {
+            let client = match access {
+                ReleaseAccess::Online => Some((host.releases)(&env.inherited, None)),
+                ReleaseAccess::Offline => None,
+            };
+            let release = match client.as_deref() {
+                Some(client) => Access::Online {
+                    catalog: client,
+                    source: client,
+                },
+                None => Access::Offline,
+            };
+            let report = update_defaults(
+                *role,
+                *check,
+                &env,
+                host.files,
+                host.defaults,
+                host.view,
+                host.cache,
+                release,
+            );
+            update_reply(&report, &env.inherited, access, Limits::DEFAULT.lock_wait)
         }
     }
     .into()
@@ -698,14 +724,19 @@ mod tests {
         }
     }
 
-    /// Selects hub 1.0.0 from `/work/.winterrc`.
-    struct Files<'a>(&'a Log);
+    /// Selects hub 1.0.0 from `/work/.winterrc`, and serves `.1` as the user configuration.
+    struct Files<'a>(&'a Log, Option<&'static str>);
 
     impl ConfigFiles for Files<'_> {
         fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
             self.0.push(format!("read {}", path.display()));
             if path == Path::new("/work/.winterrc") {
                 return Ok(b"[versions]\nhub = \"1.0.0\"\n".to_vec());
+            }
+            if path == Path::new("/config/winter/config.toml")
+                && let Some(user) = self.1
+            {
+                return Ok(user.into());
             }
             Err(io::ErrorKind::NotFound.into())
         }
@@ -934,21 +965,22 @@ mod tests {
         Won,
     }
 
-    /// A user configuration that records each lock and store.
-    struct Defaults<'a>(&'a Log, Store);
+    /// A user configuration, holding `.2` when there is one, that records each lock and store.
+    struct Defaults<'a>(&'a Log, Store, Option<&'static str>);
 
     impl UserDefaults for Defaults<'_> {
         fn lock(&self, home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
             self.0.push(format!("lock {}", home.display()));
-            Ok(Box::new(Locked(self.0.0.clone(), self.1)))
+            Ok(Box::new(Locked(self.0.0.clone(), self.1, self.2)))
         }
     }
 
-    struct Locked(Rc<RefCell<Vec<String>>>, Store);
+    struct Locked(Rc<RefCell<Vec<String>>>, Store, Option<&'static str>);
 
     impl LockedDefaults for Locked {
         fn read(&self) -> Result<Option<Vec<u8>>, DefaultError> {
-            Ok((self.1 == Store::Won).then(|| b"[versions]\nhub = \"1.0.0\"\n".to_vec()))
+            let won = (self.1 == Store::Won).then_some("[versions]\nhub = \"1.0.0\"\n");
+            Ok(won.or(self.2).map(Into::into))
         }
 
         fn store(
@@ -994,6 +1026,8 @@ mod tests {
         /// The catalog's latest stable release is 1.0.0 rather than 2.0.0.
         latest_cached: bool,
         store: Store,
+        /// The user configuration, when there is one.
+        user: Option<&'static str>,
     }
 
     impl Default for Scenario {
@@ -1007,6 +1041,7 @@ mod tests {
                 fetched: false,
                 latest_cached: false,
                 store: Store::default(),
+                user: None,
             }
         }
     }
@@ -1053,11 +1088,11 @@ mod tests {
             };
             let cache = Cache(&log, self.fetched);
             let view = View(&log, self.fetched);
-            let defaults = Defaults(&log, self.store);
+            let defaults = Defaults(&log, self.store, self.user);
             let host = Host {
                 cwd: &mut cwd,
                 environment: &mut environment,
-                files: &Files(&log),
+                files: &Files(&log, self.user),
                 legacy: &mut setup,
                 process: &mut process,
                 diagnostics: if self.unwritable {
@@ -1154,6 +1189,13 @@ mod tests {
             (&["use", "hub", "v1.0.0"], 2),
             (&["use", "hub", "1.0"], 2),
             (&["--winter=x", "use", "hub", "--clear"], 2),
+            (&["update", "--help"], 0),
+            (&["--offline", "update", "hub", "--check", "-h"], 0),
+            (&["update", "fleet"], 2),
+            (&["update", "hub", "runner"], 2),
+            (&["update", "--local"], 2),
+            (&["update", "--force"], 2),
+            (&["--winter=x", "update"], 2),
         ] {
             let scenario = Scenario {
                 cwd: None,
@@ -1720,6 +1762,77 @@ mod tests {
         };
         let ran = no_cwd.run(&["use", "hub", "--clear"]);
         assert_eq!(ran.outcome.reply.exit_code, 126);
+        assert_eq!(ran.events, ["environment", "cwd"]);
+    }
+
+    fn defaulted() -> Scenario {
+        Scenario {
+            user: Some("[versions]\nhub = \"1.0.0\"\n"),
+            ..Scenario::default()
+        }
+    }
+
+    #[test]
+    fn update_captures_once_and_builds_one_client_without_a_fork() {
+        let ran = defaulted().run(&["update", "--check"]);
+        assert_eq!(
+            ran.events,
+            [
+                "environment",
+                "cwd",
+                "releases",
+                "read /work/.winter/config.toml",
+                "read /.winter/config.toml",
+                "read /.winterrc",
+                "read /work/.winterrc",
+                "read /config/winter/config.toml",
+                "catalog Hub"
+            ]
+        );
+        assert_eq!(ran.outcome.reply.stdout, b"hub 1.0.0 -> 2.0.0 available\n");
+        assert_eq!(ran.outcome.reply.exit_code, 0);
+        assert!(ran.replaced.is_empty() && ran.setup.is_empty());
+
+        let ran = defaulted().run(&["update"]);
+        assert_eq!(count(&ran, "releases"), 1);
+        assert_eq!(count(&ran, "cache Hub 2.0.0 in /cache"), 1);
+        assert_eq!(ran.outcome.reply.exit_code, 1);
+        assert!(stderr(&ran).starts_with("winter: cannot update hub 2.0.0: "));
+    }
+
+    #[test]
+    fn an_offline_update_builds_no_release_client() {
+        for args in [
+            &["--offline", "update"][..],
+            &["--offline", "update", "hub", "--check"],
+        ] {
+            let ran = defaulted().run(args);
+            assert!(!ran.events.iter().any(|e| e.starts_with("releases")));
+            assert!(!ran.events.iter().any(|e| e.starts_with("lock")));
+            assert_eq!(ran.outcome.reply.exit_code, 1, "{args:?}");
+            assert!(stderr(&ran).starts_with(
+                "winter: cannot update hub: release information requires online access"
+            ));
+        }
+    }
+
+    #[test]
+    fn update_capture_failures_exit_126() {
+        let no_home = Scenario {
+            env: vec![],
+            ..Scenario::default()
+        };
+        let ran = no_home.run(&["update"]);
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        assert!(stderr(&ran).starts_with("winter: cannot update: "));
+        assert!(!ran.events.iter().any(|e| e.starts_with("releases")));
+        let no_cwd = Scenario {
+            cwd: None,
+            ..Scenario::default()
+        };
+        let ran = no_cwd.run(&["update", "hub"]);
+        assert_eq!(ran.outcome.reply.exit_code, 126);
+        assert!(stderr(&ran).starts_with("winter: cannot update hub: "));
         assert_eq!(ran.events, ["environment", "cwd"]);
     }
 
