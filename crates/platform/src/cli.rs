@@ -21,8 +21,8 @@ use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
 use crate::selection::Version;
 use crate::versions::{
     AvailableError, AvailableRow, CacheError, Choice, CommitError, DefaultError, DiscoveryError,
-    FetchWarning, Installation, Management, Publication, ReadyError, RoleInventory, RunRequest,
-    UseError, UseReport, Wanted,
+    FetchWarning, Installation, LaunchFailure, Management, Publication, ReadyError, RoleInventory,
+    RunRequest, SavedDefault, UseError, UseReport, Wanted,
 };
 
 /// Identity of the executable hosting the platform.
@@ -902,6 +902,78 @@ pub fn fetch_warning_notice(warning: &FetchWarning) -> Vec<u8> {
     )
     .into_bytes()
 }
+/// The stderr lines an ordinary invocation writes before its replacement, or before its failure:
+/// each fetch warning in acquisition order, then the saved default and, when its publication is
+/// not known to be durable, that uncertainty.
+pub fn launch_notice(warnings: &[FetchWarning], saved: Option<&SavedDefault>) -> Vec<u8> {
+    let mut notice: Vec<u8> = warnings.iter().flat_map(fetch_warning_notice).collect();
+    if let Some(saved) = saved {
+        notice.extend(
+            format!(
+                "winter: saved {} {} as your default\n",
+                saved.role.name(),
+                saved.version.as_str()
+            )
+            .into_bytes(),
+        );
+        if let Publication::CommittedWithWarning(path, error) = &saved.publication {
+            notice.extend(
+                format!(
+                    "winter: {} changed but durability is uncertain: {error}\n",
+                    path.display()
+                )
+                .into_bytes(),
+            );
+        }
+    }
+    notice
+}
+
+/// Renders the reply for an ordinary invocation that built no handoff: a dispatch failure as
+/// [`dispatch_failure_reply`] renders it, or, exit 126, a first release that could not be named
+/// or saved.
+pub fn group_failure_reply(
+    failure: LaunchFailure,
+    inherited: &[(OsString, OsString)],
+    access: ReleaseAccess,
+    target: &str,
+    lock_wait: Duration,
+) -> Reply {
+    let stderr = match failure {
+        LaunchFailure::Dispatch(error) => return dispatch_failure_reply(error, inherited, access),
+        LaunchFailure::Discovery { role, error } => {
+            let name = role.name();
+            let cause = match error {
+                DiscoveryError::NoStable => format!(
+                    "no stable {name} release for {target}; inspect `winter list {name} --available`"
+                ),
+                error => error.to_string(),
+            };
+            format!("winter: cannot run {name}: {cause}\n")
+        }
+        LaunchFailure::Save {
+            role,
+            version,
+            error,
+        } => {
+            let retry = match &*error {
+                DefaultError::Busy(_) => format!(", held for {} s; retry", lock_wait.as_secs()),
+                _ => String::new(),
+            };
+            format!(
+                "winter: cannot run {} {}: cannot save it as your default: {error}{retry}\n",
+                role.name(),
+                version.as_str()
+            )
+        }
+    };
+    Reply {
+        stdout: Vec::new(),
+        stderr: stderr.into_bytes(),
+        exit_code: 126,
+    }
+}
+
 /// Renders a `use`: `<role> default <version>` or `<role> default cleared`, exit 0, or exit 1
 /// with nothing on stdout when the default was left as it was.
 ///
@@ -1027,6 +1099,7 @@ pub fn launch_failure_reply(error: LaunchError) -> Reply {
 /// Renders the reply for a failed component dispatch: exit 127 when nothing is selected or
 /// cached, 126 otherwise.
 ///
+/// No selection gains a line naming `winter use`, which selects an installed version.
 /// An uncached selection gains a second line naming the install command that fetches it. When
 /// `inherited` holds the role's release repository variable, whatever its value, the command
 /// unsets it so that it fetches into the cache dispatch searched. Offline, the line says to run
@@ -1085,6 +1158,12 @@ pub fn dispatch_failure_reply(
         }
     };
     let mut stderr = format!("winter: cannot run {subject}: {}\n", detail.trim_end());
+    if let DispatchError::NoSelection { role, .. } = &error {
+        stderr.push_str(&format!(
+            "winter: select an installed version with `winter use {} <version>`\n",
+            role.name()
+        ));
+    }
     if let DispatchError::NotCached { selection, .. } = &error {
         let unset = present_repo_variable(selection.role, inherited);
         stderr.push_str(&install_hint(

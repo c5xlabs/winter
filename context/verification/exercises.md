@@ -112,6 +112,9 @@ exercise if a selection or workspace configuration at or above that tree would b
 	run -v hub --flag 'a b'
 	mv "$release" "$release.removed"
 	refused 127 --offline hub
+	refused 127 --offline runner
+	run --offline runner 2>&1 | grep -F 'winter use runner <version>'
+	test ! -e "$work/config/winter/config.toml"
 	if env -i HOME="$work/home" WINTER_OFFLINE=yes "$cli" hub; then exit 1; else test "$?" -eq 2; fi
 
 	# 3. A legacy workspace, a separate source tree and a bootstrap directory.
@@ -147,7 +150,8 @@ Confirm each of these in the output:
    `--offline`. The four controls succeed from the deleted directory.
 2. The hub stand-in prints `[--flag][a b][winter hub]` on stdout, and stderr has one `winter: executing` line. Without
    the cached release, `--offline` makes the launcher print `winter: cannot run hub` and the `winter install hub 1.0.0`
-   to run without `--offline` or `WINTER_OFFLINE`, and nothing else runs. `WINTER_OFFLINE=yes` prints `winter: invalid
+   to run without `--offline` or `WINTER_OFFLINE`, and nothing else runs. The unselected `runner`, offline, names
+   `winter use runner <version>` instead and saves no default. `WINTER_OFFLINE=yes` prints `winter: invalid
    WINTER_OFFLINE; use 0 or 1`.
 3. `ws status` reaches `legacy/tools/winter-cli/.venv/bin/winter` and `service status` reaches the one under `source/`,
    both with `cwd` at `legacy/tools/winter-cli`. `init --json` reaches the entrypoint under `fresh/` with `ws init

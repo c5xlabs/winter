@@ -410,6 +410,205 @@ fn unready(error: ReadyError, selection: Selection, env: &DispatchEnv) -> Dispat
     }
 }
 
+/// A user default an ordinary invocation saved because the role had no selection.
+#[derive(Debug)]
+pub struct SavedDefault {
+    pub role: Role,
+    pub version: Version,
+    pub publication: Publication,
+}
+
+/// Why [`prepare_launch`] built no handoff.
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchFailure {
+    #[error(transparent)]
+    Dispatch(#[from] DispatchError),
+    /// The role had no selection and its latest stable release could not be named.
+    #[error("{error}")]
+    Discovery {
+        role: Role,
+        #[source]
+        error: DiscoveryError,
+    },
+    /// The verified first release could not be saved as the user default.
+    #[error("{error}")]
+    Save {
+        role: Role,
+        version: Version,
+        #[source]
+        error: Box<DefaultError>,
+    },
+}
+
+/// What [`prepare_launch`] came to.
+pub struct Dispatched {
+    /// The handoff, held, or why there is none.
+    pub prepared: Result<Prepared, LaunchFailure>,
+    /// The warning of every fetch committed on the way, in order, however the launch ended.
+    pub warnings: Vec<FetchWarning>,
+    /// The default saved on the way, which stands whatever the launch then comes to.
+    pub saved: Option<SavedDefault>,
+}
+
+/// Builds the handoff of an ordinary invocation of `req.role`, acquiring and remembering its
+/// release as needed.
+///
+/// A selection is read once, and only its exact release is held through [`ensure_ready`],
+/// fetched first when absent and online; no catalog is read. A configuration that cannot be
+/// read is a failure, never an absent selection. With no selection at all, online access names
+/// the latest stable release and commits it as the user default through [`commit_default`]
+/// before the handoff is built; when a competing invocation selected the role first, its
+/// selection is launched instead and nothing is saved. Offline, no selection is a
+/// [`DispatchError::NoSelection`]: no cached release is ever guessed. `env.cache_home` must be
+/// absolute.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_launch(
+    req: DispatchRequest,
+    env: &DispatchEnv,
+    files: &dyn ConfigFiles,
+    defaults: &dyn UserDefaults,
+    view: &dyn CacheView,
+    cache: &dyn VersionCache,
+    access: Access<'_>,
+) -> Dispatched {
+    let mut warnings = Vec::new();
+    let mut saved = None;
+    let ports = LaunchPorts {
+        env,
+        files,
+        defaults,
+        view,
+        cache,
+    };
+    let prepared = launch(req, &ports, access, &mut warnings, &mut saved);
+    Dispatched {
+        prepared,
+        warnings,
+        saved,
+    }
+}
+
+struct LaunchPorts<'a> {
+    env: &'a DispatchEnv,
+    files: &'a dyn ConfigFiles,
+    defaults: &'a dyn UserDefaults,
+    view: &'a dyn CacheView,
+    cache: &'a dyn VersionCache,
+}
+
+fn launch(
+    req: DispatchRequest,
+    ports: &LaunchPorts<'_>,
+    access: Access<'_>,
+    warnings: &mut Vec<FetchWarning>,
+    saved: &mut Option<SavedDefault>,
+) -> Result<Prepared, LaunchFailure> {
+    let LaunchPorts {
+        env,
+        files,
+        defaults: _,
+        view,
+        cache,
+    } = *ports;
+    let role = req.role;
+    let (catalog, source) = match access {
+        Access::Offline => (None, None),
+        Access::Online { catalog, source } => (Some(catalog), Some(source)),
+    };
+    let release = |version: &Version| Release {
+        role,
+        version: version.clone(),
+        target: env.target,
+    };
+    let selection = match resolve(role, env, files) {
+        Ok(selection) => selection,
+        Err(error @ DispatchError::NoSelection { .. }) if catalog.is_none() => {
+            return Err(error.into());
+        }
+        Err(DispatchError::NoSelection { .. }) => {
+            let version = latest_stable(catalog, role, env.target)
+                .map_err(|error| LaunchFailure::Discovery { role, error })?;
+            return first(req, ports, version, source, warnings, saved);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let wanted = release(&selection.version);
+    let Readiness { entry, warning } = ensure_ready(&wanted, &env.cache_home, view, cache, source);
+    warnings.extend(warning);
+    let entry = entry.map_err(|error| unready(error, selection.clone(), env))?;
+    Ok(handoff(selection, &wanted, entry, req, env)?)
+}
+
+/// Saves `version` as the default of a role that had no selection, then builds the handoff of
+/// whichever selection the configuration holds once the save is judged.
+fn first(
+    req: DispatchRequest,
+    ports: &LaunchPorts<'_>,
+    version: Version,
+    source: Option<&dyn ReleaseSource>,
+    warnings: &mut Vec<FetchWarning>,
+    saved: &mut Option<SavedDefault>,
+) -> Result<Prepared, LaunchFailure> {
+    let LaunchPorts {
+        env,
+        files,
+        defaults,
+        view,
+        cache,
+    } = *ports;
+    let role = req.role;
+    let edit = Edit {
+        role,
+        expected: None,
+        change: Change::First(version.clone()),
+    };
+    let commit = commit_default(&edit, env, files, defaults, view, cache, source);
+    warnings.extend(commit.warnings);
+    let candidate = Selection {
+        role,
+        version: version.clone(),
+        source: SelectionSource::UserDefault {
+            file: crate::selection::user_config(&env.config_home),
+        },
+    };
+    let (selection, entry) = match commit.result {
+        Ok(Committed {
+            saved: Saved::Published(publication),
+            entry,
+            overriding: _,
+        }) => {
+            *saved = Some(SavedDefault {
+                role,
+                version,
+                publication,
+            });
+            (candidate, entry.expect("a saved version is held"))
+        }
+        Ok(Committed {
+            saved: Saved::FirstLost(winner),
+            entry,
+            overriding: _,
+        }) => (winner, entry.expect("the winner is held")),
+        Err(CommitError::Default(error)) => {
+            return Err(LaunchFailure::Save {
+                role,
+                version,
+                error: Box::new(error),
+            });
+        }
+        Err(CommitError::Ready(error)) => return Err(unready(error, candidate, env).into()),
+        Err(CommitError::Winner { winner, cause }) => {
+            return Err(unready(cause, *winner, env).into());
+        }
+    };
+    let release = Release {
+        role,
+        version: selection.version.clone(),
+        target: env.target,
+    };
+    Ok(handoff(selection, &release, entry, req, env)?)
+}
+
 /// A management command: inspects or changes which component releases are selected and cached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Management {

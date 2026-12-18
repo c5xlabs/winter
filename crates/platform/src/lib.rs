@@ -41,6 +41,10 @@
 //! [`use_reply`] renders it.
 //! [`prepare_run`] builds the handoff of a [`RunRequest`] to an exact release through
 //! [`ensure_ready`], reading no selection; [`fetch_warning_notice`] renders its fetch warning.
+//! [`prepare_launch`] builds the handoff of an ordinary component invocation: it acquires only the
+//! selected release through [`ensure_ready`] or, online with no selection, saves the latest stable
+//! release as the user default through [`commit_default`] first; [`launch_notice`] renders what
+//! it fetched and saved, and [`group_failure_reply`] a [`LaunchFailure`].
 //!
 //! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
 //! ports, [`resolve`], [`prepare`], [`prepare_dispatch`], [`run_dispatch`],
@@ -90,9 +94,10 @@ pub use capture::{
 pub use cli::launch_failure_reply;
 pub use cli::{
     Classification, CliIdentity, Control, Reply, Request, Route, UsageError, available_reply,
-    classify, control_reply, dispatch_failure_reply, fetch_warning_notice, install_reply,
-    invalid_release_repo_reply, inventory_reply, legacy_failure_reply, manage_failure_reply,
-    rehearsal_reply, usage_reply, use_reply, which_reply,
+    classify, control_reply, dispatch_failure_reply, fetch_warning_notice, group_failure_reply,
+    install_reply, invalid_release_repo_reply, inventory_reply, launch_notice,
+    legacy_failure_reply, manage_failure_reply, rehearsal_reply, usage_reply, use_reply,
+    which_reply,
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,
@@ -113,11 +118,12 @@ pub use sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest, run_sample};
 pub use selection::{ConfigFiles, HostFiles, RoleView, Version, VersionError, ViewFiles};
 pub use versions::{
     Access, AvailableError, AvailableRow, CacheError, CacheView, CatalogError, CatalogFault,
-    Change, Choice, CommitError, Committed, DefaultCommit, DefaultError, DiscoveryError, Edit,
-    Entry, EntryFault, FetchWarning, HeldEntry, HostUserDefaults, Installation, Launch, ListError,
-    Listing, LocalRow, LockedDefaults, Management, Prepared, Publication, Published, Readiness,
-    ReadyError, ReleaseCatalog, Removal, Removed, Retirement, RoleInventory, RunRequest, Saved,
-    UseError, UseReport, Used, UserDefaults, Wanted, commit_default, compare_versions,
-    ensure_ready, latest_stable, list_available, list_local, prepare_dispatch, prepare_run,
-    resolve_wanted, sort_published, use_default, which,
+    Change, Choice, CommitError, Committed, DefaultCommit, DefaultError, DiscoveryError,
+    Dispatched, Edit, Entry, EntryFault, FetchWarning, HeldEntry, HostUserDefaults, Installation,
+    Launch, LaunchFailure, ListError, Listing, LocalRow, LockedDefaults, Management, Prepared,
+    Publication, Published, Readiness, ReadyError, ReleaseCatalog, Removal, Removed, Retirement,
+    RoleInventory, RunRequest, Saved, SavedDefault, UseError, UseReport, Used, UserDefaults,
+    Wanted, commit_default, compare_versions, ensure_ready, latest_stable, list_available,
+    list_local, prepare_dispatch, prepare_launch, prepare_run, resolve_wanted, sort_published,
+    use_default, which,
 };

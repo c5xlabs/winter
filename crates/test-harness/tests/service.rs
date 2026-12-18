@@ -8,6 +8,8 @@ use winter_test_harness::{
 
 #[path = "service/dispatch.rs"]
 mod dispatch;
+#[path = "service/first_launch.rs"]
+mod first_launch;
 #[path = "service/handoff.rs"]
 mod handoff;
 #[path = "service/install.rs"]
