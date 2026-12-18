@@ -421,36 +421,36 @@ fn default_commit_protects_an_entry_from_competing_retirement() {
 #[test]
 fn one_off_pre_exec_guard_precedes_competing_retirement() {
     let launcher = Launcher::new();
-    launcher.publish(FLEET, "hub", &["2.0.0"], "hub");
-    check(
-        &invoke(launcher.call(Some(&[]), &["install", "hub", "2.0.0"])).unwrap(),
-        0,
-        "hub 2.0.0 fetched\n",
-        "",
-    );
-    let executable = launcher.path(&format!(
-        "cache/winter/versions/hub/2.0.0/{}/winter-hub",
-        winter_test_harness::HOST_TARGET
-    ));
+    let executable = write_cached_component(
+        &launcher.path("cache"),
+        "hub",
+        "2.0.0",
+        StandIn::Copy(&launcher.input.process_fixture),
+    )
+    .unwrap();
+    let entry = executable.parent().unwrap().parent().unwrap();
     let mut run =
         start_stderr_gated(launcher.call(None, &["-v", "run", "hub", "2.0.0", "--", "once"]))
             .unwrap();
-    wait_locked_mode(&launcher, executable.parent().unwrap(), true);
-    wait_probe(&launcher, executable.parent().unwrap(), false, false);
+    // The shared guard and full stderr pipe constrain the handoff, but do not witness
+    // the launcher entering its diagnostic write.
+    wait_locked_mode(&launcher, entry, true);
+    wait_probe(&launcher, entry, false, false);
     let retire = start(launcher.call(None, &["uninstall", "hub", "2.0.0"])).unwrap();
     wait_locked(&launcher, &target_lock(&launcher));
     run.release_stderr().unwrap();
-    check(
-        &run.finish().unwrap(),
-        0,
-        "hub 2.0.0 once\n",
-        &format!("winter: executing {}\n", executable.display()),
+    let result = run.finish().unwrap();
+    assert_eq!(result.termination, Termination::Code(0));
+    assert_eq!(
+        result.stderr,
+        format!("winter: executing {}\n", executable.display()).as_bytes()
     );
+    let record = winter_test_harness::Record::decode(&result.stdout).expect("the stand-in ran");
+    assert_eq!(record.argv, [executable.as_os_str(), "once".as_ref()]);
     check(&retire.finish().unwrap(), 0, "hub 2.0.0 removed\n", "");
     assert!(!executable.exists());
     assert!(!launcher.user().exists());
-    assert_eq!(launcher.source.requests().len(), 2);
-    assert_requests(&launcher, &[], &[archive("2.0.0")]);
+    assert!(launcher.source.requests().is_empty());
 }
 
 #[test]
