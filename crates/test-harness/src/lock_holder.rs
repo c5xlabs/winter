@@ -9,6 +9,8 @@ use crate::{ReplyStream, Running, RuntimeFixture, start};
 
 const HOLD_LOCK: &str = "WINTER_TEST_HOLD_LOCK";
 const HOLD_GATE: &str = "WINTER_TEST_HOLD_GATE";
+// The contention tests can perform several consecutive 20-second observations.
+const HOLD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Starts [`lock_holder_child`] and returns once it holds `lock`, which it keeps until `gate`
 /// exists.
@@ -24,7 +26,8 @@ pub fn hold_lock(runtime: &RuntimeFixture, lock: &Path, gate: &Path) -> Running 
     .to_vec();
     call.env.insert(HOLD_LOCK.into(), lock.into());
     call.env.insert(HOLD_GATE.into(), gate.into());
-    call.timeout = Duration::from_secs(30);
+    // Include acquisition and cleanup time in addition to the child's hold deadline.
+    call.timeout = Duration::from_secs(150);
     let mut holder = start(call).unwrap();
     holder
         .wait_for(ReplyStream::Stdout, b"holding the lock")
@@ -62,9 +65,31 @@ pub fn lock_holder_child() {
         std::thread::sleep(Duration::from_millis(20));
     }
     println!("holding the lock");
-    // Ends by its own deadline when nobody releases it.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !Path::new(&gate).exists() && Instant::now() < deadline {
+    wait_for_gate(Path::new(&gate), HOLD_TIMEOUT);
+}
+
+fn wait_for_gate(gate: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !gate.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for fixture lock release"
+        );
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_holder_gate_release_and_timeout() {
+        let tree = crate::tempdir().unwrap();
+        let gate = tree.path().join("release");
+        let failure = std::panic::catch_unwind(|| wait_for_gate(&gate, Duration::ZERO));
+        assert!(failure.is_err(), "an unreleased gate must fail");
+        fs::write(&gate, "").unwrap();
+        wait_for_gate(&gate, Duration::from_secs(1));
     }
 }

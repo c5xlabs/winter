@@ -3,7 +3,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -284,7 +286,7 @@ fn start_inner(invocation: Invocation, gated: bool) -> Result<Running, Invocatio
     };
     let (dir, stdout, stderr, input, output, error) = setup().map_err(spawn)?;
     let (error, stderr_gate) = if gated {
-        let (reader, writer, filled) = full_pipe().map_err(spawn)?;
+        let (reader, writer, filled) = full_pipe(dir.path()).map_err(spawn)?;
         (writer, Some((reader, filled)))
     } else {
         (error, None)
@@ -421,9 +423,14 @@ impl Running {
         loop {
             // Observed before reading, so an exit seen here follows everything it wrote.
             let exited = self.group.exited();
-            // A pipe reader runs asynchronously; after the leader exits, drain its
-            // already-written bytes before deciding the marker was not present.
+            // A descendant may still hold the pipe and write after the leader exits.
+            // Keep the reader running until EOF, bounded by the invocation deadline.
+            let draining = self
+                .stderr_reader
+                .as_ref()
+                .is_some_and(|(_, reader)| !reader.is_finished());
             if matches!(exited, Ok(true))
+                && !draining
                 && self.stderr_reader.is_some()
                 && let Err(error) = self.close_stderr()
             {
@@ -442,6 +449,7 @@ impl Running {
             }
             match exited {
                 Ok(false) => self.pause()?,
+                Ok(true) if draining && stream == ReplyStream::Stderr => self.pause()?,
                 Ok(true) => return Err(self.fail(FailureKind::ExitBeforeReadiness)),
                 Err(error) => return Err(self.fail(FailureKind::Cleanup(error))),
             }
@@ -568,23 +576,35 @@ impl Drop for Running {
     }
 }
 
-fn full_pipe() -> io::Result<(File, File, usize)> {
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has space for the two descriptors returned by pipe.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+fn full_pipe(dir: &std::path::Path) -> io::Result<(File, File, usize)> {
+    // macOS lacks pipe2(O_CLOEXEC). Opening both ends of a private FIFO with
+    // O_CLOEXEC avoids the pipe/fcntl race with unrelated concurrent execs.
+    let path = dir.join("stderr-gate");
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: name is a valid NUL-terminated path.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: pipe returned two newly owned descriptors.
-    let (reader, mut writer) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
-    for fd in fds {
-        // SAFETY: both descriptors are owned here; close them on unrelated execs.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+    let reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)?;
+    std::fs::remove_file(path)?;
+    let read_fd = reader.as_raw_fd();
+    // SAFETY: the reader descriptor is open.
+    let read_flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+    if read_flags < 0
+        || unsafe { libc::fcntl(read_fd, libc::F_SETFL, read_flags & !libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
     }
     let fd = writer.as_raw_fd();
     // SAFETY: fcntl operates on the valid write descriptor.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) } & !libc::O_NONBLOCK;
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -791,27 +811,148 @@ mod tests {
 
     #[test]
     fn stderr_gate_releases_the_blocked_writer() {
+        const CHILD: &str = "WINTER_STDERR_GATE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let fd = libc::STDERR_FILENO;
+            // SAFETY: stderr is the open gate descriptor supplied to this child.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+            assert_eq!(
+                io::stderr().write(b"diagnostic").unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            // This marker is emitted only after the attempted write returned EAGAIN.
+            println!("gate-write-would-block");
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+            io::stderr().write_all(b"diagnostic").unwrap();
+            println!("gate-write-passed");
+            return;
+        }
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation(std::env::current_exe().unwrap());
+        call.args = vec![
+            "--exact".into(),
+            "running::tests::stderr_gate_releases_the_blocked_writer".into(),
+            "--nocapture".into(),
+        ];
+        call.env.insert(CHILD.into(), "1".into());
+        let mut running = start_stderr_gated(call).unwrap();
+        running
+            .wait_for(ReplyStream::Stdout, b"gate-write-would-block")
+            .unwrap();
+        assert!(!running.has_exited().unwrap());
+        running.release_stderr().unwrap();
+        let observed = running.finish().unwrap();
+        assert_eq!(observed.stderr, b"diagnostic");
+        assert!(
+            observed
+                .stdout
+                .windows(b"gate-write-passed".len())
+                .any(|w| w == b"gate-write-passed")
+        );
+        assert_eq!(observed.termination, Termination::Code(0));
+    }
+
+    #[test]
+    fn stderr_gate_pipe_is_full_and_close_on_exec() {
+        let dir = tempdir().unwrap();
+        let (reader, mut writer, filled) = full_pipe(dir.path()).unwrap();
+        assert!(filled > 0);
+        for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+            // SAFETY: both descriptors remain open throughout this check.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert_ne!(flags, -1);
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        }
+        let fd = writer.as_raw_fd();
+        // SAFETY: the writer is open and these operations only change its status flags.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        assert_eq!(
+            writer.write(&[1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn stderr_gate_wait_drains_a_descendant_after_leader_exit() {
         let fixture = RuntimeFixture::new().unwrap();
         let mut call = fixture.invocation("/bin/sh");
         call.args = vec![
             "-c".into(),
-            "echo ready; printf diagnostic >&2; echo passed".into(),
+            "(while [ ! -f proceed ]; do /bin/sleep 0.01; done; printf descendant >&2) & exit 0"
+                .into(),
         ];
         let mut running = start_stderr_gated(call).unwrap();
-        running.wait_for(ReplyStream::Stdout, b"ready").unwrap();
-        assert!(!running.has_exited().unwrap());
-        assert!(
-            !capture(&running.stdout)
-                .unwrap()
-                .0
-                .windows(6)
-                .any(|w| w == b"passed")
-        );
         running.release_stderr().unwrap();
-        let observed = running.finish().unwrap();
-        assert_eq!(observed.stderr, b"diagnostic");
-        assert_eq!(observed.stdout, b"ready\npassed\n");
-        assert_eq!(observed.termination, Termination::Code(0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !running.has_exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL);
+        }
+        fs::write(fixture.path().join("cwd/proceed"), "").unwrap();
+        running
+            .wait_for(ReplyStream::Stderr, b"descendant")
+            .unwrap();
+        assert_eq!(running.finish().unwrap().stderr, b"descendant");
+    }
+
+    #[test]
+    fn stderr_gate_stdout_readiness_preserves_descendant_stderr() {
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation("/bin/sh");
+        call.args = vec![
+            "-c".into(),
+            "(while [ ! -f proceed ]; do /bin/sleep 0.01; done; printf descendant >&2) & echo leader-ready; exit 0".into(),
+        ];
+        let mut running = start_stderr_gated(call).unwrap();
+        running.release_stderr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !running.has_exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL);
+        }
+        running
+            .wait_for(ReplyStream::Stdout, b"leader-ready")
+            .unwrap();
+        fs::write(fixture.path().join("cwd/proceed"), "").unwrap();
+        running
+            .wait_for(ReplyStream::Stderr, b"descendant")
+            .unwrap();
+        assert_eq!(running.finish().unwrap().stderr, b"descendant");
+    }
+
+    #[test]
+    fn stderr_gate_stdout_readiness_preserves_unopened_gate() {
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation("/bin/sh");
+        call.args = vec![
+            "-c".into(),
+            "(while [ ! -f proceed ]; do /bin/sleep 0.01; done; printf descendant >&2) & echo leader-ready; exit 0".into(),
+        ];
+        let mut running = start_stderr_gated(call).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !running.has_exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL);
+        }
+        running
+            .wait_for(ReplyStream::Stdout, b"leader-ready")
+            .unwrap();
+        running.release_stderr().unwrap();
+        fs::write(fixture.path().join("cwd/proceed"), "").unwrap();
+        running
+            .wait_for(ReplyStream::Stderr, b"descendant")
+            .unwrap();
+        assert_eq!(running.finish().unwrap().stderr, b"descendant");
     }
 
     #[test]
