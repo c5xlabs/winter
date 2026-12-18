@@ -21,7 +21,10 @@
 //! [`run_install`] installs a named or every selected release through the [`VersionCache`] and
 //! [`ReleaseSource`] ports, and [`HostVersionCache`] and [`GitHubReleases`] are their host
 //! adapters; [`ReleaseFork`] binds one named request to the repository it is rehearsed from, and
-//! [`OfflineSource`] refuses every fetch of an offline invocation.
+//! [`OfflineSource`] refuses every fetch of an offline invocation. An [`InstallTarget`] that
+//! names one role and no exact version is resolved by [`install_resolved`], from the effective
+//! selection or through the [`ReleaseCatalog`], and installed as a named release is; every
+//! selected role is the walk of [`run_install`].
 //! [`install_reply`], [`rehearsal_reply`] and [`invalid_release_repo_reply`] render the outcome.
 //!
 //! [`resolve_wanted`] turns a [`Wanted`] version into an exact one through the [`ReleaseCatalog`]
@@ -50,20 +53,21 @@
 //!
 //! The [`Process`], [`ConfigFiles`], [`LegacySetup`], [`VersionCache`] and [`ReleaseSource`]
 //! ports, [`resolve`], [`prepare`], [`prepare_dispatch`], [`run_dispatch`],
-//! [`dispatch_failure_reply`], [`run_install`] and the capture, dispatch, install and legacy launch
-//! contracts exist in every configuration:
+//! [`dispatch_failure_reply`], [`run_install`], [`install_resolved`] and the capture, dispatch,
+//! install and legacy launch contracts exist in every configuration:
 //!
 //! ```
 //! use winter_platform::{
-//!     Bound, CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
+//!     Access, Bound, CaptureError, ConfigFiles, DispatchEnv, DispatchError, DispatchRequest, ExecRequest,
 //!     GitHubReleases, HostFiles, HostLegacySetup, HostVersionCache, InstallError, InstallFailure,
-//!     InstallOutcome, InstallReport, InstallRequest, InstallScope, InvalidOffline,
+//!     InstallOutcome, InstallReport, InstallRequest, InstallScope, InstallTarget, InvalidOffline,
 //!     InvalidReleaseRepo, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits,
 //!     OFFLINE_VARIABLE, OfflineSource, Prepared, Process, Release, ReleaseAccess, ReleaseFork,
-//!     ReleaseSource, Role, RoleResult, Selection, SelectionSource, SourceError, UnixProcess,
+//!     ReleaseSource, Resolution, Role, RoleResult, Selection, SelectionSource, SourceError, UnixProcess,
 //!     Version, VersionCache, VersionError, XdgHomes, capture_failure_reply, dispatch_failure_reply,
 //!     install_capture_failure_reply, install_reply, invalid_offline_reply,
-//!     invalid_release_repo_reply, legacy_failure_reply, note_closed_standard_streams, prepare,
+//!     invalid_release_repo_reply, install_resolved, legacy_failure_reply,
+//!     note_closed_standard_streams, prepare,
 //!     prepare_dispatch, rehearsal_reply, release_access, resolve, run_dispatch, run_install,
 //!     run_legacy, standard_stream_was_closed, terminate_by_signal, xdg_homes,
 //! };
@@ -107,8 +111,9 @@ pub use dispatch::{
 };
 pub use install::{
     Bound, GitHubReleases, HostVersionCache, InstallError, InstallFailure, InstallOutcome,
-    InstallReport, InstallRequest, InstallScope, InvalidReleaseRepo, Limits, OfflineSource,
-    Release, ReleaseFork, ReleaseSource, RoleResult, SourceError, VersionCache, run_install,
+    InstallReport, InstallRequest, InstallScope, InstallTarget, InvalidReleaseRepo, Limits,
+    OfflineSource, Release, ReleaseFork, ReleaseSource, RoleResult, SourceError, VersionCache,
+    run_install,
 };
 pub use legacy::{HostLegacySetup, LegacyEnv, LegacyError, LegacyRequest, LegacySetup, run_legacy};
 pub use process::{
@@ -124,9 +129,9 @@ pub use versions::{
     DefaultWrite, DiscoveryError, Dispatched, Edit, Entry, EntryFault, FetchWarning, HeldEntry,
     HostUserDefaults, Installation, Launch, LaunchFailure, ListError, Listing, LocalRow,
     LockedDefaults, Management, Prepared, Publication, Published, Readiness, ReadyError,
-    ReleaseCatalog, Removal, Removed, Retirement, RoleCurrent, RoleInventory, RoleUpdate,
-    RunRequest, Saved, SavedDefault, UpdateOutcome, UpdateReport, UseReport, UserDefaults, Wanted,
-    commit_default, compare_versions, current, ensure_ready, latest_stable, list_available,
-    list_local, prepare_dispatch, prepare_launch, prepare_run, resolve_wanted, sort_published,
-    update_defaults, use_default, which,
+    ReleaseCatalog, Removal, Removed, Resolution, Retirement, RoleCurrent, RoleInventory,
+    RoleUpdate, RunRequest, Saved, SavedDefault, UpdateOutcome, UpdateReport, UseReport,
+    UserDefaults, Wanted, commit_default, compare_versions, current, ensure_ready,
+    install_resolved, latest_stable, list_available, list_local, prepare_dispatch, prepare_launch,
+    prepare_run, resolve_wanted, sort_published, update_defaults, use_default, which,
 };

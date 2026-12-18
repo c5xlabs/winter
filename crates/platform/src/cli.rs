@@ -12,8 +12,8 @@ use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 use crate::capture::{OFFLINE_VARIABLE, ReleaseAccess};
 use crate::dispatch::{DispatchError, DispatchRequest, HANDOFF, Role, Selection, SelectionSource};
 use crate::install::{
-    InstallError, InstallFailure, InstallOutcome, InstallReport, InstallRequest,
-    InvalidReleaseRepo, ReleaseFork, SourceError, repo_variable,
+    InstallError, InstallFailure, InstallOutcome, InstallReport, InstallTarget, InvalidReleaseRepo,
+    ReleaseFork, SourceError, repo_variable,
 };
 use crate::legacy::{LegacyError, LegacyRequest};
 #[cfg(feature = "dev-sample")]
@@ -58,7 +58,7 @@ pub enum Control {
 pub enum Request {
     Control(Control),
     /// Install component releases into the version cache.
-    Install(InstallRequest),
+    Install(InstallTarget),
     /// Inspect or change the selected and cached component releases.
     Manage(Management),
     /// Run an exact release, whatever is selected.
@@ -330,7 +330,7 @@ fn wanted(text: &str) -> Result<Wanted, crate::selection::VersionError> {
     Version::parse(text).map(Wanted::Exact)
 }
 
-/// The `install` subcommand. A role and its version are given together or not at all.
+/// The `install` subcommand. A version needs the role before it.
 fn install_command() -> Command {
     let role = role_parser();
     Command::new("install")
@@ -339,15 +339,14 @@ fn install_command() -> Command {
             Arg::new("role")
                 .value_name("ROLE")
                 .value_parser(role)
-                .requires("version")
                 .hide_possible_values(true)
                 .help("workspace, hub or runner; omit it to install every selected version"),
         )
         .arg(
             Arg::new("version")
                 .value_name("VERSION")
-                .value_parser(Version::parse)
-                .help("The exact release version, MAJOR.MINOR.PATCH[-PRERELEASE]"),
+                .value_parser(wanted)
+                .help("MAJOR.MINOR.PATCH[-PRERELEASE] or latest; omit for ROLE's selection, else latest"),
         )
 }
 
@@ -521,12 +520,14 @@ fn select_route(
 fn install(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageError> {
     let request = match command.try_get_matches_from_mut(tokens) {
         Ok(matches) => {
-            let release = matches.subcommand_matches("install").and_then(|matches| {
+            let named = matches.subcommand_matches("install").and_then(|matches| {
                 let role = matches.get_one::<Role>("role").copied()?;
-                let version = matches.get_one::<Version>("version")?.clone();
-                Some((role, version))
+                Some(match matches.get_one::<Wanted>("version") {
+                    Some(wanted) => InstallTarget::Named(role, wanted.clone()),
+                    None => InstallTarget::Effective(role),
+                })
             });
-            Request::Install(InstallRequest { release })
+            Request::Install(named.unwrap_or(InstallTarget::SelectedRoles))
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::InstallHelp),
         Err(err) => return Err(UsageError(err.render().to_string())),
@@ -960,6 +961,21 @@ pub fn current_reply(report: &[RoleCurrent]) -> Reply {
     }
 }
 
+/// The cause line of a failed release discovery of `role`, on `target` when the caller has one.
+fn discovery_cause(role: &str, target: Option<&str>, error: &DiscoveryError) -> String {
+    match error {
+        DiscoveryError::OfflineCatalog => format!(
+            "release information requires online access; omit --offline and unset \
+             {OFFLINE_VARIABLE}"
+        ),
+        DiscoveryError::Catalog(error) => error.to_string(),
+        DiscoveryError::NoStable => {
+            let on = target.map_or_else(String::new, |target| format!(" for {target}"));
+            format!("no stable {role} release{on}; inspect `winter list {role} --available`")
+        }
+    }
+}
+
 /// Renders the published releases of `role`, exit 0, or 1 on any failure.
 ///
 /// One row per release, highest first, as `<role> <version> <stable|prerelease>[ installed|
@@ -973,13 +989,7 @@ pub fn available_reply(role: Role, result: &Result<Vec<AvailableRow>, AvailableE
         Ok(rows) => rows,
         Err(error) => {
             let cause = match error {
-                AvailableError::Discovery(DiscoveryError::OfflineCatalog) => {
-                    format!(
-                        "release information requires online access; omit --offline and unset \
-                         {OFFLINE_VARIABLE}"
-                    )
-                }
-                AvailableError::Discovery(DiscoveryError::Catalog(error)) => error.to_string(),
+                AvailableError::Discovery(error) => discovery_cause(role, None, error),
                 error => error.to_string(),
             };
             return Reply {
@@ -1075,9 +1085,7 @@ pub fn group_failure_reply(
         LaunchFailure::Discovery { role, error } => {
             let name = role.name();
             let cause = match error {
-                DiscoveryError::NoStable => format!(
-                    "no stable {name} release for {target}; inspect `winter list {name} --available`"
-                ),
+                DiscoveryError::NoStable => discovery_cause(name, Some(target), &error),
                 error => error.to_string(),
             };
             format!("winter: cannot run {name}: {cause}\n")
@@ -1103,6 +1111,20 @@ pub fn group_failure_reply(
         stderr: stderr.into_bytes(),
         exit_code: 126,
     }
+}
+
+/// The words naming the selection that still selects another version, and its file.
+fn still_selected_by(selection: &Selection) -> String {
+    format!(
+        "{} still selected by {}{}",
+        selection.version.as_str(),
+        source_kind(&selection.source),
+        selection
+            .source
+            .file()
+            .map(|file| format!(" {}", file.display()))
+            .unwrap_or_default()
+    )
 }
 
 /// Renders a `use`: `<role> default <version>` or `<role> default cleared`, exit 0, or exit 1
@@ -1254,15 +1276,9 @@ fn write_notices(role: Role, write: &DefaultWrite) -> String {
     }
     if let Some(selection) = &write.overriding {
         notices.push_str(&format!(
-            "winter: {} {} still selected by {}{}\n",
+            "winter: {} {}\n",
             role.name(),
-            selection.version.as_str(),
-            source_kind(&selection.source),
-            selection
-                .source
-                .file()
-                .map(|file| format!(" {}", file.display()))
-                .unwrap_or_default()
+            still_selected_by(selection)
         ));
     }
     notices
@@ -1279,13 +1295,9 @@ fn change_cause(
 ) -> String {
     let name = role.name();
     match error {
-        ChangeError::Discovery(DiscoveryError::OfflineCatalog) => format!(
-            "release information requires online access; omit --offline and unset \
-             {OFFLINE_VARIABLE}"
-        ),
-        ChangeError::Discovery(DiscoveryError::NoStable) => format!(
-            "no stable {name} release for {target}; inspect `winter list {name} --available`"
-        ),
+        // A change to a default says that discovery failed ahead of the catalog's own cause.
+        ChangeError::Discovery(DiscoveryError::Catalog(_)) => error.to_string(),
+        ChangeError::Discovery(error) => discovery_cause(name, Some(target), error),
         ChangeError::Commit(CommitError::Default(DefaultError::Stale)) => {
             format!("{name} default changed; inspect `winter list {name}` and retry")
         }
@@ -1470,7 +1482,8 @@ pub fn legacy_failure_reply(error: LegacyError) -> Reply {
 
 /// Renders the reply for an install: one outcome line per role on stdout, and on stderr a
 /// diagnostic per failed role and unsynced publication, in role order. Exit 1 when a role
-/// failed or nothing was selected.
+/// failed or nothing was selected. A role whose version was not resolved has `-` for it. After
+/// an explicit latest, a notice names the selection that still selects another version.
 ///
 /// A release an offline install could not find gains a line naming the install command to run
 /// with release access. When `inherited` holds the role's release repository variable,
@@ -1486,7 +1499,7 @@ fn render_install(report: InstallReport, unset: impl Fn(Role) -> Option<String>)
     for entry in &report.results {
         let role = entry.role.name();
         let version = entry.version.as_ref().map_or("-", Version::as_str);
-        // A selection that could not be read has no version to name.
+        // A version that was not resolved has none to name.
         let subject = match &entry.version {
             Some(version) => format!("{role} {}", version.as_str()),
             None => role.to_owned(),
@@ -1504,6 +1517,14 @@ fn render_install(report: InstallReport, unset: impl Fn(Role) -> Option<String>)
             Ok(InstallOutcome::AlreadyPresent) => ("already-present", None),
             Err(InstallFailure::Install(error)) => ("failed", Some(error.to_string())),
             Err(InstallFailure::Config(error)) => ("failed", Some(error.to_string())),
+            Err(InstallFailure::Discovery {
+                role,
+                target,
+                error,
+            }) => (
+                "failed",
+                Some(discovery_cause(role.name(), Some(target), error)),
+            ),
         };
         stdout.push_str(&format!("{role} {version} {outcome}\n"));
         if let Some(cause) = cause {
@@ -1525,6 +1546,20 @@ fn render_install(report: InstallReport, unset: impl Fn(Role) -> Option<String>)
                 unset.as_deref(),
                 ReleaseAccess::Offline,
             ));
+        }
+    }
+    if let Some(selection) = &report.still_selected {
+        for entry in &report.results {
+            if let Some(installed) = &entry.version
+                && entry.role == selection.role
+            {
+                stderr.push_str(&format!(
+                    "winter: installed {} {}; {}\n",
+                    entry.role.name(),
+                    installed.as_str(),
+                    still_selected_by(selection)
+                ));
+            }
         }
     }
     if let Some(searched) = &report.unselected {
@@ -2003,7 +2038,7 @@ mod tests {
                 assert_eq!(route(args), want, "{args:?}");
             }
             assert_usage(&["--offline", "unknown"], "unknown");
-            assert_usage(&["--offline", "install", "hub"], "VERSION");
+            assert_usage(&["--offline", "install", "hub", "1"], "'1'");
             assert_usage(&["install", "--offline"], "--offline");
         }
 
@@ -2201,28 +2236,40 @@ mod tests {
             );
         }
 
-        fn installs(release: Option<(Role, &str)>) -> Route {
-            let release = release.map(|(role, version)| (role, Version::parse(version).unwrap()));
-            Route::Foundation(Request::Install(InstallRequest { release }))
+        fn installs(target: InstallTarget) -> Route {
+            Route::Foundation(Request::Install(target))
         }
 
         #[test]
-        fn install_takes_a_role_and_version_together_or_neither() {
-            assert_eq!(route(&["install"]), installs(None));
+        fn each_install_form_names_its_target() {
+            assert_eq!(route(&["install"]), installs(InstallTarget::SelectedRoles));
             for (group, role) in [
                 ("workspace", Role::Workspace),
                 ("hub", Role::Hub),
                 ("runner", Role::Runner),
             ] {
                 assert_eq!(
+                    route(&["install", group]),
+                    installs(InstallTarget::Effective(role))
+                );
+                assert_eq!(
+                    route(&["install", group, "latest"]),
+                    installs(InstallTarget::Named(role, Wanted::Latest))
+                );
+                let exact = Wanted::Exact(Version::parse("1.2.3-rc.1").unwrap());
+                assert_eq!(
                     route(&["install", group, "1.2.3-rc.1"]),
-                    installs(Some((role, "1.2.3-rc.1")))
+                    installs(InstallTarget::Named(role, exact))
                 );
             }
             for args in [&["-v", "install"][..], &["--verbose", "-v", "install"]] {
                 let classification = run(args).unwrap();
                 assert!(classification.verbose);
-                assert_eq!(classification.route, installs(None), "{args:?}");
+                assert_eq!(
+                    classification.route,
+                    installs(InstallTarget::SelectedRoles),
+                    "{args:?}"
+                );
             }
             for args in [
                 &["install", "--help"][..],
@@ -2237,10 +2284,13 @@ mod tests {
         fn malformed_install_arguments_are_usage_errors() {
             assert_usage(&["install", "fleet", "1.2.3"], "fleet");
             assert_usage(&["install", "Hub", "1.2.3"], "Hub");
-            assert_usage(&["install", "hub", "latest"], "latest");
+            assert_usage(&["install", "latest"], "latest");
+            assert_usage(&["install", "1.2.3"], "1.2.3");
+            assert_usage(&["install", "latest", "hub"], "latest");
+            assert_usage(&["install", "hub", "Latest"], "Latest");
             assert_usage(&["install", "hub", "v1.2.3"], "v1.2.3");
             assert_usage(&["install", "hub", "../1.2.3"], "../1.2.3");
-            assert_usage(&["install", "hub"], "<VERSION>");
+            assert_usage(&["install", "hub", "latest", "extra"], "extra");
             assert_usage(&["install", "hub", "1.2.3", "extra"], "extra");
             assert_usage(&["install", "--version"], "--version");
             assert_usage(&["install", "-v"], "-v");
@@ -2268,7 +2318,7 @@ mod tests {
                 text.contains("Usage: winter install [ROLE] [VERSION]"),
                 "{text}"
             );
-            for want in ["workspace", "hub", "runner", "-h, --help"] {
+            for want in ["workspace", "hub", "runner", "latest", "-h, --help"] {
                 assert!(text.contains(want), "missing {want}: {text}");
             }
             assert!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text}");
@@ -3208,7 +3258,7 @@ mod tests {
                 ReleaseAccess,
                 &'a str,
             );
-            let cases: [Case; 7] = [
+            let cases: [Case; 8] = [
                 (
                     used(None, Err(ChangeError::Commit(DefaultError::Stale.into()))),
                     &[],
@@ -3258,6 +3308,22 @@ mod tests {
                     ReleaseAccess::Online,
                     "winter: cannot use hub: no stable hub release for t; inspect `winter list hub \
                      --available`\n",
+                ),
+                (
+                    used(
+                        None,
+                        Err(ChangeError::Discovery(DiscoveryError::Catalog(
+                            crate::versions::CatalogError {
+                                repository: "c5xlabs/winter-fleet",
+                                page: 2,
+                                cause: crate::versions::CatalogFault::InvalidPage,
+                            },
+                        ))),
+                    ),
+                    &[],
+                    ReleaseAccess::Online,
+                    "winter: cannot use hub: release discovery failed: catalog \
+                     c5xlabs/winter-fleet, page 2: invalid catalog page\n",
                 ),
                 (
                     used(
@@ -3570,7 +3636,8 @@ mod tests {
 
     mod install {
         use crate::dispatch::DispatchError;
-        use crate::install::{InstallError, Release, RoleResult, SourceError};
+        use crate::install::{InstallError, InstallRequest, Release, RoleResult, SourceError};
+        use crate::versions::{CatalogError, CatalogFault};
 
         use super::*;
 
@@ -3615,6 +3682,7 @@ mod tests {
             InstallReport {
                 results,
                 unselected: None,
+                still_selected: None,
             }
         }
 
@@ -3757,6 +3825,84 @@ mod tests {
             }
         }
 
+        fn undiscovered(role: Role, error: DiscoveryError) -> RoleResult {
+            let failure = InstallFailure::Discovery {
+                role,
+                target: "test-target",
+                error,
+            };
+            result(role, None, Err(failure))
+        }
+
+        #[test]
+        fn an_undiscovered_latest_has_no_version_and_names_its_cause() {
+            let catalog = CatalogError {
+                repository: "c5xlabs/winter-fleet",
+                page: 2,
+                cause: CatalogFault::InvalidPage,
+            };
+            for (error, cause) in [
+                (
+                    DiscoveryError::OfflineCatalog,
+                    "release information requires online access; omit --offline and unset \
+                     WINTER_OFFLINE",
+                ),
+                (
+                    DiscoveryError::NoStable,
+                    "no stable hub release for test-target; inspect `winter list hub --available`",
+                ),
+                (
+                    DiscoveryError::Catalog(catalog),
+                    "catalog c5xlabs/winter-fleet, page 2: invalid catalog page",
+                ),
+            ] {
+                assert_eq!(
+                    install_reply(report(vec![undiscovered(Role::Hub, error)]), &[]),
+                    reply(
+                        "hub - failed\n",
+                        &format!("winter: cannot install hub: {cause}\n"),
+                        1
+                    )
+                );
+            }
+        }
+
+        #[test]
+        fn a_surviving_selection_is_noted_beside_the_successful_row_and_its_warning() {
+            let file = || PathBuf::from("/a/selects");
+            for (source, word) in [
+                (SelectionSource::Pin { file: file() }, "pin"),
+                (SelectionSource::Directory { file: file() }, "directory"),
+                (SelectionSource::UserDefault { file: file() }, "default"),
+            ] {
+                // Only the selected role's own result is noted.
+                let mut noted = report(vec![
+                    result(
+                        Role::Workspace,
+                        Some("3.0.0"),
+                        Ok(InstallOutcome::AlreadyPresent),
+                    ),
+                    result(Role::Hub, Some("2.0.0"), warned()),
+                ]);
+                noted.still_selected = Some(Selection {
+                    role: Role::Hub,
+                    version: version("1.0.0"),
+                    source,
+                });
+                let notice = format!(
+                    "winter: installed hub 2.0.0; 1.0.0 still selected by {word} /a/selects\n"
+                );
+                assert_eq!(
+                    install_reply(noted, &[]),
+                    reply(
+                        "workspace 3.0.0 already-present\nhub 2.0.0 fetched\n",
+                        &format!("{WARNING}{notice}"),
+                        0
+                    )
+                );
+            }
+        }
+
         fn offline(role: Role, selected: &str) -> RoleResult {
             let release = Release {
                 role,
@@ -3848,6 +3994,7 @@ mod tests {
             let report = InstallReport {
                 results: vec![],
                 unselected: Some(vec!["/a/.winterrc".into(), "/xdg/config.toml".into()]),
+                still_selected: None,
             };
             let stderr = "winter: cannot install: no version is selected; searched:\n  \
                           /a/.winterrc\n  /xdg/config.toml\n";

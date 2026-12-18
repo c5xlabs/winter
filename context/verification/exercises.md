@@ -163,8 +163,9 @@ The last line is `dispatch exercise passed`. Remove the printed temporary tree w
 
 Run in the same shell after the production exercise's first block, which sets `cli` and `work`. A loopback server stands
 in for GitHub: both release bases point at it, and the environment is cleared, so no proxy or token is used. It serves a
-stand-in `workspace 0.1.0-rc.1` from the official repository and from a fork, each printing where it came from. The fork
-is rehearsed first, then the official release is installed by selection.
+stand-in `workspace 0.1.0-rc.1` from the official repository and from a fork, each printing where it came from, and a
+stable `workspace 0.1.0` with its release collection from the official one. The fork is rehearsed first, then the
+official release is installed by selection, and last the latest release by name.
 
 ```sh
 (
@@ -187,13 +188,13 @@ is rehearsed first, then the official release is installed by selection.
 	}
 	cd "$work/cwd"
 	printf '[versions]\nworkspace = "0.1.0-rc.1"\n' >.winterrc
-	target="$(env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" "$cli" workspace 2>&1 |
+	target="$(env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" "$cli" --offline workspace 2>&1 |
 		sed -n 's|.*; expected .*/||p')"
 	test -n "$target"
 
 	# A release archive and checksum laid out as GitHub serves them, under <owner>/<repo>.
 	release() {
-		dir="$work/releases/$1/releases/download/v0.1.0-rc.1"
+		dir="$work/releases/$1/releases/download/v${2:-0.1.0-rc.1}"
 		root="winter-workspace-$target"
 		mkdir -p "$work/stage/$1/$root" "$dir"
 		printf '#!/bin/sh\necho "workspace from %s"\n' "$1" >"$work/stage/$1/$root/winter-workspace"
@@ -205,6 +206,19 @@ is rehearsed first, then the official release is installed by selection.
 	}
 	release c5xlabs/winter-workspace
 	release example/workspace-fork
+	release c5xlabs/winter-workspace 0.1.0
+
+	# The official release collection, listing both versions.
+	mkdir -p "$work/releases/repos/c5xlabs/winter-workspace"
+	python3 - "winter-workspace-$target.tar.xz" >"$work/releases/repos/c5xlabs/winter-workspace/releases" <<-'PY'
+		import json, sys
+
+		assets = [{"name": sys.argv[1] + end, "state": "uploaded"} for end in ("", ".sha256")]
+		print(json.dumps([
+		    {"tag_name": tag, "draft": False, "prerelease": "-" in tag, "assets": assets}
+		    for tag in ("v0.1.0-rc.1", "v0.1.0")
+		]))
+	PY
 
 	port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 	python3 -m http.server "$port" --bind 127.0.0.1 --directory "$work/releases" 2>"$work/server.log" &
@@ -248,6 +262,33 @@ is rehearsed first, then the official release is installed by selection.
 	run "$cli" install workspace 0.1.0-rc.1
 	env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" PATH="$work/bin" "$cli" workspace
 
+	# Role-only follows the selection, with no request, override or rehearsal.
+	cp "$work/server.log" "$work/server.before"
+	run WINTER_WORKSPACE_RELEASE_REPO=example/workspace-fork "$cli" install workspace \
+		>"$work/role.out" 2>"$work/role.err"
+	grep -Fx 'workspace 0.1.0-rc.1 already-present' "$work/role.out"
+	test ! -s "$work/role.err"
+	# Offline, the latest release cannot be discovered.
+	if run "$cli" --offline install workspace latest >"$work/latest.out" 2>"$work/latest.err"; then
+		exit 1
+	else
+		test "$?" -eq 1
+	fi
+	cat "$work/latest.out" "$work/latest.err"
+	grep -Fx 'workspace - failed' "$work/latest.out"
+	grep -F 'requires online access' "$work/latest.err"
+	cmp "$work/server.before" "$work/server.log"
+	# Online, latest ignores every fork variable and names the surviving selection.
+	run WINTER_WORKSPACE_RELEASE_REPO=example/workspace-fork WINTER_HUB_RELEASE_REPO=example/fleet-fork \
+		WINTER_RUNNER_RELEASE_REPO=example/fleet-fork "$cli" install workspace latest \
+		>"$work/latest.out" 2>"$work/latest.err"
+	cat "$work/latest.out" "$work/latest.err"
+	grep -Fx 'workspace 0.1.0 fetched' "$work/latest.out"
+	grep -Fx "winter: installed workspace 0.1.0; 0.1.0-rc.1 still selected by directory $(pwd -P)/.winterrc" \
+		"$work/latest.err"
+	test -d "$work/cache/winter/versions/workspace/0.1.0/$target"
+	test "$(grep -c 'GET /repos/' "$work/server.log")" -eq 1
+
 	# 3. Sweep abandoned removal staging without touching unrelated files or following links.
 	root="$work/cache/winter/versions/workspace/0.1.0-rc.1"
 	entry="$root/$target"
@@ -285,9 +326,9 @@ is rehearsed first, then the official release is installed by selection.
 	test -f "$decoy/marker"
 	env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" PATH="$work/bin" "$cli" workspace >"$work/run.out"
 	grep -Fx 'workspace from c5xlabs/winter-workspace' "$work/run.out"
-	test "$(grep -c 'GET .*tar.xz.sha256 ' "$work/server.log")" -eq 3
-	test "$(grep -c 'GET .*tar.xz ' "$work/server.log")" -eq 3
-	test "$(grep -c 'GET ' "$work/server.log")" -eq 6
+	test "$(grep -c 'GET .*tar.xz.sha256 ' "$work/server.log")" -eq 4
+	test "$(grep -c 'GET .*tar.xz ' "$work/server.log")" -eq 4
+	test "$(grep -c 'GET ' "$work/server.log")" -eq 9
 
 	cmp .winterrc "$work/winterrc.before"
 	echo 'install exercise passed'
@@ -301,9 +342,13 @@ Confirm each of these in the output before continuing:
 2. The selection form prints `workspace 0.1.0-rc.1 fetched` again, now from the official repository, and the exact
    install after it prints `already-present`. Run from the original cache, the release prints `workspace from
    c5xlabs/winter-workspace`.
-3. Offline exact install reports `already-present` without a request; online exact install reports `fetched` and its
+3. Role-only install reports `already-present` for the selected `0.1.0-rc.1` with nothing on stderr. Offline latest
+   prints `workspace - failed` and says it requires online access, without a request. Online latest prints `workspace
+   0.1.0 fetched` into the official cache and names the directory selection that still picks `0.1.0-rc.1`.
+4. Offline exact install reports `already-present` without a request; online exact install reports `fetched` and its
    fixture runs. Both sweep matching staging and preserve the lock and both decoys. The log has one fork checksum and
-   archive pair, then two official pairs and no other requests; the selection file is unchanged.
+   archive pair, then the official `0.1.0-rc.1` pair, one collection request, the `0.1.0` pair, the `0.1.0-rc.1` pair
+   again and no other requests; the selection file is unchanged.
 
 The last line is `install exercise passed`. Remove the printed temporary tree when finished.
 
@@ -361,7 +406,7 @@ grep -Fx 'workspace from c5xlabs/winter-workspace' "$work/reinstalled-run.out"
 ```
 
 Both parts must end with their exercise's `passed` line. The pin is unchanged, and the second part's log has one fork
-checksum and archive pair, then three official pairs and no other requests.
+checksum and archive pair, four official pairs, one collection request and no other requests.
 
 ## Development sample exercise
 

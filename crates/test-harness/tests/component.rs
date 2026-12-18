@@ -1074,8 +1074,10 @@ mod dispatch {
 mod install {
     use super::*;
     use winter_platform::{
-        InstallError, InstallFailure, InstallOutcome, InstallReport, InstallScope, Release,
-        ReleaseSource, RoleResult, SourceError, Version, VersionCache, install_reply, run_install,
+        Access, CatalogError, CatalogFault, DiscoveryError, InstallError, InstallFailure,
+        InstallOutcome, InstallReport, InstallScope, Published, Release, ReleaseCatalog,
+        ReleaseSource, Resolution, RoleResult, SourceError, Version, VersionCache, install_reply,
+        install_resolved, run_install,
     };
 
     const CWD: &str = "/srv/app";
@@ -1209,6 +1211,7 @@ mod install {
                     Ok(InstallOutcome::AlreadyPresent) => "present",
                     Err(InstallFailure::Install(_)) => "failed",
                     Err(InstallFailure::Config(_)) => "config",
+                    Err(InstallFailure::Discovery { .. }) => "undiscovered",
                 };
                 (
                     entry.role,
@@ -1430,6 +1433,214 @@ mod install {
             );
             assert_eq!(report.unselected, None);
         }
+    }
+
+    /// The versions a catalog double lists, each with its prerelease flag, or a failing page.
+    struct Catalog {
+        listed: Result<Vec<(&'static str, bool)>, ()>,
+        asked: RefCell<Vec<Role>>,
+    }
+
+    impl Catalog {
+        fn listing(listed: &[(&'static str, bool)]) -> Self {
+            Self {
+                listed: Ok(listed.to_vec()),
+                asked: RefCell::default(),
+            }
+        }
+
+        fn releases_of_2() -> Self {
+            Self::listing(&[("1.0.0", false), ("2.0.0", false), ("3.0.0-rc.1", true)])
+        }
+    }
+
+    impl ReleaseCatalog for Catalog {
+        fn releases(&self, role: Role, _: &'static str) -> Result<Vec<Published>, CatalogError> {
+            self.asked.borrow_mut().push(role);
+            let listed = self.listed.as_ref().map_err(|()| CatalogError {
+                repository: "c5xlabs/winter-fleet",
+                page: 2,
+                cause: CatalogFault::InvalidPage,
+            })?;
+            Ok(listed
+                .iter()
+                .map(|&(version, prerelease)| Published {
+                    version: Version::parse(version).unwrap(),
+                    prerelease,
+                })
+                .collect())
+        }
+    }
+
+    /// [`install_resolved`] of `role`, online when a catalog is given.
+    fn resolved(
+        role: Role,
+        resolution: Resolution,
+        files: &MemoryFiles,
+        cache: &RecordingCache,
+        catalog: Option<&Catalog>,
+    ) -> InstallReport {
+        let env = DispatchEnv {
+            cwd: CWD.into(),
+            config_home: "/xdg".into(),
+            cache_home: "/elsewhere".into(),
+            target: "test-target",
+            inherited: vec![],
+        };
+        let access = catalog.map_or(Access::Offline, |catalog| Access::Online {
+            catalog,
+            source: &UnusedSource,
+        });
+        install_resolved(role, resolution, &env, files, cache, access)
+    }
+
+    fn read_once(files: &MemoryFiles) {
+        let reads = files.reads();
+        let mut distinct = reads.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(reads.len(), distinct.len(), "{reads:?}");
+    }
+
+    #[test]
+    fn an_effective_install_honors_its_selection_without_the_catalog() {
+        let hub = |version| versions(&[("hub", version)]);
+        for (files, role, version) in [
+            (
+                MemoryFiles::default()
+                    .with(PIN, versions(&[("workspace", "1.0.0")]))
+                    .with(RC, versions(&[("workspace", "9.0.0")])),
+                Role::Workspace,
+                "1.0.0",
+            ),
+            (
+                MemoryFiles::default()
+                    .with(RC, hub("1.1.0"))
+                    .with(USER, hub("9.0.0")),
+                Role::Hub,
+                "1.1.0",
+            ),
+            (
+                MemoryFiles::default().with(USER, hub("1.2.0")),
+                Role::Hub,
+                "1.2.0",
+            ),
+        ] {
+            for online in [true, false] {
+                let catalog = Catalog::releases_of_2();
+                let cache = RecordingCache::default();
+                let report = resolved(
+                    role,
+                    Resolution::Effective,
+                    &files,
+                    &cache,
+                    online.then_some(&catalog),
+                );
+
+                assert_eq!(cache.installed(), expected(&[(role, version)]));
+                assert_eq!(summary(&report.results), [(role, Some(version), "fetched")]);
+                assert_eq!(report.still_selected, None);
+                assert!(catalog.asked.borrow().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_selection_input_never_becomes_latest() {
+        for broken in [
+            MemoryFiles::default().with(RC, "not toml ["),
+            MemoryFiles::default().with(RC, versions(&[("hub", "latest")])),
+            MemoryFiles::default().failing(USER, io::ErrorKind::PermissionDenied),
+        ] {
+            for resolution in [Resolution::Effective, Resolution::Latest] {
+                let catalog = Catalog::releases_of_2();
+                let cache = RecordingCache::default();
+                let report = resolved(Role::Hub, resolution, &broken, &cache, Some(&catalog));
+
+                assert_eq!(summary(&report.results), [(Role::Hub, None, "config")]);
+                assert!(cache.installed().is_empty() && catalog.asked.borrow().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_unselected_role_and_an_explicit_latest_install_the_highest_stable_release() {
+        let selected = |version| MemoryFiles::default().with(RC, versions(&[("hub", version)]));
+        use Resolution::{Effective, Latest};
+        for (files, resolution, survivor) in [
+            (MemoryFiles::default(), Effective, None),
+            (MemoryFiles::default(), Latest, None),
+            (selected("2.0.0"), Latest, None),
+            (selected("1.0.0"), Latest, Some("1.0.0")),
+        ] {
+            let catalog = Catalog::releases_of_2();
+            let cache = RecordingCache::default();
+            let report = resolved(Role::Hub, resolution, &files, &cache, Some(&catalog));
+
+            assert_eq!(cache.installed(), expected(&[(Role::Hub, "2.0.0")]));
+            assert_eq!(*catalog.asked.borrow(), [Role::Hub]);
+            let noted = report.still_selected.as_ref();
+            assert_eq!(noted.map(|found| found.version.as_str()), survivor);
+            read_once(&files);
+        }
+
+        // A failed install has no success to note.
+        let cache = RecordingCache::answering(&[(Role::Hub, Answer::Refuse)]);
+        let catalog = Catalog::releases_of_2();
+        let report = resolved(
+            Role::Hub,
+            Resolution::Latest,
+            &selected("1.0.0"),
+            &cache,
+            Some(&catalog),
+        );
+        assert_eq!(report.still_selected, None);
+    }
+
+    #[test]
+    fn an_undiscovered_latest_installs_nothing() {
+        let prereleases = Catalog::listing(&[("2.0.0-rc.1", false), ("3.0.0", true)]);
+        let failing = Catalog {
+            listed: Err(()),
+            asked: RefCell::default(),
+        };
+        for (catalog, want) in [
+            (None, "offline"),
+            (Some(&prereleases), "no stable"),
+            (Some(&failing), "catalog"),
+        ] {
+            let cache = RecordingCache::default();
+            let files = MemoryFiles::default();
+            let report = resolved(Role::Runner, Resolution::Effective, &files, &cache, catalog);
+
+            assert_eq!(
+                summary(&report.results),
+                [(Role::Runner, None, "undiscovered")]
+            );
+            let Err(InstallFailure::Discovery {
+                role: Role::Runner,
+                target: "test-target",
+                error,
+            }) = &report.results[0].result
+            else {
+                panic!("expected a discovery failure");
+            };
+            let found = match error {
+                DiscoveryError::OfflineCatalog => "offline",
+                DiscoveryError::NoStable => "no stable",
+                DiscoveryError::Catalog(_) => "catalog",
+            };
+            assert_eq!(found, want);
+            assert!(cache.installed().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_selected_walk_reads_each_selection_file_once() {
+        let files = MemoryFiles::default().with(RC, versions(&[("hub", "2.0.0")]));
+        run(selected(), &files, &RecordingCache::default());
+        assert!(files.reads().contains(&PathBuf::from(USER)));
+        read_once(&files);
     }
 }
 

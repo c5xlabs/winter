@@ -12,8 +12,9 @@ mod github;
 
 pub use github::GitHubReleases;
 
-use crate::dispatch::{DispatchEnv, DispatchError, Role, resolve};
-use crate::selection::{ConfigFiles, Version};
+use crate::dispatch::{DispatchEnv, DispatchError, Role, Selection, resolve};
+use crate::selection::{ConfigFiles, Version, ViewFiles};
+use crate::versions::{DiscoveryError, Wanted};
 
 pub use cache::HostVersionCache;
 
@@ -28,8 +29,19 @@ pub struct Release {
 
 /// What a command line asks to install.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallTarget {
+    /// Every role that has a selection.
+    SelectedRoles,
+    /// The version selected for one role, or the latest when none is.
+    Effective(Role),
+    /// The version of one role that the command line names.
+    Named(Role, Wanted),
+}
+
+/// One explicitly named release, as [`ReleaseFork::for_request`] binds it to a rehearsal.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallRequest {
-    /// The one release named on the command line, or `None` for every selected role.
+    /// The one release named on the command line. `None` names none, so no fork applies.
     pub release: Option<(Role, Version)>,
 }
 
@@ -326,7 +338,8 @@ fn newer_subject(entry: Option<&Path>) -> String {
 #[derive(Debug)]
 pub struct RoleResult {
     pub role: Role,
-    /// `None` when the role's selection file was invalid.
+    /// `None` when no version was resolved: the role's selection file was invalid, or the latest
+    /// release could not be discovered.
     pub version: Option<Version>,
     pub result: Result<InstallOutcome, InstallFailure>,
 }
@@ -337,6 +350,12 @@ pub enum InstallFailure {
     Install(InstallError),
     /// [`DispatchError::InvalidConfig`] from resolving a selected role.
     Config(DispatchError),
+    /// The latest release of `role` on `target` could not be discovered.
+    Discovery {
+        role: Role,
+        target: &'static str,
+        error: DiscoveryError,
+    },
 }
 
 /// The outcome of [`run_install`].
@@ -346,6 +365,9 @@ pub struct InstallReport {
     pub results: Vec<RoleResult>,
     /// Every file searched, when no role had a selection and none failed.
     pub unselected: Option<Vec<PathBuf>>,
+    /// The selection that still names another version after an explicit latest install.
+    /// [`run_install`] never sets it.
+    pub still_selected: Option<Selection>,
 }
 
 /// Installs the releases `scope` asks for into `cache_home` through `cache`.
@@ -381,14 +403,17 @@ pub fn run_install(
             return InstallReport {
                 results: vec![install(role, version)],
                 unselected: None,
+                still_selected: None,
             };
         }
         InstallScope::Selected(env) => env,
     };
     let mut results = Vec::new();
     let mut searched = Vec::new();
+    // One observation, so the roles never disagree about a file they share.
+    let view = ViewFiles::new(files);
     for role in Role::ALL {
-        match resolve(role, &env, files) {
+        match resolve(role, &env, &view) {
             Ok(selection) => results.push(install(role, selection.version)),
             Err(DispatchError::NoSelection {
                 searched: consulted,
@@ -411,6 +436,7 @@ pub fn run_install(
     InstallReport {
         results,
         unselected,
+        still_selected: None,
     }
 }
 

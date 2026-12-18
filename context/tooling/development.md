@@ -153,19 +153,19 @@ path to `scripts/winter-cli` rather than an unqualified `winter`; an installed w
 
 Commands run through `cargo dev run -- ...` or `scripts/winter-cli` act on the caller's real environment:
 
-| Route                                   | Reads                                                                                                                                    | Writes                                                                                                                                       |
-| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `workspace`, `hub`, `runner`            | Selections above the working directory, the XDG configuration and cache (or under `HOME`) and, online, the release source and collection | Online only: a missing selected release in the cache; with no selection, the latest stable release and the user default, then as a component |
-| Legacy commands                         | The nearest `.winter/config.toml` and the selected source tree; no `HOME` or XDG directory needed                                        | When stale, the selected source's environment and its lease, which may be outside the workspace                                              |
-| `init`                                  | The working directory's `tools/winter-cli` or the selected source tree                                                                   | The working directory's `.winter/config.toml` if absent, then as a legacy command                                                            |
-| `install`                               | Selections above the working directory (no-argument form only), and the XDG configuration and cache (or under `HOME`)                    | The caller's version cache, including a sweep of matching abandoned staging even offline; downloads only online                              |
-| `which <role>`                          | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                                            | Nothing; it takes and drops a shared lock on the selected entry                                                                              |
-| `list [<role>]`                         | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                                            | Nothing                                                                                                                                      |
-| `list <role> --available`               | The working directory (captured, not searched), the XDG cache (or under `HOME`) and, online, the release collection                      | Nothing                                                                                                                                      |
-| `use <role> <version\|latest\|--clear>` | Selections above the working directory, the XDG configuration and cache (or under `HOME`) and, online, the release source and collection | The user configuration's `versions.<role>` and its lock; a set version's cache entry, downloaded only online                                 |
-| `current`                               | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                                            | Nothing                                                                                                                                      |
-| `update [<role>] [--check]`             | Selections above the working directory, the XDG configuration and cache (or under `HOME`) and, online, the release collection and source | Without `--check`, what an online `use` set writes, for each role with a newer stable release                                                |
-| `run <role> <version> --`               | The XDG cache (or under `HOME`); no selection, default or release override                                                               | The caller's version cache when the release is absent and online, then as a component                                                        |
+| Route                                   | Reads                                                                                                                                                                                  | Writes                                                                                                                                       |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workspace`, `hub`, `runner`            | Selections above the working directory, the XDG configuration and cache (or under `HOME`) and, online, the release source and collection                                               | Online only: a missing selected release in the cache; with no selection, the latest stable release and the user default, then as a component |
+| Legacy commands                         | The nearest `.winter/config.toml` and the selected source tree; no `HOME` or XDG directory needed                                                                                      | When stale, the selected source's environment and its lease, which may be outside the workspace                                              |
+| `init`                                  | The working directory's `tools/winter-cli` or the selected source tree                                                                                                                 | The working directory's `.winter/config.toml` if absent, then as a legacy command                                                            |
+| `install`                               | Selections above the working directory (every form but an exact version), the XDG configuration and cache (or under `HOME`) and, online for the latest release, the release collection | The caller's version cache, including a sweep of matching abandoned staging even offline; downloads only online                              |
+| `which <role>`                          | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                                                                                          | Nothing; it takes and drops a shared lock on the selected entry                                                                              |
+| `list [<role>]`                         | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                                                                                          | Nothing                                                                                                                                      |
+| `list <role> --available`               | The working directory (captured, not searched), the XDG cache (or under `HOME`) and, online, the release collection                                                                    | Nothing                                                                                                                                      |
+| `use <role> <version\|latest\|--clear>` | Selections above the working directory, the XDG configuration and cache (or under `HOME`) and, online, the release source and collection                                               | The user configuration's `versions.<role>` and its lock; a set version's cache entry, downloaded only online                                 |
+| `current`                               | Selections above the working directory, and the XDG configuration and cache (or under `HOME`)                                                                                          | Nothing                                                                                                                                      |
+| `update [<role>] [--check]`             | Selections above the working directory, the XDG configuration and cache (or under `HOME`) and, online, the release collection and source                                               | Without `--check`, what an online `use` set writes, for each role with a newer stable release                                                |
+| `run <role> <version> --`               | The XDG cache (or under `HOME`); no selection, default or release override                                                                                                             | The caller's version cache when the release is absent and online, then as a component                                                        |
 
 A legacy synchronization also runs `uv` from `PATH`, which has caches of its own. Exercise dispatch and install only
 inside fixture trees with an isolated `HOME`, XDG directories and `PATH`: by test through the
@@ -177,9 +177,10 @@ inside fixture trees with an isolated `HOME`, XDG directories and `PATH`: by tes
 `winter --offline <command>`, or `WINTER_OFFLINE=1` for every command that inherits it, keeps dispatch and install from
 contacting any release source: a cached release still installs as `already-present` and dispatches, a missing one fails
 with the exact `winter install` to run online, and a component with no selection fails naming `winter use` rather than
-saving a default. An unset, empty or `0` `WINTER_OFFLINE` allows access; any other value fails with exit 2 before a
-lookup, unless `--offline` is given. Controls, legacy commands and `sample` ignore the variable, and the flag is removed
-before any route receives its arguments.
+saving a default. Offline, `winter install <role> latest`, and `winter install <role>` for a role with no selection,
+fail because the latest release cannot be discovered. An unset, empty or `0` `WINTER_OFFLINE` allows access; any other
+value fails with exit 2 before a lookup, unless `--offline` is given. Controls, legacy commands and `sample` ignore the
+variable, and the flag is removed before any route receives its arguments.
 
 `WINTER_RELEASE_DOWNLOAD_URL` and `WINTER_RELEASE_API_URL` replace the release asset and lookup bases. Each must be an
 `https://` URL or an `http://` URL on a loopback host. Set both to a local fixture server so an install never reaches
@@ -194,8 +195,9 @@ as `owner/repo`:
 | `hub`       | `WINTER_HUB_RELEASE_REPO`       |
 | `runner`    | `WINTER_RUNNER_RELEASE_REPO`    |
 
-Only an exact `winter install <role> <version>` of the matching role reads its variable. The no-argument form, the other
-roles, selection and dispatch ignore it. The rehearsal installs into its own cache home and reports it on stderr as
-`winter: <role> rehearsal from <owner>/<repo>; XDG_CACHE_HOME=<home>`. Run the rehearsed version with `XDG_CACHE_HOME`
-set to that home. The home is `$XDG_CACHE_HOME/winter/rehearsals/<owner>/<repo>`, kept apart from the official
-`winter/versions`, which a rehearsal never touches. A value that is not `owner/repo` fails before any lookup.
+Only an exact `winter install <role> <version>` of the matching role reads its variable. The no-argument form, `winter
+install <role>`, `winter install <role> latest`, the other roles, selection and dispatch ignore it. The rehearsal
+installs into its own cache home and reports it on stderr as `winter: <role> rehearsal from <owner>/<repo>;
+XDG_CACHE_HOME=<home>`. Run the rehearsed version with `XDG_CACHE_HOME` set to that home. The home is
+`$XDG_CACHE_HOME/winter/rehearsals/<owner>/<repo>`, kept apart from the official `winter/versions`, which a rehearsal
+never touches. A value that is not `owner/repo` fails before any lookup.

@@ -18,12 +18,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use winter_platform::{
     Access, CacheView, CaptureError, Choice, CliIdentity, ConfigFiles, DispatchEnv,
     DispatchRequest, Dispatched, ExecRequest, GitHubReleases, HostFiles, HostLegacySetup,
-    HostUserDefaults, HostVersionCache, InstallRequest, InstallScope, Launch, LegacyEnv,
-    LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource, Prepared, Process,
-    ReleaseAccess, ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request, Route, RunRequest,
-    UnixProcess, UserDefaults, VersionCache, available_reply, capture_failure_reply, classify,
-    control_reply, current, current_reply, dispatch_failure_reply, fetch_warning_notice,
-    group_failure_reply, install_capture_failure_reply, install_reply, invalid_offline_reply,
+    HostUserDefaults, HostVersionCache, InstallRequest, InstallScope, InstallTarget, Launch,
+    LegacyEnv, LegacyError, LegacyRequest, LegacySetup, Limits, Management, OfflineSource,
+    Prepared, Process, ReleaseAccess, ReleaseCatalog, ReleaseFork, ReleaseSource, Reply, Request,
+    Resolution, Route, RunRequest, UnixProcess, UserDefaults, VersionCache, Wanted,
+    available_reply, capture_failure_reply, classify, control_reply, current, current_reply,
+    dispatch_failure_reply, fetch_warning_notice, group_failure_reply,
+    install_capture_failure_reply, install_reply, install_resolved, invalid_offline_reply,
     invalid_release_repo_reply, inventory_reply, launch_notice, legacy_failure_reply,
     list_available, list_local, manage_capture_failure_reply, manage_failure_reply,
     note_closed_standard_streams, prepare_launch, prepare_run, rehearsal_reply, release_access,
@@ -128,7 +129,8 @@ struct Host<'a> {
     /// Receives the launcher's verbose line.
     diagnostics: &'a mut dyn Write,
     /// Builds the one live release client of an online route that needs it, from its snapshot
-    /// and rehearsal fork: the exact source of an install, or the catalog of an available
+    /// and rehearsal fork: the exact source and release catalog of an install, a one-off run, a
+    /// component invocation or a default change to a version, or the catalog of an available
     /// listing. An offline route, and every route that reads only local state, never calls it.
     releases: &'a mut ReleaseSources<'a>,
     cache: &'a dyn VersionCache,
@@ -172,7 +174,7 @@ fn run(argv: Vec<OsString>, launched: SystemTime, identity: CliIdentity, host: H
     let offline = classification.offline;
     match classification.route {
         Route::Foundation(Request::Control(control)) => control_reply(control, identity).into(),
-        Route::Foundation(Request::Install(request)) => install(request, offline, host),
+        Route::Foundation(Request::Install(target)) => install(target, offline, host),
         Route::Foundation(Request::Manage(request)) => manage(request, offline, host),
         Route::Foundation(Request::Run(request)) => one_off(request, verbose, offline, host),
         #[cfg(feature = "dev-sample")]
@@ -456,9 +458,11 @@ fn manage(request: Management, offline: bool, host: Host) -> Outcome {
 }
 
 /// Installs component releases into the version cache, or into a fork's own cache when the
-/// named release is rehearsed. Only the unnamed form reads the working directory. Offline, the
-/// same cache home is searched and every absent release is refused by [`OfflineSource`].
-fn install(request: InstallRequest, offline: bool, host: Host) -> Outcome {
+/// named exact release is rehearsed. Every other form reads the working directory, and reads
+/// selections; online, the latest release is discovered through the same client that fetches it.
+/// Offline, the same cache home is searched, every absent release is refused by
+/// [`OfflineSource`] and nothing is discovered.
+fn install(target: InstallTarget, offline: bool, host: Host) -> Outcome {
     let refused = |error| Outcome::from(install_capture_failure_reply(error));
     let inherited = (host.environment)();
     let access = match release_access(offline, &inherited) {
@@ -469,49 +473,67 @@ fn install(request: InstallRequest, offline: bool, host: Host) -> Outcome {
         Ok(homes) => homes,
         Err(error) => return refused(error),
     };
-    let fork = match ReleaseFork::for_request(&request, &inherited) {
-        Ok(fork) => fork,
-        Err(error) => {
-            let (_, version) = request
-                .release
-                .expect("only a named release reads an override");
-            return invalid_release_repo_reply(error, &version).into();
+    // Only a literal exact release may be rehearsed: the fork binds from the parsed target,
+    // never from a version resolved later.
+    let fork = match &target {
+        InstallTarget::Named(role, Wanted::Exact(version)) => {
+            let request = InstallRequest {
+                release: Some((*role, version.clone())),
+            };
+            match ReleaseFork::for_request(&request, &inherited) {
+                Ok(fork) => fork,
+                Err(error) => return invalid_release_repo_reply(error, version).into(),
+            }
         }
+        _ => None,
     };
     let home = match &fork {
         Some(fork) => fork.cache_home(&homes.cache_home),
         None => homes.cache_home.clone(),
     };
-    let source = match access {
-        ReleaseAccess::Online => {
-            (host.releases)(&inherited, fork.as_ref()) as Box<dyn ReleaseSource>
-        }
-        ReleaseAccess::Offline => Box::new(OfflineSource) as Box<dyn ReleaseSource>,
+    // One lazy client serves both the catalog and the exact source.
+    let client = match access {
+        ReleaseAccess::Online => Some((host.releases)(&inherited, fork.as_ref())),
+        ReleaseAccess::Offline => None,
     };
-    let scope = match request.release {
-        Some((role, version)) => InstallScope::Release(role, version),
-        None => {
-            let cwd = match (host.cwd)() {
-                Ok(cwd) => cwd,
-                Err(error) => return refused(CaptureError::WorkingDirectory(error)),
-            };
-            InstallScope::Selected(DispatchEnv {
-                cwd,
-                config_home: homes.config_home,
-                cache_home: homes.cache_home,
-                target: TARGET,
-                inherited: inherited.clone(),
-            })
-        }
+    let source = match client.as_deref() {
+        Some(client) => client as &dyn ReleaseSource,
+        None => &OfflineSource,
     };
-    let report = run_install(
-        scope,
-        TARGET,
-        &home,
-        host.files,
-        host.cache,
-        source.as_ref(),
-    );
+    let install_scope = |scope| run_install(scope, TARGET, &home, host.files, host.cache, source);
+    let report = 'report: {
+        // The one role left to resolve, or `None` for every selected one.
+        let unresolved = match target {
+            InstallTarget::Named(role, Wanted::Exact(version)) => {
+                break 'report install_scope(InstallScope::Release(role, version));
+            }
+            InstallTarget::Named(role, Wanted::Latest) => Some((role, Resolution::Latest)),
+            InstallTarget::Effective(role) => Some((role, Resolution::Effective)),
+            InstallTarget::SelectedRoles => None,
+        };
+        let cwd = match (host.cwd)() {
+            Ok(cwd) => cwd,
+            Err(error) => return refused(CaptureError::WorkingDirectory(error)),
+        };
+        let env = DispatchEnv {
+            cwd,
+            config_home: homes.config_home,
+            cache_home: homes.cache_home,
+            target: TARGET,
+            inherited: inherited.clone(),
+        };
+        let Some((role, resolution)) = unresolved else {
+            break 'report install_scope(InstallScope::Selected(env));
+        };
+        let access = match client.as_deref() {
+            Some(client) => Access::Online {
+                catalog: client,
+                source: client,
+            },
+            None => Access::Offline,
+        };
+        install_resolved(role, resolution, &env, host.files, host.cache, access)
+    };
     match &fork {
         Some(fork) => rehearsal_reply(fork, &home, report),
         None => install_reply(report, &inherited),
@@ -1145,7 +1167,7 @@ mod tests {
             (&["--offline", "install", "--help"], 0),
             (&["--offline", "--version"], 0),
             (&["--offline", "unknown"], 2),
-            (&["--offline", "install", "hub"], 2),
+            (&["--offline", "install", "hub", "v1"], 2),
             (&["unknown"], 2),
             (&["--winter"], 2),
             (&["--winter=x"], 2),
@@ -1837,7 +1859,7 @@ mod tests {
     }
 
     #[test]
-    fn install_route_captures_the_working_directory_for_the_selected_form_only() {
+    fn install_route_captures_the_working_directory_for_every_form_but_named_exact() {
         for args in [
             &["install", "hub", "2.0.0"][..],
             &["-v", "install", "hub", "2.0.0"],
@@ -1855,21 +1877,71 @@ mod tests {
             assert!(ran.diagnostics.is_empty() && ran.replaced.is_empty());
         }
 
-        let ran = Scenario::default().run(&["install"]);
-        assert_eq!(count(&ran, "environment"), 1);
-        assert_eq!(count(&ran, "cwd"), 1);
-        assert_eq!(count(&ran, "releases"), 1);
-        assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1);
-        assert!(ran.events.contains(&"read /work/.winterrc".to_owned()));
+        for args in [&["install"][..], &["install", "hub"]] {
+            let ran = Scenario::default().run(args);
+            assert_eq!(count(&ran, "environment"), 1, "{args:?}");
+            assert_eq!(count(&ran, "cwd"), 1, "{args:?}");
+            assert_eq!(count(&ran, "releases"), 1, "{args:?}");
+            assert_eq!(count(&ran, "catalog Hub"), 0, "{args:?}");
+            assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1, "{args:?}");
+            assert_eq!(count(&ran, "read /work/.winterrc"), 1, "{args:?}");
+            assert_eq!(
+                ran.outcome.reply,
+                reply("hub 1.0.0 already-present\n", "", 0)
+            );
+        }
+    }
+
+    #[test]
+    fn install_route_reads_the_catalog_only_for_latest_or_an_unselected_role() {
+        let ran = Scenario::default().run(&["install", "hub", "latest"]);
+        for event in [
+            "cwd",
+            "releases",
+            "catalog Hub",
+            "cache Hub 2.0.0 in /cache",
+        ] {
+            assert_eq!(count(&ran, event), 1, "{event}: {:?}", ran.events);
+        }
+        assert_eq!(ran.outcome.reply.stdout, b"hub 2.0.0 already-present\n");
+        assert_eq!(ran.outcome.reply.exit_code, 0);
+        assert!(stderr(&ran).contains("still selected"), "{}", stderr(&ran));
+
+        let ran = Scenario::default().run(&["install", "runner"]);
+        for event in ["cwd", "catalog Runner", "cache Runner 2.0.0 in /cache"] {
+            assert_eq!(count(&ran, event), 1, "{event}: {:?}", ran.events);
+        }
         assert_eq!(
             ran.outcome.reply,
-            reply("hub 1.0.0 already-present\n", "", 0)
+            reply("runner 2.0.0 already-present\n", "", 0)
         );
     }
 
     #[test]
+    fn install_route_reads_no_override_and_no_fork_home_for_an_unpinned_form() {
+        for value in ["a/hub", "https://u:p@host/r"] {
+            for args in [&["install", "hub"][..], &["install", "hub", "latest"]] {
+                let ran = with(&[("WINTER_HUB_RELEASE_REPO", value)]).run(args);
+                assert_eq!(count(&ran, "releases"), 1, "{value} {args:?}");
+                assert!(
+                    ran.events.iter().any(|event| event.ends_with(" in /cache")),
+                    "{:?}",
+                    ran.events
+                );
+                assert_eq!(ran.outcome.reply.exit_code, 0, "{value} {args:?}");
+                assert!(!stderr(&ran).contains("rehearsal"), "{}", stderr(&ran));
+            }
+        }
+    }
+
+    #[test]
     fn install_route_capture_failures_exit_126_before_any_cache_call() {
-        for args in [&["install"][..], &["install", "hub", "2.0.0"]] {
+        for args in [
+            &["install"][..],
+            &["install", "hub"],
+            &["install", "hub", "latest"],
+            &["install", "hub", "2.0.0"],
+        ] {
             let scenario = Scenario {
                 env: vec![],
                 ..Scenario::default()
@@ -1882,18 +1954,24 @@ mod tests {
             assert!(text.starts_with("winter: cannot install: HOME"), "{text}");
         }
 
-        let scenario = Scenario {
-            cwd: None,
-            ..Scenario::default()
-        };
-        let ran = scenario.run(&["install"]);
-        assert_eq!(ran.events, ["environment", "releases", "cwd"]);
-        assert_eq!(ran.outcome.reply.exit_code, 126);
-        let text = stderr(&ran);
-        assert!(
-            text.starts_with("winter: cannot install: ") && text.contains("cwd-cause"),
-            "{text}"
-        );
+        for args in [
+            &["install"][..],
+            &["install", "hub"],
+            &["install", "hub", "latest"],
+        ] {
+            let scenario = Scenario {
+                cwd: None,
+                ..Scenario::default()
+            };
+            let ran = scenario.run(args);
+            assert_eq!(ran.events, ["environment", "releases", "cwd"], "{args:?}");
+            assert_eq!(ran.outcome.reply.exit_code, 126);
+            let text = stderr(&ran);
+            assert!(
+                text.starts_with("winter: cannot install: ") && text.contains("cwd-cause"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -2100,6 +2178,29 @@ mod tests {
             let ran = scenario.run(args);
             assert_eq!(ran.outcome.reply.exit_code, 126, "{args:?}");
             assert!(ran.events.iter().all(|event| !event.starts_with("cache")));
+        }
+    }
+
+    #[test]
+    fn an_offline_unpinned_install_uses_a_selection_and_discovers_nothing() {
+        let ran = Scenario::default().run(&["--offline", "install", "hub"]);
+        assert_eq!(count(&ran, "releases"), 0);
+        assert_eq!(count(&ran, "cache Hub 1.0.0 in /cache"), 1);
+        assert_eq!(ran.outcome.reply.exit_code, 0);
+
+        for (args, role) in [
+            (&["--offline", "install", "hub", "latest"][..], "hub"),
+            (&["--offline", "install", "runner"], "runner"),
+        ] {
+            let ran = Scenario::default().run(args);
+            assert_eq!(count(&ran, "releases"), 0, "{args:?}");
+            assert!(ran.events.iter().all(|event| !event.starts_with("cache")));
+            assert_eq!(
+                ran.outcome.reply.stdout,
+                format!("{role} - failed\n").into_bytes(),
+                "{args:?}"
+            );
+            assert_eq!(ran.outcome.reply.exit_code, 1, "{args:?}");
         }
     }
 

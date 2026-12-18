@@ -11,7 +11,7 @@ use winter_test_harness::{
     invoke, online_invocation, write_cached_component,
 };
 
-use super::{Inputs, clean, inputs, isolated};
+use super::{Inputs, clean, fleet_release, inputs, isolated};
 
 const FLEET: &str = "c5xlabs/winter-fleet";
 const FORK: &str = "example/fleet-fork";
@@ -53,13 +53,6 @@ fn succeeded(result: &Observation, stdout: &str) {
     );
     assert!(result.stderr.is_empty(), "{}", text(&result.stderr));
     assert_eq!(text(&result.stdout), stdout);
-}
-
-/// A Fleet release with both of its archives for this target.
-fn hub(tag: &str) -> ReleaseRow {
-    ReleaseRow::new(tag)
-        .uploaded("winter-hub", HOST_TARGET)
-        .uploaded("winter-runner", HOST_TARGET)
 }
 
 /// Every request was for the collection: no tag lookup and no asset.
@@ -104,15 +97,15 @@ fn the_available_listing_ignores_selections_annotates_installed_and_writes_nothi
     let input = inputs();
     let fixture = isolated();
     let source = FixtureReleaseSource::new().unwrap();
-    let mut draft = hub("v3.0.0");
+    let mut draft = fleet_release("v3.0.0");
     draft.draft = true;
-    let mut flagged = hub("v2.0.1");
+    let mut flagged = fleet_release("v2.0.1");
     flagged.prerelease = true;
     source.set_collection(
         FLEET,
         vec![
-            CollectionPage::rows(&[hub("v1.9.0"), draft, hub("v2.1.0-rc.1")]),
-            CollectionPage::rows(&[hub("v2.0.0"), flagged, ReleaseRow::new("v9.0.0")]),
+            CollectionPage::rows(&[fleet_release("v1.9.0"), draft, fleet_release("v2.1.0-rc.1")]),
+            CollectionPage::rows(&[fleet_release("v2.0.0"), flagged, ReleaseRow::new("v9.0.0")]),
         ],
     );
     write_cached_component(
@@ -202,7 +195,10 @@ fn a_fork_override_leaves_the_official_inventory_and_collection() {
     write_cached_component(&base, "hub", "1.0.0", process).unwrap();
     write_cached_component(&rehearsal, "hub", "1.1.0-fork", process).unwrap();
     let source = FixtureReleaseSource::new().unwrap();
-    source.set_collection(FLEET, vec![CollectionPage::rows(&[hub("v1.0.0")])]);
+    source.set_collection(
+        FLEET,
+        vec![CollectionPage::rows(&[fleet_release("v1.0.0")])],
+    );
     let fork = [OnlineInput::ReleaseRepo(winter_platform::Role::Hub, FORK)];
 
     let result = invoke(call(
@@ -239,7 +235,10 @@ fn the_collection_needs_the_fixture_authority_and_a_rate_limit_hides_the_token()
     let input = inputs();
     let fixture = isolated();
     let source = FixtureReleaseSource::new().unwrap();
-    source.set_collection(FLEET, vec![CollectionPage::rows(&[hub("v1.0.0")])]);
+    source.set_collection(
+        FLEET,
+        vec![CollectionPage::rows(&[fleet_release("v1.0.0")])],
+    );
     let ca = fixture.path().join("tmp/ca.pem");
     fs::write(&ca, FIXTURE_CA).unwrap();
     let https = source.https_base.clone();
@@ -273,8 +272,8 @@ fn the_collection_needs_the_fixture_authority_and_a_rate_limit_hides_the_token()
     source.set_collection(
         FLEET,
         vec![
-            CollectionPage::rows(&[hub("v1.0.0")]),
-            CollectionPage::rows(&[hub("v0.9.0")]),
+            CollectionPage::rows(&[fleet_release("v1.0.0")]),
+            CollectionPage::rows(&[fleet_release("v0.9.0")]),
         ],
     );
     source.set_responses(
