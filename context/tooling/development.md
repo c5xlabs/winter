@@ -203,3 +203,10 @@ installs into its own cache home and reports it on stderr as `winter: <role> reh
 XDG_CACHE_HOME=<home>`. Run the rehearsed version with `XDG_CACHE_HOME` set to that home. The home is
 `$XDG_CACHE_HOME/winter/rehearsals/<owner>/<repo>`, kept apart from the official `winter/versions`, which a rehearsal
 never touches. A value that is not `owner/repo` fails before any lookup.
+
+Use `XDG_CACHE_HOME=<reported-home> winter --offline run <role> <version> -- <args>` for the trial. Return to the
+original base for each explicit fork install. The path selects storage, not a source: discovery and automatic downloads
+use the official repository because only literal exact install binds a fork. Without `--offline`, a miss could put an
+official build in the rehearsal home. Follow the [loopback workflow](../verification/exercises.md#install-exercise) to
+compare both recorders and exercise first use through rollback. For changes, start with the
+[version owners](../architecture/changes.md#changing-version-management).

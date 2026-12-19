@@ -43,11 +43,17 @@ never reads a selection, pin or cache outside its own fixture tree. Stand-ins ta
   through a `HostFiles` confined to it; `legacy_launch` runs `HostLegacySetup` in a temporary tree with a stub `uv`.
 - Put a decoy `winter` on the fixture `PATH` where a fallback would find it, and assert it never ran.
 
+For version commands, pair the parser and reply unit filter with the facade and executable rows below. For a shared
+adapter change, cover its interruption point too: `publication_interruption` (cache), `killed_publication` (defaults) or
+`killed_holder` (retirement), then `version_contention::` at service level. For route changes, keep the legacy name
+checks in `cli::tests::classification` and run service `dispatch::` and `legacy_leases::` in both configurations.
+
 The dispatch cases by subject, each focused by running its tier with its filter, once in each configuration it names:
 
 | Subject                                                                                                               | Tier                     | Location                                                                       | `--filter`                               | Configuration |
 | --------------------------------------------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------ | ---------------------------------------- | ------------- |
 | Routing of tokens                                                                                                     | Unit                     | `cli.rs`, `tests::classification`                                              | `cli::tests::classification`             | Both          |
+| Catalog asset eligibility, pagination, bounds and credentials                                                         | Unit                     | `install/github.rs`                                                            | `catalog_`                               | Both          |
 | The failure renderers in `cli.rs`                                                                                     | Unit                     | `cli.rs`, `tests`                                                              | `failures_render`                        | Both          |
 | Capture per route, the verbose line, the signalled ending                                                             | Unit                     | `crates/cli/src/main.rs`, `tests`                                              | A test name, such as `captures_once`     | Both          |
 | XDG fallbacks, release access from the flag and `WINTER_OFFLINE`, and the capture failure replies                     | Unit                     | `capture.rs`                                                                   | `capture::tests::`                       | Both          |

@@ -157,7 +157,8 @@ Confirm each of these in the output:
    both with `cwd` at `legacy/tools/winter-cli`. `init --json` reaches the entrypoint under `fresh/` with `ws init
    --json`. With the flag removed, `ws status` exits 2 naming `enable-legacy-winter`.
 
-The last line is `dispatch exercise passed`. Remove the printed temporary tree when finished.
+The last line is `dispatch exercise passed`. Keep the tree and shell for the
+[install and version workflow](#install-exercise).
 
 ## Install exercise
 
@@ -165,7 +166,8 @@ Run in the same shell after the production exercise's first block, which sets `c
 in for GitHub: both release bases point at it, and the environment is cleared, so no proxy or token is used. It serves a
 stand-in `workspace 0.1.0-rc.1` from the official repository and from a fork, each printing where it came from, and a
 stable `workspace 0.1.0` with its release collection from the official one. The fork is rehearsed first, then the
-official release is installed by selection, and last the latest release by name.
+official release is installed by selection, then the latest release by name. The final steps start without a selection
+in fresh homes and publish `0.2.0` only after first use.
 
 ```sh
 (
@@ -197,7 +199,8 @@ official release is installed by selection, and last the latest release by name.
 		dir="$work/releases/$1/releases/download/v${2:-0.1.0-rc.1}"
 		root="winter-workspace-$target"
 		mkdir -p "$work/stage/$1/$root" "$dir"
-		printf '#!/bin/sh\necho "workspace from %s"\n' "$1" >"$work/stage/$1/$root/winter-workspace"
+		printf '#!/bin/sh\necho "workspace from %s"\nif [ "$1" = path ]; then echo "$0"; fi\n' \
+			"$1" >"$work/stage/$1/$root/winter-workspace"
 		chmod 755 "$work/stage/$1/$root/winter-workspace"
 		printf 'handoff = 1\nexecutable = "winter-workspace"\n' >"$work/stage/$1/$root/component.toml"
 		COPYFILE_DISABLE=1 tar -C "$work/stage/$1" -cJf "$dir/$root.tar.xz" "$root"
@@ -253,14 +256,27 @@ official release is installed by selection, and last the latest release by name.
 	cat "$work/err"
 	home="$(sed -n 's/.*; XDG_CACHE_HOME=//p' "$work/err")"
 	test "$home" = "$work/cache/winter/rehearsals/example/workspace-fork"
-	env -i HOME="$work/home" XDG_CACHE_HOME="$home" PATH="$work/bin" "$cli" workspace
+	trial() {
+		run XDG_CACHE_HOME="$home" "$cli" --offline run workspace 0.1.0-rc.1 --
+	}
+	# Ordinary dispatch would follow this conflicting directory selection.
+	printf '[versions]\nworkspace = "0.1.0"\n' >.winterrc
+	cp "$work/server.log" "$work/before-trial"
+	trial >"$work/fork.out"
+	grep -Fx 'workspace from example/workspace-fork' "$work/fork.out"
+	mv "$home/winter/versions" "$home/held"
+	if trial; then exit 1; else test "$?" -eq 127; fi
+	mv "$home/held" "$home/winter/versions"
+	cmp "$work/before-trial" "$work/server.log"
+	test ! -e "$work/config/winter/config.toml"
+	cp "$work/winterrc.before" .winterrc
 
 	# 2. Install the selection. Neither variable applies: the form names no release, and hub is not
 	#    selected. The official release runs from the original cache.
 	run WINTER_HUB_RELEASE_REPO=example/fleet-fork WINTER_WORKSPACE_RELEASE_REPO=example/workspace-fork \
 		"$cli" install
 	run "$cli" install workspace 0.1.0-rc.1
-	env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" PATH="$work/bin" "$cli" workspace
+	run "$cli" --offline workspace
 
 	# Role-only follows the selection, with no request, override or rehearsal.
 	cp "$work/server.log" "$work/server.before"
@@ -324,13 +340,69 @@ official release is installed by selection, and last the latest release by name.
 	test ! -e "$stale"
 	test -f "$unrelated/marker"
 	test -f "$decoy/marker"
-	env -i HOME="$work/home" XDG_CACHE_HOME="$work/cache" PATH="$work/bin" "$cli" workspace >"$work/run.out"
+	run "$cli" --offline workspace >"$work/run.out"
 	grep -Fx 'workspace from c5xlabs/winter-workspace' "$work/run.out"
 	test "$(grep -c 'GET .*tar.xz.sha256 ' "$work/server.log")" -eq 4
 	test "$(grep -c 'GET .*tar.xz ' "$work/server.log")" -eq 4
 	test "$(grep -c 'GET ' "$work/server.log")" -eq 9
 
 	cmp .winterrc "$work/winterrc.before"
+
+	# 4. Install without selecting. Offline dispatch must not guess, even with a warm cache.
+	mkdir "$work/new"
+	cd "$work/new"
+	w() {
+		run XDG_CONFIG_HOME="$PWD/config" XDG_CACHE_HOME="$PWD/cache" "$cli" "$@"
+	}
+	config="$PWD/config/winter/config.toml"
+	versions="$PWD/cache/winter/versions/workspace"
+	w install workspace
+	test ! -e "$config"
+	cp "$work/server.log" before
+	if w --offline workspace; then exit 1; else test "$?" -eq 127; fi
+	test ! -e "$config"
+	cmp before "$work/server.log"
+	w workspace
+	cp "$config" saved
+	cp "$work/server.log" before
+	w --offline workspace
+	w current
+	w list workspace
+	w which workspace >path
+	grep -Fx "$versions/0.1.0/$target/winter-workspace" path
+	for args in 'list workspace --available' 'update workspace --check' 'update workspace'; do
+		if w --offline $args; then exit 1; else test "$?" -eq 1; fi
+	done
+	cmp before "$work/server.log"
+	cmp saved "$config"
+
+	# 5. Run an exact prerelease once, then expose a newer stable release.
+	w run workspace 0.1.0-rc.1 -- path >trial.out
+	grep -Fx "$versions/0.1.0-rc.1/$target/winter-workspace" trial.out
+	cmp saved "$config"
+	release c5xlabs/winter-workspace 0.2.0
+	collection="$work/releases/repos/c5xlabs/winter-workspace/releases"
+	python3 - "$collection" <<-'PY'
+		import json, sys
+		with open(sys.argv[1]) as f:
+		    rows = json.load(f)
+		rows.append(dict(rows[-1], tag_name="v0.2.0"))
+		with open(sys.argv[1], "w") as f:
+		    json.dump(rows, f)
+	PY
+	w list workspace --available
+	w update workspace --check
+	test ! -e "$versions/0.2.0"
+	cmp saved "$config"
+	w update workspace
+	w current
+	w which workspace >path
+	grep -Fx "$versions/0.2.0/$target/winter-workspace" path
+	w --offline use workspace 0.1.0
+	if w --offline uninstall workspace 0.1.0; then exit 1; else test "$?" -eq 1; fi
+	w --offline workspace path >rollback.out
+	grep -Fx "$versions/0.1.0/$target/winter-workspace" rollback.out
+	w current
 	echo 'install exercise passed'
 )
 ```
@@ -338,7 +410,8 @@ official release is installed by selection, and last the latest release by name.
 Confirm each of these in the output before continuing:
 
 1. `workspace 0.1.0-rc.1 fetched`, with `winter: workspace rehearsal from example/workspace-fork; XDG_CACHE_HOME=<home>`
-   on stderr. Run from that home, the release prints `workspace from example/workspace-fork`.
+   on stderr. The offline one-off prints `workspace from example/workspace-fork`. With the entry hidden it exits 127
+   naming `winter install workspace 0.1.0-rc.1`. Neither trial requests an asset or creates a default.
 2. The selection form prints `workspace 0.1.0-rc.1 fetched` again, now from the official repository, and the exact
    install after it prints `already-present`. Run from the original cache, the release prints `workspace from
    c5xlabs/winter-workspace`.
@@ -348,7 +421,15 @@ Confirm each of these in the output before continuing:
 4. Offline exact install reports `already-present` without a request; online exact install reports `fetched` and its
    fixture runs. Both sweep matching staging and preserve the lock and both decoys. The log has one fork checksum and
    archive pair, then the official `0.1.0-rc.1` pair, one collection request, the `0.1.0` pair, the `0.1.0-rc.1` pair
-   again and no other requests; the selection file is unchanged.
+   again and no other requests through step 3; the selection file is unchanged.
+5. In `new`, install fetches `0.1.0` but offline dispatch still exits 127 naming `winter use`. Online dispatch reports
+   `winter: saved workspace 0.1.0 as your default`. Both launches print `workspace from c5xlabs/winter-workspace`.
+   `current` and `list` show the installed default; `which` prints its target's `winter-workspace` path. Offline
+   discovery and both update forms require online access (exit 1), without requests or edits.
+6. The one-off prints the prerelease path without switching defaults. The available list adds `0.2.0`. Check prints
+   `workspace 0.1.0 -> 0.2.0 available` without installing; apply prints `workspace 0.1.0 -> 0.2.0 updated` and moves
+   both `current` and `which` to `0.2.0`. After switching back, uninstall reports `protected by default` (exit 1);
+   `0.1.0` still runs offline and remains current.
 
 The last line is `install exercise passed`. Remove the printed temporary tree when finished.
 
