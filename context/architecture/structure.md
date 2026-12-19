@@ -68,6 +68,12 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
 
 ## Dispatch ownership
 
+Trace a version command from `cli.rs` and `capture.rs` through `main.rs` to `versions.rs`. Selection reads go through
+`selection.rs`; catalog discovery and exact downloads are separate ports even when both use `GitHubReleases`.
+`HostVersionCache` publishes and retires entries; `HostUserDefaults` edits the user file. Neither launches a process.
+For ordinary and one-off execution, `dispatch.rs::prepare` builds the request and `main.rs` holds the entry through
+`replace_selected`. See [changing version management](./changes.md#changing-version-management).
+
 Each step of a dispatch has one owner. A route's rules are the doc comments on the items named here.
 
 | Step               | Owner                                                                | Owns                                                                                                                                      |
@@ -129,9 +135,9 @@ is named. Controls, usage errors, legacy and sample never read `WINTER_OFFLINE`;
 
 The private ports are injected inside the platform: `prepare_launch` takes them as parameters, and `HostLegacySetup`
 passes the host ones. `venv.rs` and `bootstrap.rs` have no port; tests run them against a temporary directory.
-`Announcing` wraps the process port on the modern and legacy routes only. Three host effects are not injected:
-`terminate_by_signal`, the record `note_closed_standard_streams` takes at load, and `HostLegacySetup` pointing the
-synchronizer's output at the launcher's stderr. Two reads of `std::env` outside `main.rs` are not injected either:
+`Announcing` wraps the process port for ordinary modern dispatch, `run` and legacy dispatch. Three host effects are not
+injected: `terminate_by_signal`, the record `note_closed_standard_streams` takes at load, and `HostLegacySetup` pointing
+the synchronizer's output at the launcher's stderr. Two reads of `std::env` outside `main.rs` are not injected either:
 `rustls-native-certs` reads `SSL_CERT_FILE` and `SSL_CERT_DIR` when `GitHubReleases` loads the host's roots, and
 `ureq`'s `Config::default()` reads the proxy variables, a result `GitHubReleases` always replaces with the proxy of its
 snapshot.

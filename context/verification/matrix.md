@@ -30,19 +30,21 @@ Steps are in [exercises.md](./exercises.md).
 
 ### `winter:manual`
 
-Production artifact selection, isolation, wrapper behavior, dispatch and installation, including a component rehearsal.
-Setup: bootstrapped checkout with Python 3. Success: help and version print, production `sample` exits 2, cached and
-legacy stand-ins are dispatched or refused as described, the target probe and uncached refusal run with `--offline` and
-name the online install, an invalid `WINTER_OFFLINE` exits 2, no decoy marker appears, and a fork's and the official
-stand-in release each install from a loopback source and run from their own cache home. Role-only install follows the
-selection without a request, offline explicit latest is refused without one, and online explicit latest fetches the
-highest stable release into the official cache and names the selection that still picks another version. Offline and
-online exact installs sweep only matching removal staging without following a link to an outside-cache decoy; offline
-makes no request and online fetches the absent entry. See
-[the production exercise](./exercises.md#production-terminal-exercise) and
-[the install exercise](./exercises.md#install-exercise). The [uninstall exercise](./exercises.md#uninstall-exercise)
+Production artifact selection, isolation, wrapper behavior, dispatch, installation and version management. Setup:
+bootstrapped checkout with Python 3. Success: help and version print, production `sample` exits 2, cached and legacy
+stand-ins are dispatched or refused as described, the target probe and uncached refusal run with `--offline` and name
+the online install, an invalid `WINTER_OFFLINE` exits 2, no decoy marker appears, and a fork's and the official stand-in
+release each install from a loopback source and run from their own cache home. Role-only install follows the selection
+without a request, offline explicit latest is refused without one, and online explicit latest fetches the highest stable
+release into the official cache and names the selection that still picks another version. Offline and online exact
+installs sweep only matching removal staging without following a link to an outside-cache decoy; offline makes no
+request and online fetches the absent entry. See [the production exercise](./exercises.md#production-terminal-exercise)
+and [the install exercise](./exercises.md#install-exercise). The [uninstall exercise](./exercises.md#uninstall-exercise)
 additionally checks protected selections, offline removal, idempotence and preservation of a sibling target and
-selection files.
+selection files. In the install exercise, an offline `run` from the reported rehearsal home runs only the fork or
+refuses a miss without fetching. In fresh homes, installation leaves no selection; first online use saves the stable
+default. Verify offline reuse and refusals, inventory and executable path, a one-off with unchanged default, check
+without installation, update, switch back and protected removal.
 
 ### `winter:manual-cache-upgrade`
 

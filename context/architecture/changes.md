@@ -38,6 +38,18 @@ tests that pin each owner, and the focused run of each, are in [Dispatch tests](
 | A failure                                  | The variant of the module's error enum, and its arm and exit code in the `cli.rs` or `capture.rs` renderer                                                     |
 | What the replacement receives              | The builder of that route's `ExecRequest`, and `UnixProcess` when the replacement itself changes                                                               |
 
+## Changing version management
+
+- Change stable eligibility, ordering, update comparisons and removal protection in `versions.rs`. Change page decoding,
+  pagination and asset matching in `install/github/catalog.rs`; keep transport policy in `install/github.rs`.
+- Change selection precedence in `selection.rs`, and locked rereads, TOML edits and atomic publication in
+  `versions/defaults.rs`. Keep acquisition before the default commit; only `use`, applying `update` and first online
+  dispatch may save defaults.
+- Change shared entry checks and holds in `install/cache/view.rs`, publication and retirement under
+  [installation](#changing-installation). Preserve the hold through handoff, including for `run`, which bypasses
+  selection. Follow the [route owners](./structure.md#dispatch-ownership) and
+  [focused checks](../standards/testing.md#dispatch-tests).
+
 ## Changing installation
 
 Each row names the code that owns one kind of change to `winter install`, which fetches what dispatch later runs; the
@@ -85,7 +97,7 @@ These are architectural decisions:
 - taking a command name over from the legacy CLI
 - executable identity
 - the configuration and feature chain
-- a write by the launcher outside the three `legacy/` adapters, or any write on the modern route
+- a launcher write beyond the [declared route boundaries](./structure.md#write-boundaries)
 
 ## Boundary change procedure
 
