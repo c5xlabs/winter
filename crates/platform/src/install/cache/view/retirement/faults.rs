@@ -22,15 +22,13 @@ pub(super) fn at(point: Point) -> io::Result<()> {
     ACTION.with(|action| match &*action.borrow() {
         Some(Action::Fail(wanted)) if *wanted == point => Err(io::Error::other("injected failure")),
         Some(Action::Barrier(wanted, signal)) if *wanted == point => {
-            std::fs::write(signal, b"reached")?;
-            let deadline = Instant::now() + std::time::Duration::from_secs(30);
-            while Instant::now() < deadline {
-                std::thread::park_timeout(std::time::Duration::from_millis(100));
-            }
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "test barrier timed out",
-            ))
+            use std::io::{Read, Write};
+            let mut stream = std::os::unix::net::UnixStream::connect(signal)?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+            stream.write_all(b"R")?;
+            let mut reply = [0];
+            stream.read_exact(&mut reply)?;
+            Err(io::Error::other("test barrier unexpectedly released"))
         }
         _ => Ok(()),
     })
@@ -44,8 +42,11 @@ mod tests {
     use crate::{HostFiles, Version};
     use sha2::{Digest, Sha256};
     use std::fs;
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::process::ExitStatusExt;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
@@ -88,6 +89,42 @@ mod tests {
                     .starts_with(".staging-test-target-remove-")
             })
             .collect()
+    }
+
+    fn assert_original(entry: &Path) {
+        assert_eq!(fs::read(entry.join("data")).unwrap(), b"original");
+        assert_eq!(fs::read(entry.join("winter-hub")).unwrap(), b"binary");
+        assert_ne!(
+            fs::metadata(entry.join("winter-hub")).unwrap().mode() & 0o111,
+            0
+        );
+        assert_eq!(
+            fs::read(entry.join("component.toml")).unwrap(),
+            b"role = \"hub\"\nversion = \"1.2.3\"\ntarget = \"test-target\"\nhandoff = 1\nexecutable = \"winter-hub\"\n"
+        );
+    }
+
+    fn assert_boundary(home: &Path, boundary: &str) {
+        let entry = root(home).join("test-target");
+        let staged = staged(home);
+        if boundary == "before" {
+            assert_original(&entry);
+            assert!(staged.is_empty());
+        } else {
+            assert!(!entry.exists());
+            assert_eq!(staged.len(), 1);
+            assert_original(&staged[0]);
+        }
+    }
+
+    fn assert_locked(path: &Path) {
+        let file = fs::File::open(path).unwrap();
+        // SAFETY: file is an open descriptor; the nonblocking probe does not alter the holder.
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+        assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
     }
 
     struct Reset;
@@ -208,66 +245,93 @@ mod tests {
     fn killed_holder_is_recovered_by_fresh_begin_and_install() {
         let _gate = spawning();
         for boundary in ["before", "after"] {
-            for recovery in ["begin", "install"] {
-                let home = tempfile::tempdir().unwrap();
-                let home_dir = home.path().canonicalize().unwrap();
-                create_entry(home_dir.as_path());
-                let module = module_path!().split_once("::").unwrap().1;
-                let child = Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        &format!("{module}::interruption_child"),
-                        "--test-threads=1",
-                    ])
-                    .env_clear()
-                    .env(HOME, home_dir.as_path())
-                    .env(BARRIER, boundary)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap();
-                let mut child = OwnedChild(child);
-                let deadline = Instant::now() + Duration::from_secs(15);
-                while !home_dir.as_path().join("barrier").exists() {
-                    assert!(
-                        child.0.try_wait().unwrap().is_none(),
-                        "child exited before barrier"
-                    );
-                    assert!(Instant::now() < deadline, "child did not reach barrier");
-                    std::thread::sleep(Duration::from_millis(10));
+            let home = tempfile::tempdir().unwrap();
+            let home_dir = home.path().canonicalize().unwrap();
+            create_entry(home_dir.as_path());
+            let listener = UnixListener::bind(home_dir.join("barrier")).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{module}::interruption_child"),
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env(HOME, home_dir.as_path())
+                .env(BARRIER, boundary)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut child = OwnedChild(child);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("barrier accept: {error}"),
                 }
-                child.0.kill().unwrap();
-                child.0.wait().unwrap();
-                let entry = root(home_dir.as_path()).join("test-target");
-                assert_eq!(entry.exists(), boundary == "before");
-                assert_eq!(
-                    staged(home_dir.as_path()).len(),
-                    usize::from(boundary == "after")
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "child exited before barrier"
                 );
-                let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
-                if recovery == "begin" {
-                    drop(cache.begin(home_dir.as_path(), &release()).unwrap());
-                    assert_eq!(entry.exists(), boundary == "before");
-                } else if boundary == "before" {
-                    assert!(matches!(
-                        cache
-                            .install(&release(), home_dir.as_path(), &source())
-                            .unwrap(),
-                        InstallOutcome::AlreadyPresent
-                    ));
-                    assert_eq!(fs::read(entry.join("data")).unwrap(), b"original");
-                } else {
-                    assert!(matches!(
-                        cache
-                            .install(&release(), home_dir.as_path(), &source())
-                            .unwrap(),
-                        InstallOutcome::Fetched { .. }
-                    ));
-                }
-                assert!(staged(home_dir.as_path()).is_empty());
-                assert!(root(home_dir.as_path()).join("test-target.lock").exists());
+                assert!(Instant::now() < deadline, "child did not reach barrier");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut ready = [0];
+            stream.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"R");
+            assert!(child.0.try_wait().unwrap().is_none());
+            assert_boundary(&home_dir, boundary);
+            let entry = root(&home_dir).join("test-target");
+            let lock = root(&home_dir).join("test-target.lock");
+            let lock_inode = fs::metadata(&lock).unwrap().ino();
+            assert_locked(&lock);
+            if boundary == "before" {
+                assert_locked(&entry);
+            } else {
+                assert_locked(&staged(&home_dir)[0]);
             }
+            child.0.kill().unwrap();
+            assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+            assert_boundary(&home_dir, boundary);
+            let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+            let guard = cache.begin(home_dir.as_path(), &release()).unwrap();
+            assert_locked(&lock);
+            if boundary == "before" {
+                assert_locked(&entry);
+                assert_original(&entry);
+            } else {
+                assert!(!entry.exists());
+            }
+            assert!(staged(&home_dir).is_empty());
+            assert_eq!(fs::metadata(&lock).unwrap().ino(), lock_inode);
+            drop(guard);
+            // A later install is distinct from the removal guard's recovery.
+            if boundary == "before" {
+                assert!(matches!(
+                    cache
+                        .install(&release(), home_dir.as_path(), &source())
+                        .unwrap(),
+                    InstallOutcome::AlreadyPresent
+                ));
+                assert_eq!(fs::read(entry.join("data")).unwrap(), b"original");
+            } else {
+                assert!(matches!(
+                    cache
+                        .install(&release(), home_dir.as_path(), &source())
+                        .unwrap(),
+                    InstallOutcome::Fetched { .. }
+                ));
+            }
+            assert!(staged(home_dir.as_path()).is_empty());
+            assert_eq!(fs::metadata(&lock).unwrap().ino(), lock_inode);
+            drop(cache.begin(&home_dir, &release()).unwrap());
         }
     }
 }

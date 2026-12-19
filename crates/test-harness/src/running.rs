@@ -3,9 +3,16 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -219,6 +226,8 @@ pub struct Running {
     deadline: Instant,
     stdout: PathBuf,
     stderr: PathBuf,
+    stderr_gate: Option<(File, usize)>,
+    stderr_reader: Option<(Arc<AtomicBool>, thread::JoinHandle<io::Result<()>>)>,
     // Holds the captured streams.
     _dir: tempfile::TempDir,
 }
@@ -238,11 +247,22 @@ fn unstarted(kind: FailureKind, executable: PathBuf) -> InvocationFailure {
 /// Starts an absolute executable with a cleared and explicitly supplied environment, as the
 /// leader of a new process group. The invocation's [`Completion`] is [`invoke`]'s alone.
 pub fn start(invocation: Invocation) -> Result<Running, InvocationFailure> {
+    start_inner(invocation, false)
+}
+
+/// Starts with stderr blocked by a full pipe. The caller must establish that the child has
+/// reached the intended write by an independent observation before releasing the gate.
+pub fn start_stderr_gated(invocation: Invocation) -> Result<Running, InvocationFailure> {
+    start_inner(invocation, true)
+}
+
+fn start_inner(invocation: Invocation, gated: bool) -> Result<Running, InvocationFailure> {
     let executable = invocation.executable.clone();
     let invalid = || unstarted(FailureKind::InvalidInvocation, executable.clone());
     if !invocation.executable.is_absolute()
         || !invocation.cwd.is_absolute()
         || invocation.timeout.is_zero()
+        || (gated && invocation.reject_reply_writes == Some(ReplyStream::Stderr))
     {
         return Err(invalid());
     }
@@ -265,6 +285,12 @@ pub fn start(invocation: Invocation) -> Result<Running, InvocationFailure> {
         Ok((dir, stdout_path, stderr_path, input, output, error))
     };
     let (dir, stdout, stderr, input, output, error) = setup().map_err(spawn)?;
+    let (error, stderr_gate) = if gated {
+        let (reader, writer, filled) = full_pipe(dir.path()).map_err(spawn)?;
+        (writer, Some((reader, filled)))
+    } else {
+        (error, None)
+    };
     let Some(deadline) = Instant::now().checked_add(invocation.timeout) else {
         return Err(invalid());
     };
@@ -299,11 +325,72 @@ pub fn start(invocation: Invocation) -> Result<Running, InvocationFailure> {
         deadline,
         stdout,
         stderr,
+        stderr_gate,
+        stderr_reader: None,
         _dir: dir,
     })
 }
 
 impl Running {
+    /// Opens a pre-filled stderr gate and starts capturing the child's stderr.
+    pub fn release_stderr(&mut self) -> Result<(), InvocationFailure> {
+        let Some((mut reader, filled)) = self.stderr_gate.take() else {
+            return Err(self.fail(FailureKind::InvalidInvocation));
+        };
+        let result = (|| {
+            let mut remaining = filled;
+            let mut buffer = [0; 4096];
+            while remaining > 0 {
+                let size = remaining.min(buffer.len());
+                reader.read_exact(&mut buffer[..size])?;
+                remaining -= size;
+            }
+            let mut output = OpenOptions::new().append(true).open(&self.stderr)?;
+            let fd = reader.as_raw_fd();
+            // SAFETY: fcntl operates on the valid reader descriptor.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            self.stderr_reader = Some((
+                stop,
+                thread::spawn(move || {
+                    let mut drained_after_stop = 0;
+                    let mut retained = 0;
+                    loop {
+                        match reader.read(&mut buffer) {
+                            Ok(0) => return Ok(()),
+                            Ok(n) => {
+                                // Keep one extra byte so `poll` can report the output limit,
+                                // even if the caller leaves the handle idle.
+                                let keep = n.min((OUTPUT_LIMIT + 1usize).saturating_sub(retained));
+                                output.write_all(&buffer[..keep])?;
+                                retained += keep;
+                                if stopping.load(Ordering::Acquire) {
+                                    drained_after_stop += n;
+                                    if drained_after_stop > OUTPUT_LIMIT {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                if stopping.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                thread::sleep(POLL);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }),
+            ));
+            Ok(())
+        })();
+        result.map_err(|error| self.fail(FailureKind::Cleanup(error)))
+    }
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -330,12 +417,34 @@ impl Running {
         stream: ReplyStream,
         marker: &[u8],
     ) -> Result<(), InvocationFailure> {
+        self.wait_for_inner(stream, marker, || {})
+    }
+
+    fn wait_for_inner(
+        &mut self,
+        stream: ReplyStream,
+        marker: &[u8],
+        mut descendant_wait: impl FnMut(),
+    ) -> Result<(), InvocationFailure> {
         if self.group.reaped || marker.is_empty() || marker.len() > OUTPUT_LIMIT {
             return Err(self.fail(FailureKind::InvalidInvocation));
         }
         loop {
             // Observed before reading, so an exit seen here follows everything it wrote.
             let exited = self.group.exited();
+            // A descendant may still hold the pipe and write after the leader exits.
+            // Keep the reader running until EOF, bounded by the invocation deadline.
+            let draining = self
+                .stderr_reader
+                .as_ref()
+                .is_some_and(|(_, reader)| !reader.is_finished());
+            if matches!(exited, Ok(true))
+                && !draining
+                && self.stderr_reader.is_some()
+                && let Err(error) = self.close_stderr()
+            {
+                return Err(self.fail(FailureKind::Cleanup(error)));
+            }
             let (stdout, stderr) = self.poll()?;
             let captured = match stream {
                 ReplyStream::Stdout => stdout,
@@ -349,6 +458,10 @@ impl Running {
             }
             match exited {
                 Ok(false) => self.pause()?,
+                Ok(true) if draining && stream == ReplyStream::Stderr => {
+                    descendant_wait();
+                    self.pause()?
+                }
                 Ok(true) => return Err(self.fail(FailureKind::ExitBeforeReadiness)),
                 Err(error) => return Err(self.fail(FailureKind::Cleanup(error))),
             }
@@ -398,6 +511,9 @@ impl Running {
             Ok(status) => status,
             Err(error) => return Err(self.fail(FailureKind::Cleanup(error))),
         };
+        if let Err(error) = self.close_stderr() {
+            return Err(self.fail(FailureKind::Cleanup(error)));
+        }
         let Some(termination) = status.and_then(termination) else {
             let error = io::Error::other("unknown child termination");
             return Err(self.fail(FailureKind::Cleanup(error)));
@@ -445,10 +561,90 @@ impl Running {
             Ok(status) => failure.termination = status.and_then(termination),
             Err(error) => failure.cleanup_error = Some(error),
         }
+        if let Err(error) = self.close_stderr() {
+            failure.cleanup_error = Some(error);
+        }
         failure.stdout = capture(&self.stdout).map(|c| c.0).unwrap_or_default();
         failure.stderr = capture(&self.stderr).map(|c| c.0).unwrap_or_default();
         failure
     }
+
+    fn close_stderr(&mut self) -> io::Result<()> {
+        self.stderr_gate.take();
+        if let Some((stop, reader)) = self.stderr_reader.take() {
+            stop.store(true, Ordering::Release);
+            reader
+                .join()
+                .map_err(|_| io::Error::other("stderr reader panicked"))??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.group.stop();
+        let _ = self.close_stderr();
+    }
+}
+
+fn full_pipe(dir: &std::path::Path) -> io::Result<(File, File, usize)> {
+    full_pipe_inner(dir, |_| {})
+}
+
+fn full_pipe_inner(
+    dir: &std::path::Path,
+    // Called directly after each descriptor is created, before any close-on-exec fixup.
+    mut opened: impl FnMut(&File),
+) -> io::Result<(File, File, usize)> {
+    // macOS lacks pipe2(O_CLOEXEC). Opening both ends of a private FIFO with
+    // O_CLOEXEC avoids the pipe/fcntl race with unrelated concurrent execs.
+    let path = dir.join("stderr-gate");
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: name is a valid NUL-terminated path.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)?;
+    opened(&reader);
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)?;
+    opened(&writer);
+    std::fs::remove_file(path)?;
+    let read_fd = reader.as_raw_fd();
+    // SAFETY: the reader descriptor is open.
+    let read_flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+    if read_flags < 0
+        || unsafe { libc::fcntl(read_fd, libc::F_SETFL, read_flags & !libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = writer.as_raw_fd();
+    // SAFETY: fcntl operates on the valid write descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) } & !libc::O_NONBLOCK;
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut filled = 0;
+    for size in [4096, 1] {
+        loop {
+            match writer.write(&[0; 4096][..size]) {
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    // SAFETY: restore blocking writes before handing the descriptor to the child.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((reader, writer, filled))
 }
 
 /// Runs an invocation to completion: [`start`], any [`Completion`] signal, then
@@ -633,5 +829,298 @@ mod tests {
                 kind => panic!("{script}: {kind:?}"),
             }
         }
+    }
+
+    #[test]
+    fn stderr_gate_releases_the_blocked_writer() {
+        const CHILD: &str = "WINTER_STDERR_GATE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let fd = libc::STDERR_FILENO;
+            // SAFETY: stderr is the open gate descriptor supplied to this child.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+            assert_eq!(
+                io::stderr().write(b"diagnostic").unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            // This marker is emitted only after the attempted write returned EAGAIN.
+            println!("gate-write-would-block");
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+            io::stderr().write_all(b"diagnostic").unwrap();
+            println!("gate-write-passed");
+            return;
+        }
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation(std::env::current_exe().unwrap());
+        call.args = vec![
+            "--exact".into(),
+            "running::tests::stderr_gate_releases_the_blocked_writer".into(),
+            "--nocapture".into(),
+        ];
+        call.env.insert(CHILD.into(), "1".into());
+        let mut running = start_stderr_gated(call).unwrap();
+        running
+            .wait_for(ReplyStream::Stdout, b"gate-write-would-block")
+            .unwrap();
+        assert!(!running.has_exited().unwrap());
+        running.release_stderr().unwrap();
+        let observed = running.finish().unwrap();
+        assert_eq!(observed.stderr, b"diagnostic");
+        assert!(
+            observed
+                .stdout
+                .windows(b"gate-write-passed".len())
+                .any(|w| w == b"gate-write-passed")
+        );
+        assert_eq!(observed.termination, Termination::Code(0));
+    }
+
+    #[test]
+    fn stderr_gate_pipe_is_full_and_close_on_exec() {
+        const CHILD: &str = "WINTER_CLOEXEC_PROBE";
+        if let Ok(value) = std::env::var(CHILD) {
+            let parts: Vec<u64> = value.split(':').map(|s| s.parse().unwrap()).collect();
+            // SAFETY: an all-zero stat is valid storage for fstat to fill.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: stat is writable, even if the descriptor is closed.
+            let result = unsafe { libc::fstat(parts[0] as libc::c_int, &mut stat) };
+            assert!(
+                result != 0 || stat.st_dev as u64 != parts[1] || stat.st_ino as u64 != parts[2],
+                "gate descriptor survived exec"
+            );
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let mut probes = 0;
+        let (reader, mut writer, filled) = full_pipe_inner(dir.path(), |file| {
+            // Probe immediately after creation, before any subsequent descriptor operations.
+            // SAFETY: an all-zero stat is valid storage for fstat to fill.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: the descriptor is open and stat points to writable storage.
+            assert_eq!(unsafe { libc::fstat(file.as_raw_fd(), &mut stat) }, 0);
+            let fixture = RuntimeFixture::new().unwrap();
+            let mut call = fixture.invocation(std::env::current_exe().unwrap());
+            call.args = vec![
+                "--exact".into(),
+                "running::tests::stderr_gate_pipe_is_full_and_close_on_exec".into(),
+                "--nocapture".into(),
+            ];
+            call.env.insert(
+                CHILD.into(),
+                format!(
+                    "{}:{}:{}",
+                    file.as_raw_fd(),
+                    stat.st_dev as u64,
+                    stat.st_ino as u64
+                )
+                .into(),
+            );
+            let observed = invoke(call).unwrap();
+            assert_eq!(observed.termination, Termination::Code(0), "{observed:?}");
+            probes += 1;
+        })
+        .unwrap();
+        assert_eq!(probes, 2);
+        assert!(filled > 0);
+        for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+            // SAFETY: both descriptors remain open throughout this check.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert_ne!(flags, -1);
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        }
+        let fd = writer.as_raw_fd();
+        // SAFETY: the writer is open and these operations only change its status flags.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        assert_eq!(
+            writer.write(&[1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn stderr_gate_wait_drains_a_descendant_after_leader_exit() {
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation("/bin/sh");
+        call.args = vec![
+            "-c".into(),
+            "(i=0; while [ ! -f proceed ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); /bin/sleep 0.01; done; [ -f proceed ] && printf descendant >&2) & exit 0"
+                .into(),
+        ];
+        let mut running = start_stderr_gated(call).unwrap();
+        running.release_stderr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !running.has_exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL);
+        }
+        assert!(capture(&running.stderr).unwrap().0.is_empty());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (result_sender, result_receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let mut notified = false;
+            let result = running
+                .wait_for_inner(ReplyStream::Stderr, b"descendant", || {
+                    if !notified {
+                        let _ = sender.send(());
+                        notified = true;
+                    }
+                })
+                .and_then(|()| running.finish());
+            let _ = result_sender.send(result);
+        });
+        let waiting = receiver.recv_timeout(Duration::from_secs(5));
+        // Release even on failure, so a stuck worker has a chance to clean up.
+        fs::write(fixture.path().join("cwd/proceed"), "").unwrap();
+        let result = result_receiver.recv_timeout(Duration::from_secs(5));
+        if result.is_ok() {
+            worker.join().unwrap();
+        }
+        waiting.expect("wait_for did not wait for the descendant");
+        let result = result.expect("descendant wait did not finish");
+        assert_eq!(result.unwrap().stderr, b"descendant");
+    }
+
+    #[test]
+    fn stderr_gate_descendant_wait_times_out_and_cleans_up() {
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation("/bin/sh");
+        call.args = vec![
+            "-c".into(),
+            "(i=0; while [ ! -f proceed ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); /bin/sleep 0.01; done; [ -f proceed ] && printf descendant >&2) & echo $! > grandchild; exit 0".into(),
+        ];
+        call.timeout = Duration::from_secs(2);
+        let mut running = start_stderr_gated(call).unwrap();
+        running.release_stderr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !running.has_exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL);
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let mut waited = false;
+            let result =
+                running.wait_for_inner(ReplyStream::Stderr, b"descendant", || waited = true);
+            let _ = sender.send((waited, result));
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(5));
+        if result.is_err() {
+            // Give a deadline-ignoring waiter an opportunity to exit and clean up.
+            fs::write(fixture.path().join("cwd/proceed"), "").unwrap();
+        } else {
+            worker.join().unwrap();
+        }
+        let (waited, result) = result.expect("descendant timeout did not finish");
+        let failure = result.unwrap_err();
+        assert!(waited);
+        assert!(matches!(failure.kind, FailureKind::Timeout));
+        assert!(failure.cleanup_error.is_none());
+        assert_gone(failure.spawned_pid.unwrap(), grandchild(&fixture));
+    }
+
+    #[test]
+    fn stderr_gate_stdout_readiness_preserves_descendant_stderr() {
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation("/bin/sh");
+        call.args = vec![
+            "-c".into(),
+            "(i=0; while [ ! -f proceed ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); /bin/sleep 0.01; done; [ -f proceed ] && printf descendant >&2) & echo leader-ready; exit 0".into(),
+        ];
+        let mut running = start_stderr_gated(call).unwrap();
+        running.release_stderr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !running.has_exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL);
+        }
+        running
+            .wait_for(ReplyStream::Stdout, b"leader-ready")
+            .unwrap();
+        fs::write(fixture.path().join("cwd/proceed"), "").unwrap();
+        running
+            .wait_for(ReplyStream::Stderr, b"descendant")
+            .unwrap();
+        assert_eq!(running.finish().unwrap().stderr, b"descendant");
+    }
+
+    #[test]
+    fn stderr_gate_stdout_readiness_preserves_unopened_gate() {
+        let fixture = RuntimeFixture::new().unwrap();
+        let mut call = fixture.invocation("/bin/sh");
+        call.args = vec![
+            "-c".into(),
+            "(i=0; while [ ! -f proceed ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); /bin/sleep 0.01; done; [ -f proceed ] && printf descendant >&2) & echo leader-ready; exit 0".into(),
+        ];
+        let mut running = start_stderr_gated(call).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !running.has_exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL);
+        }
+        running
+            .wait_for(ReplyStream::Stdout, b"leader-ready")
+            .unwrap();
+        running.release_stderr().unwrap();
+        fs::write(fixture.path().join("cwd/proceed"), "").unwrap();
+        running
+            .wait_for(ReplyStream::Stderr, b"descendant")
+            .unwrap();
+        assert_eq!(running.finish().unwrap().stderr, b"descendant");
+    }
+
+    #[test]
+    fn stderr_gate_failure_cleans_up_the_group() {
+        let (fixture, mut call) = parent("printf diagnostic >&2; wait");
+        // The parent's stderr readiness write itself blocks at the gate.
+        call.timeout = Duration::from_millis(500);
+        let mut running = start_stderr_gated(call).unwrap();
+        running.wait_for(ReplyStream::Stdout, b"out-ready").unwrap();
+        let failure = running.wait_for(ReplyStream::Stdout, b"never").unwrap_err();
+        assert!(matches!(failure.kind, FailureKind::Timeout));
+        assert!(failure.cleanup_error.is_none());
+        assert_gone(failure.spawned_pid.unwrap(), grandchild(&fixture));
+    }
+
+    #[test]
+    fn stderr_gate_captures_a_fast_exit_and_bounds_output() {
+        for (script, overflow) in [
+            ("printf diagnostic >&2", false),
+            ("/usr/bin/head -c 1100000 /dev/zero >&2", true),
+        ] {
+            let fixture = RuntimeFixture::new().unwrap();
+            let mut call = fixture.invocation("/bin/sh");
+            call.args = vec!["-c".into(), script.into()];
+            let mut running = start_stderr_gated(call).unwrap();
+            running.release_stderr().unwrap();
+            if overflow {
+                let failure = running.finish().unwrap_err();
+                assert!(matches!(failure.kind, FailureKind::OutputLimit));
+                assert_eq!(failure.stderr.len(), OUTPUT_LIMIT);
+            } else {
+                running
+                    .wait_for(ReplyStream::Stderr, b"diagnostic")
+                    .unwrap();
+                assert_eq!(running.finish().unwrap().stderr, b"diagnostic");
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_a_closed_stderr_gate_cleans_up_the_group() {
+        let (fixture, call) = parent("wait");
+        let mut running = start_stderr_gated(call).unwrap();
+        running.wait_for(ReplyStream::Stdout, b"out-ready").unwrap();
+        let group = running.pid();
+        drop(running);
+        assert_gone(group, grandchild(&fixture));
     }
 }

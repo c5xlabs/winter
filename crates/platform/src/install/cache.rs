@@ -971,6 +971,194 @@ mod tests {
         }
     }
 
+    // A separate test-binary invocation holds the real installer lock at the rename boundary.
+    #[test]
+    fn publication_interruption_child() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let Some(home) = std::env::var_os("WINTER_PUBLICATION_CHILD_HOME") else {
+            return;
+        };
+        struct Pause {
+            socket: PathBuf,
+            after: bool,
+        }
+        impl Durability for Pause {
+            fn sync_dirs(&self, dir: &Path) -> io::Result<()> {
+                HostDurability.sync_dirs(dir)
+            }
+            fn publish(&self, staged: &Path, entry: &Path) -> io::Result<()> {
+                if self.after {
+                    HostDurability.publish(staged, entry)?;
+                }
+                let mut stream = UnixStream::connect(&self.socket)?;
+                stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+                stream.write_all(b"ready")?;
+                let mut byte = [0];
+                // The parent kills this process; timeout also bounds an orphan.
+                let _ = stream.read(&mut byte);
+                panic!("publication child was not interrupted");
+            }
+            fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+                HostDurability.sync_dir(dir)
+            }
+        }
+        let pause = Pause {
+            socket: PathBuf::from(std::env::var_os("WINTER_PUBLICATION_SOCKET").unwrap()),
+            after: std::env::var_os("WINTER_PUBLICATION_AFTER").is_some(),
+        };
+        let cache = HostVersionCache::with_durability(&HostFiles, Limits::DEFAULT, Box::new(pause));
+        cache
+            .install(&release(), Path::new(&home), &source())
+            .unwrap();
+        panic!("publication child unexpectedly finished");
+    }
+
+    #[test]
+    fn publication_interruption_recovers_on_retry() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::UnixListener;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+        use std::time::Duration;
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(None) | Err(_)) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        fn complete(entry: &Path, release: &Release) {
+            assert!(view::check_staged(entry, release).unwrap().is_ok());
+            let table = fs::read_to_string(entry.join("component.toml"))
+                .unwrap()
+                .parse::<toml::Table>()
+                .unwrap();
+            assert!(validate(&table, "hub", "1.2.3", TARGET).is_ok());
+            let executable = entry.join("winter-hub");
+            assert_eq!(fs::read(&executable).unwrap(), b"bin");
+            assert_ne!(
+                fs::metadata(executable).unwrap().permissions().mode() & 0o100,
+                0
+            );
+        }
+
+        let _gate = crate::test_gate::spawning();
+        for after in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let socket = home.path().join("ready.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "install::cache::tests::publication_interruption_child",
+                ])
+                .env_clear()
+                .env("WINTER_PUBLICATION_CHILD_HOME", home.path())
+                .env("WINTER_PUBLICATION_SOCKET", &socket);
+            if after {
+                command.env("WINTER_PUBLICATION_AFTER", "1");
+            }
+            let mut child = ChildGuard(command.spawn().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(
+                            child.0.try_wait().unwrap().is_none(),
+                            "child exited before readiness"
+                        );
+                        assert!(Instant::now() < deadline, "child did not reach publication");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("readiness accept: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut ready = [0; 5];
+            stream.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"ready");
+
+            let release = release();
+            let place = Place::new(&release, home.path());
+            let staging: Vec<_> = listing(&place.root)
+                .into_iter()
+                .filter(|name| name.starts_with(&place.staging_prefix()))
+                .collect();
+            assert_eq!(staging.len(), 1);
+            let staged = place.root.join(&staging[0]).join("entry");
+            if after {
+                assert!(!staged.exists());
+                complete(&place.entry, &release);
+            } else {
+                assert!(!place.entry.exists());
+                complete(&staged, &release);
+            }
+            let lock_file = OpenOptions::new().write(true).open(&place.lock).unwrap();
+            let lock_inode = lock_file.metadata().unwrap().ino();
+            assert!(!try_flock(&lock_file).unwrap());
+            child.0.kill().unwrap();
+            let status = child.0.wait().unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+            if after {
+                complete(&place.entry, &release);
+            } else {
+                assert!(!place.entry.exists());
+                complete(&staged, &release);
+            }
+
+            // A fresh caller obtains the persistent target lock and reclaims the orphan.
+            let cache = HostVersionCache::new(&HostFiles, Limits::DEFAULT);
+            let lock = cache.take_lock(&place).unwrap();
+            assert_eq!(lock.0.metadata().unwrap().ino(), lock_inode);
+            sweep(&place, &lock.0).unwrap();
+            assert!(!place.root.join(&staging[0]).exists());
+            drop(lock);
+            let before = after.then(|| {
+                (
+                    fs::metadata(place.entry.join("component.toml"))
+                        .unwrap()
+                        .ino(),
+                    fs::metadata(place.entry.join("winter-hub")).unwrap().ino(),
+                )
+            });
+            let retry = source();
+            let outcome = cache.install(&release, home.path(), &retry).unwrap();
+            if after {
+                assert!(matches!(outcome, InstallOutcome::AlreadyPresent));
+                assert_eq!(*retry.calls.borrow(), 0);
+                assert_eq!(
+                    before.unwrap(),
+                    (
+                        fs::metadata(place.entry.join("component.toml"))
+                            .unwrap()
+                            .ino(),
+                        fs::metadata(place.entry.join("winter-hub")).unwrap().ino(),
+                    )
+                );
+            } else {
+                assert!(matches!(
+                    outcome,
+                    InstallOutcome::Fetched { sync_warning: None }
+                ));
+                assert_eq!(*retry.calls.borrow(), 2);
+            }
+            complete(&place.entry, &release);
+            assert_eq!(fs::metadata(&place.lock).unwrap().ino(), lock_inode);
+            let lock = cache.take_lock(&place).unwrap();
+            drop(lock);
+        }
+    }
+
     #[test]
     fn install_sweeps_staging_through_linked_home() {
         use std::os::unix::fs::symlink;

@@ -164,10 +164,8 @@ fn shared_entry_and_target_lock_refuse_within_the_limit() {
 
     let lock = OpenOptions::new().write(true).open(tree.lock()).unwrap();
     // SAFETY: the file descriptor remains open for the duration of the lock.
-    assert_eq!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(result, 0, "target lock: {}", io::Error::last_os_error());
     let start = Instant::now();
     assert!(matches!(
         cache().begin(&tree.home, &release()),

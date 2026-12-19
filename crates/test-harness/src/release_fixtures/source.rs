@@ -1444,10 +1444,13 @@ mod tests {
         }
         assert!(head.starts_with(b"HTTP/1.1 200"));
         let err = socket.read(&mut byte).unwrap_err();
-        assert!(matches!(
-            err.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ));
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "unexpected stall read error: {err:?}"
+        );
         let hold = Hold::new(Duration::from_secs(4));
         source.set_responses(
             path,
@@ -1467,10 +1470,13 @@ mod tests {
         .unwrap();
         assert!(hold.wait_for_arrival(Duration::from_secs(1)));
         let err = held.read(&mut byte).unwrap_err();
-        assert!(matches!(
-            err.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ));
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "unexpected hold read error: {err:?}"
+        );
         hold.release();
         let mut response = Vec::new();
         held.read_to_end(&mut response).unwrap();

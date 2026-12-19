@@ -230,19 +230,28 @@ impl ConfigFiles for MemoryFiles {
     }
 }
 
-/// Keeps the tests that start processes apart from the tests that take a lock in this process,
-/// since a child holds a copy of every lock descriptor until its `execve` has closed them. A
-/// test that spawns holds the write side; a test that takes a lock here holds the read side.
-static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// Both lock-taking and spawning tests need exclusive access: even a lock-taking test can
+/// spawn while writing a script fixture, whose executable probe inherits concurrent locks.
+static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn locking() -> std::sync::RwLockReadGuard<'static, ()> {
-    GATE.read()
+fn locking() -> std::sync::MutexGuard<'static, ()> {
+    GATE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn spawning() -> std::sync::RwLockWriteGuard<'static, ()> {
-    GATE.write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn spawning() -> std::sync::MutexGuard<'static, ()> {
+    locking()
+}
+
+#[cfg(test)]
+fn try_locking() -> bool {
+    GATE.try_lock().is_ok()
+}
+
+#[test]
+fn lock_taking_tests_exclude_other_lock_taking_tests() {
+    let _gate = locking();
+    assert!(!try_locking(), "another lock-taking test can enter");
 }
 
 /// Every entry under `dir`, with the content of each file and the target of each link.
@@ -1838,8 +1847,14 @@ mod legacy_launch {
 
 #[path = "component/defaults.rs"]
 mod defaults;
-#[path = "component/lock_holder.rs"]
-mod lock_holder;
+mod lock_holder {
+    pub(super) use winter_test_harness::lock_holder::hold_lock;
+
+    #[test]
+    fn lock_holder_child() {
+        winter_test_harness::lock_holder::lock_holder_child();
+    }
+}
 
 mod version_cache {
     use std::cell::RefCell;
