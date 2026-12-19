@@ -530,9 +530,11 @@ printf '%s\n' '[--flag][a b][winter hub]' >"$work/expected"
 cmp "$work/expected" "$work/regular"
 ```
 
-Second, run the [install exercise](#install-exercise) in a fresh tree with this block inserted before its final `cmp`,
-while the loopback server is running. It links the official target directory, expects both dispatch and exact install to
-fail naming it without a request, then moves the link aside and reinstalls.
+Second, run the [install exercise](#install-exercise) in a fresh tree.
+
+Insert this block immediately before `cmp .winterrc "$work/winterrc.before"` at the end of step 3, while `.winterrc`
+still selects the official prerelease. It links the target directory, expects both dispatch and exact install to fail
+naming it without a request, then moves the link aside and reinstalls.
 
 ```sh
 entry="$work/cache/winter/versions/workspace/0.1.0-rc.1/$target"
@@ -557,10 +559,14 @@ for file in component.toml winter-workspace; do
 done
 run "$cli" workspace >"$work/reinstalled-run.out"
 grep -Fx 'workspace from c5xlabs/winter-workspace' "$work/reinstalled-run.out"
+test "$(grep -c 'GET /example/workspace-fork/releases/download/' "$work/server.log")" -eq 2
+test "$(grep -c 'GET /c5xlabs/winter-workspace/releases/download/' "$work/server.log")" -eq 8
+test "$(grep -c 'GET /repos/' "$work/server.log")" -eq 1
+test "$(grep -c 'GET ' "$work/server.log")" -eq 11
 ```
 
-Both parts must end with their exercise's `passed` line. The pin is unchanged, and the second part's log has one fork
-checksum and archive pair, four official pairs, one collection request and no other requests.
+At recovery, before step 4 adds requests, the log has one fork checksum and archive pair, four official pairs and one
+collection request. The directory selection is unchanged. Finish both exercises and confirm their `passed` lines.
 
 ## Development sample exercise
 
