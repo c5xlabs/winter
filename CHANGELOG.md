@@ -1,5 +1,167 @@
 # Changelog
 
+## 0.3.0
+
+### Upgrade notes
+
+Scripts that relied on dispatch never contacting a release source or writing your configuration must pass `--offline`
+before the command or export `WINTER_OFFLINE=1`: a missing selected release then fails naming the exact `winter install
+<role> <version>` to run, and a role with no selection fails naming `winter use <role> <version>` instead of saving a
+default.
+
+<!-- -->
+
+Scripts that need cached-only dispatch or install pass `--offline` before the command or export `WINTER_OFFLINE=1`.
+Unset `WINTER_OFFLINE` or set it to `0` wherever it holds another value. A legacy command line carrying `--offline`
+among the leading `-v`, `--verbose` and `--offline` options now runs without it; pass that option after the legacy
+command name instead.
+
+<!-- -->
+
+Move the outermost link, or the bad entry, aside without deleting anything it points to, then run `winter install <role>
+<version>` for that exact release.
+
+### Added
+
+- `winter current` shows, for each role, the version that would run from the current directory, the pin, `.winterrc` or
+  user default file that selected it, and whether it is installed or missing; a role with no selection says that its
+  first online run resolves the latest stable release. An invalid selection or cache entry is reported as `invalid` with
+  its reason and exits 1 without hiding the other roles. It works offline and never installs, runs or saves anything.
+- `winter list [<role>]` lists the installed versions of each role for this machine, highest first, marking the user
+  default and the version selected here with its source file, a selected version that is not installed, an unselected
+  role and a role with none installed; it works offline. `winter list <role> --available` lists the releases published
+  for that role and machine as stable or prerelease and marks the installed ones. Neither form installs a release or
+  changes a selection.
+- `winter install <role>` installs the version selected for that role, or the latest stable release when none is, and
+  `winter install <role> latest` installs the latest stable release and names the selection that still picks another
+  version. Both need online access to find the latest release, and neither changes a selection.
+- `winter run <role> <version> -- [<args>...]` runs exactly that release of `workspace`, `hub` or `runner` with every
+  argument after `--` unchanged, whatever version is selected, and saves no selection. A release that is not cached is
+  fetched from the official repository first, or, offline, refused with exit 127 and the `winter install` command that
+  fetches it.
+- `winter uninstall <role> <version>` removes a cached component version for the current target. It refuses versions
+  protected by the effective selection or user default, even when the cached entry is absent.
+- `winter update [<role>]` installs each newer stable release and moves your user default to it, skipping roles without
+  a default; `--check` only reports what is available. Only your user configuration changes, and Winter names any
+  workspace pin or `.winterrc` that still selects another version.
+- `winter use <role> <version>` and `winter use <role> latest` install the release if needed and save its exact version
+  as your user default for that role; `winter use <role> --clear` removes it. Only your user configuration changes, and
+  Winter names any workspace pin or `.winterrc` that still selects another version; a cached exact version can be set
+  offline.
+- `winter which <role>` prints the absolute path of the executable that `winter <role>` would run, exactly as dispatch
+  names it, followed by a line feed. It reads only the effective selection and the cache, and never installs, fetches or
+  runs anything. A role that is unselected, not cached, or whose selection or cache entry is invalid or unreadable exits
+  1 with `winter: cannot locate <role>` on stderr and nothing on stdout.
+
+### Changed
+
+- `winter workspace`, `winter hub` and `winter runner` now fetch and verify a selected release that is missing from the
+  cache before running it. With no selection at all, the first invocation installs the latest stable release, saves it
+  as your user default, says so on stderr with `winter: saved <role> <version> as your default`, and later invocations
+  run that release offline without checking for newer ones.
+- `winter --offline <command>`, or `WINTER_OFFLINE=1`, keeps `winter install` and component dispatch from contacting any
+  release source: a cached release still installs and runs, and a missing one fails naming the `winter install <role>
+  <version>` to run online. Without the flag, any `WINTER_OFFLINE` value other than empty, `0` or `1` now stops `winter
+  install` and `winter workspace`, `hub` or `runner` with exit 2 and `winter: invalid WINTER_OFFLINE; use 0 or 1`.
+- `winter install` and `winter workspace`, `hub` or `runner` now refuse a cached release reached through a symlink below
+  the cache home, on the way to its directory, `component.toml` or executable. They also refuse one whose
+  `component.toml` or executable is missing or unusable, and `winter install` never overwrites such an entry.
+
+### Installing
+
+See [Installation](https://github.com/c5xlabs/winter#-installation).
+
+<details><summary>Commits</summary>
+
+<!-- dprint-ignore -->
+- `Merge pull request #129 from c5xlabs/docs/winter-104-version-management` (fec2a50)
+- `docs(launcher): anchor cache recovery before the selection changes` (6dfeb5a)
+- `docs(launcher): trace version management and exercise the loopback workflow` (53709a3)
+- `Merge pull request #128 from c5xlabs/test/winter-103-version-publication` (ffaae66)
+- `test(harness): isolate component lock and spawn tests` (aedcc8c)
+- `test(harness): witness gate lifetimes and inheritance` (6f3f63a)
+- `test(harness): harden process gates and lock holds` (e8e8c81)
+- `test(harness): report unexpected fixture socket errors` (d825cdd)
+- `docs(winter): route version race verification` (8c66680)
+- `test(winter): check complete contention cache entries` (abbf627)
+- `docs(winter): register version race tests` (12aca14)
+- `test(winter): prove interruption at adapter renames` (cfdddf2)
+- `test(winter): use native stand-in for retirement race` (7af14bd)
+- `test(winter): exercise competing version operations` (b586204)
+- `Merge pull request #126 from c5xlabs/feat/winter-102-uninstall` (7c04ded)
+- `fix(platform): protect cache retirement across aliases` (f0c23f7)
+- `feat(platform): protect selections during uninstall` (152e8b7)
+- `Merge pull request #127 from c5xlabs/feat/winter-95-role-latest-install` (0235c08)
+- `docs(winter): probe the install exercise's target offline` (f837a5a)
+- ``fix(manage): keep `use` naming a catalog failure as discovery`` (21bef93)
+- `refactor(install): answer the review of the role-only and latest installs` (76297ca)
+- `feat(install): resolve role-only and latest installs` (9bcb268)
+- `refactor(platform): carry an InstallTarget on the install route` (403568b)
+- `Merge pull request #125 from c5xlabs/feat/winter-100-update-defaults` (b7f073f)
+- `refactor(manage): name update outcomes accurately and tighten the update tests` (271d3be)
+- ``feat(manage): add `winter update` to move user defaults to the latest stable release`` (8fb5705)
+- `Merge pull request #124 from c5xlabs/feat/winter-99-current-selection` (a75ba66)
+- `feat(versions): explain the current selection for every role` (cfce3a6)
+- `Merge pull request #123 from c5xlabs/feat/winter-98-first-run-selection` (439bf3e)
+- `feat(dispatch)!: acquire missing selections and save the first default on ordinary dispatch` (65999b1)
+- `Merge pull request #122 from c5xlabs/feat/winter-97-use-default` (39db8e6)
+- ``feat(manage): add `winter use` to set or clear one user default`` (35dfaf8)
+- `Merge pull request #120 from c5xlabs/feat/winter-96-run-exact-release` (db33b23)
+- ``feat(dispatch): add `winter run` to launch an exact release whatever is selected`` (40e6368)
+- `Merge pull request #121 from c5xlabs/feat/winter-94-list-versions` (166611d)
+- ``feat(manage): add `winter list` to report local and published versions`` (aff6cdf)
+- `Merge pull request #118 from c5xlabs/feat/winter-93-which-route` (ad06ea3)
+- ``test(manage): use a creatable cache home name for `which` on macOS`` (ff17e7b)
+- ``feat(manage): add `winter which` to print the executable dispatch would run`` (79931e3)
+- `Merge pull request #117 from c5xlabs/feat/winter-89-checked-cache-entries` (c3b2d18)
+- `fix(cache): retry a lock creation that races another on macOS` (1c2cc93)
+- `test(cache): report why a concurrent install finished early` (5d13ab9)
+- `fix(cache): keep unsafe cache paths out of install writes and remedies` (99042ee)
+- `docs(cache): announce the refusal of unsafe cache entries` (b2af84d)
+- `feat(dispatch)!: run only a held, checked cache entry` (2775918)
+- `feat(cache)!: refuse unsafe or unusable entries at install` (249ceb6)
+- `Merge pull request #116 from c5xlabs/feat/cache-entry-retirement` (c1b870e)
+- `test(cache): use physical root for staging sweep` (7fed5d8)
+- `fix(cache): refuse nonregular installer locks` (eaedc4e)
+- `fix(cache): preserve retirement and installer safety` (59ba553)
+- `docs(context): route code ownership questions` (6ebb18b)
+- `feat(cache): detach and reclaim retired entries` (1c463f2)
+- `Merge pull request #115 from c5xlabs/feat/winter-87-release-catalog` (18bf86f)
+- `Merge pull request #114 from c5xlabs/feat/winter-92-commit-default-edit` (ac6780b)
+- `Merge pull request #111 from c5xlabs/feat/winter-88-cache-inspect-hold` (f4ce672)
+- `fix(install): parse relative pagination targets and Link extensions` (c0f768c)
+- `fix(install): respect quoted delimiters in release pagination` (6018058)
+- `fix(install): validate pagination link parameters before advancing` (59b8528)
+- `fix(install): exclude incomplete Fleet tags from both catalogs` (d165d9f)
+- `feat(install): enumerate eligible GitHub releases by role and target` (f37b35d)
+- `fix(platform): keep the winner when a lost first run cannot hold it` (cd117b9)
+- `feat(platform): commit a default against the observed selection` (be2fb1d)
+- `feat(platform): inspect and hold version cache entries` (d9ebc12)
+- `Merge pull request #113 from c5xlabs/feat/winter-91-user-default-publication` (bf9e97b)
+- `feat(platform): publish one user default atomically` (4a2f22b)
+- `Merge pull request #112 from c5xlabs/feat/versions-offline-launcher-access` (7464495)
+- `docs(platform): tighten offline flag help and change note wording` (40f77e1)
+- `feat(platform)!: enforce offline release access at the launcher boundary` (3581a97)
+- `Merge pull request #109 from c5xlabs/feat/versions-release-process-fixtures` (1d02137)
+- `Merge pull request #110 from c5xlabs/feat/winter-90-resolve-and-ensure-ready` (889423a)
+- `feat(platform): resolve version requests and acquire one guarded release` (259e7ec)
+- `Merge pull request #108 from c5xlabs/feat/winter-85-version-ports` (046e1f4)
+- `fix(platform): strengthen version port contracts and coverage` (70321d4)
+- `feat(platform): define version discovery and coordination ports` (9120c45)
+- `test(test-harness): parse release routes once and pin page headers` (38a4e10)
+- `test(test-harness): copy the recorder into modern cache entries` (d711711)
+- `test(test-harness): build online launches from one fixture` (507d64b)
+- `test(test-harness): serve release collection pages and classify requests` (0c047db)
+- `Merge pull request #107 from c5xlabs/feat/component-selection-view` (d4f82ee)
+- `feat(platform): add shared selection observation` (2b76811)
+- `docs(winter-cli): present Winter as a platform of agentic tools` (36de81b)
+- `Merge pull request #106 from c5xlabs/merge/release-0.2.0` (19215c0)
+- `Merge master into release/0.2.0` (d5445c9)
+- `Merge pull request #105 from c5xlabs/docs/deprecate-linked-version-cache` (1b77efc)
+- `docs(versions): deprecate symlinks below the version cache root` (d57d65f)
+
+</details>
+
 ## 0.2.0
 
 ### Added

@@ -1019,14 +1019,14 @@ dependencies = [
 
 [[package]]
 name = "winter"
-version = "0.2.0"
+version = "0.3.0-rc.1"
 dependencies = [
  "winter-platform",
 ]
 
 [[package]]
 name = "winter-dev-sample"
-version = "0.2.0"
+version = "0.3.0-rc.1"
 dependencies = [
  "libc",
  "serde",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "winter-platform"
-version = "0.2.0"
+version = "0.3.0-rc.1"
 dependencies = [
  "clap",
  "fluent-uri",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "winter-test-harness"
-version = "0.2.0"
+version = "0.3.0-rc.1"
 dependencies = [
  "cargo_metadata",
  "libc",
