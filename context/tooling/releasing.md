@@ -2,8 +2,8 @@
 
 The maintainer procedure for publishing `winter`. The policy is shared governance, cited here and not restated:
 `wctx:release-candidate-first`, `wctx:release-tag-approval`, `wctx:release-tags`, `wctx:release-required-checks`,
-`wctx:release-attestations` and `wctx:release-runtime-baseline`, all in `winter-context:/release.md`. Pushing a release
-tag is the maintainer's act; an agent prepares the release up to the tag and stops.
+`wctx:release-attestations` and `wctx:release-runtime-baseline`, all in `winter-context:/delivery/releases.md`. Pushing
+a release tag is the maintainer's act; an agent prepares the release up to the tag and stops.
 
 ## Prerequisites
 
