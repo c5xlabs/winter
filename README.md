@@ -5,10 +5,9 @@ working in parallel on its own piece of the work.
 
 ## 🌲 Winter Ecosystem
 
-- **[Winter Workspace](https://github.com/paul-gross/winter/tree/rust-cli)**: an agentic workspace where agents create
-  and manage their own environments. It gives people rich, live information about every environment, and gives agents
-  efficient tooling to set environments up, keep them in sync, and orchestrate their services. Run it as `winter
-  workspace`.
+- **[Winter Workspace](https://github.com/paul-gross/winter)**: an agentic workspace where agents create and manage
+  their own environments. It gives people rich, live information about every environment, and gives agents efficient
+  tooling to set environments up, keep them in sync, and orchestrate their services. Run it as `winter workspace`.
 - **[Winter Fleet](https://github.com/paul-gross/blizzard)**: orchestration for distributed runners working off a
   central, deterministic hub. Work flows in from a backlog, the runners' agents build and review it in workspace
   environments, and the hub lands it as merged code or pull requests, calling a person in only when an agent is blocked.
