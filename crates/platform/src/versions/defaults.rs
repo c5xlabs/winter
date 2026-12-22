@@ -27,7 +27,7 @@ const TEMPORARY: &str = ".config.toml.tmp-";
 
 /// The adapter of [`UserDefaults`] over the host filesystem.
 ///
-/// A holder locks both the cache sentinel and the opened configuration directory exclusively, and
+/// A holder exclusively locks the configuration directory and, when distinct, a cache sentinel. It
 /// works relative to the `winter/` directory it opened. `config.toml` changes only by one rename.
 pub struct HostUserDefaults {
     limits: Limits,
@@ -94,6 +94,28 @@ impl UserDefaults for HostUserDefaults {
         let identity = dir
             .metadata()
             .map_err(|error| DefaultError::Io(path.clone(), error))?;
+        let lock = Self::open_sentinel(cache_home, (identity.dev(), identity.ino()))?;
+        let started = Instant::now();
+        if let Some((file, sentinel)) = &lock {
+            self.take_lock(file, sentinel, started)?;
+        }
+        // Different cache homes (or a recreated cache) need a common inode too.
+        self.take_lock(&dir, &path, started)?;
+        sweep(&dir).map_err(|error| DefaultError::Io(path.clone(), error))?;
+        Ok(Box::new(Holder {
+            config_home: config_home.to_owned(),
+            dir,
+            _lock: lock.map(|(file, _)| file),
+            commit: Rc::clone(&self.commit),
+        }))
+    }
+}
+
+impl HostUserDefaults {
+    fn open_sentinel(
+        cache_home: &Path,
+        config: (u64, u64),
+    ) -> Result<Option<(File, PathBuf)>, DefaultError> {
         let cache = cache_home.join("winter");
         let cache_error = |error| DefaultError::Io(cache.clone(), error);
         create_private(&cache).map_err(cache_error)?;
@@ -102,7 +124,12 @@ impl UserDefaults for HostUserDefaults {
             .custom_flags(libc::O_DIRECTORY)
             .open(&cache)
             .map_err(cache_error)?;
-        let key = format!("defaults-{}-{}.lock", identity.dev(), identity.ino());
+        let identity = root.metadata().map_err(cache_error)?;
+        // When both paths open the same directory, it is itself the cache sentinel.
+        if (identity.dev(), identity.ino()) == config {
+            return Ok(None);
+        }
+        let key = format!("defaults-{}-{}.lock", config.0, config.1);
         let sentinel = cache.join(&key);
         let lock = open_at(&root, &name(&key), libc::O_RDWR | libc::O_CREAT)
             .map_err(|error| refused(&sentinel, error))?;
@@ -113,21 +140,9 @@ impl UserDefaults for HostUserDefaults {
         {
             return Err(DefaultError::UnsafePath(sentinel));
         }
-        let started = Instant::now();
-        self.take_lock(&lock, &sentinel, started)?;
-        // Different cache homes (or a recreated cache) need a common inode too.
-        self.take_lock(&dir, &path, started)?;
-        sweep(&dir).map_err(|error| DefaultError::Io(path.clone(), error))?;
-        Ok(Box::new(Holder {
-            config_home: config_home.to_owned(),
-            dir,
-            _lock: lock,
-            commit: Rc::clone(&self.commit),
-        }))
+        Ok(Some((lock, sentinel)))
     }
-}
 
-impl HostUserDefaults {
     /// Takes the exclusive lock, polling until `lock_wait` has passed.
     fn take_lock(&self, file: &File, path: &Path, started: Instant) -> Result<(), DefaultError> {
         let io_error = |error| DefaultError::Io(path.to_owned(), error);
@@ -153,7 +168,7 @@ impl HostUserDefaults {
 struct Holder {
     config_home: PathBuf,
     dir: File,
-    _lock: File,
+    _lock: Option<File>,
     commit: Rc<dyn Commit>,
 }
 

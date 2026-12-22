@@ -194,10 +194,11 @@ snapshot.
   adapter never runs a component.
 - **User defaults.** `HostUserDefaults` creates `winter/` and missing parents under both homes. It locks
   `winter/defaults-<device>-<inode>.lock` in the cache, keyed by the opened configuration directory so aliases share a
-  sentinel. It then locks that directory itself so writers using different or recreated caches still serialize. Both
-  locks share one wait budget and cover the sweep, reread and publication. The adapter ignores old `config.toml.lock`
-  files. Only a lock holder writes `.config.toml.tmp-<pid>` beside `config.toml`, where the next holder can sweep it.
-  `config.toml` changes only by one rename.
+  sentinel. If the opened cache and configuration directories are the same inode, the directory itself serves as the
+  sentinel and no lock file is created. Every writer locks the configuration directory so different or recreated caches
+  still serialize. Both locks share one wait budget and cover the sweep, reread and publication. The adapter ignores old
+  `config.toml.lock` files. Only a lock holder writes `.config.toml.tmp-<pid>` beside `config.toml`, where the next
+  holder can sweep it. `config.toml` changes only by one rename.
 
 No route writes a `.winterrc` or a pin, only `use`, `update` and a first modern dispatch write a user default, and no
 legacy route writes a cached release. The one file the launcher creates that selection also reads is `init`'s empty

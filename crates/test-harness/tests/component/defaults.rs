@@ -115,6 +115,31 @@ fn a_set_creates_private_files_and_a_missing_config_root() {
 }
 
 #[test]
+fn coincident_cache_and_config_directories_need_no_separate_lock_file() {
+    let _gate = locking();
+    let tree = Tree::new();
+    let defaults = HostUserDefaults::new(Limits {
+        lock_wait: Duration::ZERO,
+        ..Limits::DEFAULT
+    });
+    let mut holder = defaults.lock(&tree.home(), &tree.home()).unwrap();
+    store(holder.as_mut(), None, Some("1.0.0")).unwrap();
+    assert!(matches!(
+        defaults.lock(&tree.home(), &tree.cache()),
+        Err(DefaultError::Busy(_))
+    ));
+    drop(holder);
+
+    let alias = tree.root.path().join("alias");
+    fs::create_dir(&alias).unwrap();
+    symlink(tree.dir(), alias.join("winter")).unwrap();
+    let mut holder = defaults.lock(&tree.home(), &alias).unwrap();
+    store(holder.as_mut(), Some("1.0.0"), None).unwrap();
+    assert!(tree.config().is_file());
+    assert_eq!(fs::read_dir(tree.dir()).unwrap().count(), 1);
+}
+
+#[test]
 fn aliases_contend_across_cold_caches_and_edits_survive_cache_removal() {
     let _gate = locking();
     let tree = Tree::new();
