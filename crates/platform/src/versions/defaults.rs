@@ -96,7 +96,13 @@ impl UserDefaults for HostUserDefaults {
             .map_err(|error| DefaultError::Io(path.clone(), error))?;
         // Cache write access is not required to edit defaults. Only setup may fall
         // back to the common directory guard; never bypass a failed lock attempt.
-        let lock = match Self::open_sentinel(cache_home, (identity.dev(), identity.ino())) {
+        let open = || Self::open_sentinel(cache_home, (identity.dev(), identity.ino()));
+        // A concurrent cache cleanup can remove a parent between mkdir and open.
+        let sentinel = match open() {
+            Err(DefaultError::Io(_, error)) if error.kind() == io::ErrorKind::NotFound => open(),
+            result => result,
+        };
+        let lock = match sentinel {
             Err(DefaultError::Io(_, error))
                 if matches!(
                     error.kind(),

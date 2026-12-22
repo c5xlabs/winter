@@ -121,6 +121,16 @@ fn offline_clear_can_edit_defaults_with_a_read_only_cache() {
     let cache = fixture.path().join("cache/winter");
     fs::create_dir_all(&cache).unwrap();
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = cache.join("write-probe");
+    if let Err(error) = fs::File::create_new(&probe) {
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    } else {
+        // A privileged process can bypass mode bits and cannot exercise this fallback.
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(probe).unwrap();
+        eprintln!("skipping read-only cache exercise: mode 0500 permits creation");
+        return;
+    }
     let result = invoke(call(
         &fixture,
         &input,
@@ -130,6 +140,7 @@ fn offline_clear_can_edit_defaults_with_a_read_only_cache() {
     ));
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
     succeeded(&result.unwrap(), "hub default cleared\n", "");
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
     assert_eq!(
         fs::read_to_string(config).unwrap(),
         "[versions]\nrunner = \"2.0.0\"\n"

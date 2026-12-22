@@ -44,12 +44,12 @@ directory tree. `winter install <role>` installs the selected version, or the la
 none, and `winter install <role> latest` installs the latest stable release without changing a selection. `winter
 --help` lists every command.
 
-| Variable                  | Effect                                                                                     |
-| ------------------------- | ------------------------------------------------------------------------------------------ |
-| `XDG_CONFIG_HOME`         | Holds your default selection in `winter/config.toml`; `~/.config` when unset               |
-| `XDG_CACHE_HOME`          | Holds releases in `winter/versions` and defaults locks in `winter/`; `~/.cache` when unset |
-| `GITHUB_TOKEN`            | Authenticates release lookups, raising GitHub's rate limit                                 |
-| `HTTPS_PROXY`, `NO_PROXY` | The proxy for release downloads, and the hosts that bypass it                              |
+| Variable                  | Effect                                                                                              |
+| ------------------------- | --------------------------------------------------------------------------------------------------- |
+| `XDG_CONFIG_HOME`         | Holds your default selection in `winter/config.toml`; `~/.config` when unset                        |
+| `XDG_CACHE_HOME`          | Holds releases in `winter/versions` and normally defaults locks in `winter/`; `~/.cache` when unset |
+| `GITHUB_TOKEN`            | Authenticates release lookups, raising GitHub's rate limit                                          |
+| `HTTPS_PROXY`, `NO_PROXY` | The proxy for release downloads, and the hosts that bypass it                                       |
 
 ## 💭 Why the name, Winter?
 
