@@ -1,7 +1,6 @@
 # Verifiability matrix
 
-Run every command from the checkout root after `./scripts/bootstrap-dev.sh`. The shape follows
-`canon:verifiability-matrix`.
+Run every command from the checkout root after `./scripts/bootstrap-dev.sh`.
 
 ## Commands
 
@@ -82,8 +81,7 @@ reached and behaved. See [the evaluation](./exercises.md#cold-agent-context-eval
 
 ### `winter:manual-context-references`
 
-Every route and citation in this context. Setup: the operator's workspace. Success: every leaf is reached and every
-`wctx:` or `canon:` citation resolves. See
+Every route in this context. Setup: none. Success: every leaf is reached and nothing refers to an extension. See
 [the references exercise](./exercises.md#context-references-exercise-wintermanual-context-references).
 
 ## Tools

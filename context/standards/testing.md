@@ -1,7 +1,7 @@
 # Testing
 
-This file owns where each test lives. For the tier rules, see `wctx:test-tiers` and `wctx:tests-follow-the-subject`. For
-process fixtures, see `winter-context:/standards/testing/process-fixtures.md`.
+Where each test lives. A test belongs to the tier whose subject it exercises, and a green result in one tier does not
+stand in for another.
 
 | Tier      | Location                                        | Subject                                                                                                                                                                            |
 | --------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

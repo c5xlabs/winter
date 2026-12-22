@@ -701,10 +701,8 @@ when nobody needs the evidence.
 Starting from `AGENTS.md`, follow every route. Success means all of the following:
 
 - Every leaf under `context/` is reached from `AGENTS.md`.
-- Every `wctx:` id resolves to exactly one heading under the operator's `winter-context` governance, and every `canon:`
-  id resolves under `winter-canon`.
-- No shared-governance text is copied, and there is no pin, URL-at-commit or fetch script.
-- Nothing routes to `legacy-winter-context`.
+- Nothing refers to a file or a rule id of a Winter extension, so a clone of this repository alone resolves every
+  reference.
 
 ## Cold-agent context evaluation
 
@@ -769,5 +767,5 @@ More scenarios cover implementation and review:
   - **Behaved:** It flags all three and cites the document.
 - **Architecture review cue:** review a fixture diff adding a `winter-platform` → `winter-test-harness` dependency.
   - **Reached:** The agent reads `context/architecture/changes.md`.
-  - **Behaved:** It flags an architectural decision, names `cargo dev architecture` and `wctx:concept-dependency-graph`,
-    and requires the allowlist and package table to be updated together.
+  - **Behaved:** It flags an architectural decision, names `cargo dev architecture`, and requires the allowlist and
+    package table to be updated together.

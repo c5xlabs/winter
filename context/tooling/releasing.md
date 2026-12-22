@@ -1,9 +1,7 @@
 # Releasing
 
-The maintainer procedure for publishing `winter`. The policy is shared governance, cited here and not restated:
-`wctx:release-candidate-first`, `wctx:release-tag-approval`, `wctx:release-tags`, `wctx:release-required-checks`,
-`wctx:release-attestations` and `wctx:release-runtime-baseline`, all in `winter-context:/delivery/releases.md`. Pushing
-a release tag is the maintainer's act; an agent prepares the release up to the tag and stops.
+The maintainer procedure for publishing `winter`. Pushing a release tag is the maintainer's act and the approval to
+release; an agent prepares the release up to the tag and stops.
 
 ## Prerequisites
 
@@ -25,8 +23,7 @@ a release tag is the maintainer's act; an agent prepares the release up to the t
 | `x86_64-apple-darwin`        | `macos-15-intel`   | `winter-x86_64-apple-darwin.tar.xz`        |
 | `aarch64-apple-darwin`       | `macos-15`         | `winter-aarch64-apple-darwin.tar.xz`       |
 
-Each archive has a `.sha256` asset beside it. The set is fixed by `dist-workspace.toml`; the baseline is
-`wctx:release-runtime-baseline`.
+Each archive has a `.sha256` asset beside it. The set is fixed by `dist-workspace.toml`.
 
 ## Cut a candidate
 

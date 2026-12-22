@@ -264,9 +264,8 @@ written.
 - `CliIdentity.version` comes from `winter`'s `CARGO_PKG_VERSION`. It never comes from platform metadata, argv[0] or the
   working directory.
 
-## Shared rules realized here
+## Composition root
 
-`wctx:concept-dependency-graph`, `wctx:internal-visibility`, and the clean-architecture composition root (the CLI crate
-wires the platform to the process).
+The CLI crate wires the platform to the process.
 
 To change any of this, follow [changes.md](./changes.md).

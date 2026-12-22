@@ -106,7 +106,8 @@ These are architectural decisions:
    [structure.md](./structure.md) in the same change.
 3. Run `winter:architecture` again.
 
-Reviewers apply `wctx:concept-dependency-graph`, `wctx:internal-visibility` and `wctx:shared-kernel`.
+Reviewers check that the crate graph stays acyclic with an edge only where code uses one, that a crate's internals stay
+private to it, and that vocabulary two crates share is defined once.
 
 ## Staying inside the boundaries
 
