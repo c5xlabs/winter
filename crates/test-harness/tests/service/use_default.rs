@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use winter_platform::Role;
@@ -108,6 +109,31 @@ fn official(source: &FixtureReleaseSource) {
             request.path
         );
     }
+}
+
+#[test]
+fn offline_clear_can_edit_defaults_with_a_read_only_cache() {
+    let input = inputs();
+    let fixture = isolated();
+    let config = user(&fixture);
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[versions]\nhub = \"1.0.0\"\nrunner = \"2.0.0\"\n").unwrap();
+    let cache = fixture.path().join("cache/winter");
+    fs::create_dir_all(&cache).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = invoke(call(
+        &fixture,
+        &input,
+        None,
+        &[],
+        &["use", "hub", "--clear"],
+    ));
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    succeeded(&result.unwrap(), "hub default cleared\n", "");
+    assert_eq!(
+        fs::read_to_string(config).unwrap(),
+        "[versions]\nrunner = \"2.0.0\"\n"
+    );
 }
 
 #[test]

@@ -154,12 +154,12 @@ snapshot.
   client. `use` writes only the requested role's key of the user configuration, through `Host.defaults`, and, for a set
   version that is absent and online, its cache entry through `Host.cache`, within the Install boundary; its client is
   built without a fork, so a repository override changes nothing. It never writes a pin or `.winterrc`, removes no
-  entry, and a clear reaches neither the cache nor a release client. `update` writes, for each role with a strictly
-  newer stable release, the same key and cache entry as an online `use` set, through the same ports and a client built
-  without a fork; an up-to-date role takes no lock and writes nothing, and `update --check` reads selections and the
-  catalog only. `run` reads no selection: it inspects and holds through `Host.view`, installs an absent release only
-  through `Host.cache` from the official source, within the Install boundary, and then replaces the process as a modern
-  dispatch does. It saves no default and renders no install row.
+  entry, and a clear uses the defaults guard but accesses neither release entries nor a release client. `update` writes,
+  for each role with a strictly newer stable release, the same key and cache entry as an online `use` set, through the
+  same ports and a client built without a fork; an up-to-date role takes no lock and writes nothing, and `update
+  --check` reads selections and the catalog only. `run` reads no selection: it inspects and holds through `Host.view`,
+  installs an absent release only through `Host.cache` from the official source, within the Install boundary, and then
+  replaces the process as a modern dispatch does. It saves no default and renders no install row.
 - **Uninstall.** It reads both the effective selection and user default under the defaults lock and refuses a protected
   version even when absent. It may create persistent locks in the cache and missing cache and configuration directories,
   sweep matching abandoned removal staging, and detach and clean only the requested target entry. Taking the defaults
@@ -197,10 +197,12 @@ snapshot.
   configuration directory so aliases share a sentinel. It checks the resolved parent before each cache directory
   creation and the resolved cache directory before opening the sentinel, since creating a missing component can make a
   later `..` traversable. If a cache write would land in the configuration tree, it stops cache setup and uses the
-  configuration directory itself as the sentinel. Every writer locks the configuration directory so different or
-  recreated caches still serialize. Both locks share one wait budget and cover the sweep, reread and publication. The
-  adapter ignores old `config.toml.lock` files. Only a lock holder writes `.config.toml.tmp-<pid>` beside `config.toml`,
-  where the next holder can sweep it. `config.toml` changes only by one rename.
+  configuration directory itself as the sentinel. Permission denial or a read-only filesystem during sentinel setup also
+  leaves the directory as the sole guard. Unsafe paths and lock acquisition failures still fail the edit. Every writer
+  locks the configuration directory so different or recreated caches still serialize. Both locks share one wait budget
+  and cover the sweep, reread and publication. The adapter ignores old `config.toml.lock` files. Only a lock holder
+  writes `.config.toml.tmp-<pid>` beside `config.toml`, where the next holder can sweep it. `config.toml` changes only
+  by one rename.
 
 No route writes a `.winterrc` or a pin, only `use`, `update` and a first modern dispatch write a user default, and no
 legacy route writes a cached release. The one file the launcher creates that selection also reads is `init`'s empty

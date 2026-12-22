@@ -27,7 +27,7 @@ const TEMPORARY: &str = ".config.toml.tmp-";
 
 /// The adapter of [`UserDefaults`] over the host filesystem.
 ///
-/// A holder exclusively locks the configuration directory and, outside its tree, a cache sentinel. It
+/// A holder exclusively locks the configuration directory and, when available, a cache sentinel. It
 /// works relative to the `winter/` directory it opened. `config.toml` changes only by one rename.
 pub struct HostUserDefaults {
     limits: Limits,
@@ -94,7 +94,19 @@ impl UserDefaults for HostUserDefaults {
         let identity = dir
             .metadata()
             .map_err(|error| DefaultError::Io(path.clone(), error))?;
-        let lock = Self::open_sentinel(cache_home, (identity.dev(), identity.ino()))?;
+        // Cache write access is not required to edit defaults. Only setup may fall
+        // back to the common directory guard; never bypass a failed lock attempt.
+        let lock = match Self::open_sentinel(cache_home, (identity.dev(), identity.ino())) {
+            Err(DefaultError::Io(_, error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                None
+            }
+            result => result?,
+        };
         let started = Instant::now();
         if let Some((file, sentinel)) = &lock {
             self.take_lock(file, sentinel, started)?;
