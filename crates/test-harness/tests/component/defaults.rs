@@ -140,6 +140,27 @@ fn coincident_cache_and_config_directories_need_no_separate_lock_file() {
 }
 
 #[test]
+fn a_missing_cache_component_before_parent_traversal_cannot_hide_config_writes() {
+    let _gate = locking();
+    let tree = Tree::new();
+    tree.write("[versions]\nhub = \"1.0.0\"\n");
+    let alias = tree.root.path().join("alias");
+    symlink(tree.dir(), &alias).unwrap();
+    let defaults = HostUserDefaults::new(Limits::DEFAULT);
+    for path in [
+        "missing/../config/winter",
+        "another/../alias/sub/cache",
+        "third/../config/winter/stray/../../outside",
+    ] {
+        let cache = tree.root.path().join(path);
+        let mut holder = defaults.lock(&tree.home(), &cache).unwrap();
+        store(holder.as_mut(), Some("1.0.0"), None).unwrap();
+        assert_eq!(fs::read_dir(tree.dir()).unwrap().count(), 1, "{path}");
+        store(holder.as_mut(), None, Some("1.0.0")).unwrap();
+    }
+}
+
+#[test]
 fn a_nested_cache_never_adds_directories_or_locks_to_the_config_tree() {
     let _gate = locking();
     let tree = Tree::new();

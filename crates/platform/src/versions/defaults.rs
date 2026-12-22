@@ -85,7 +85,7 @@ impl UserDefaults for HostUserDefaults {
         cache_home: &Path,
     ) -> Result<Box<dyn LockedDefaults>, DefaultError> {
         let path = config_home.join(USER_CONFIG_DIR);
-        create_private(&path).map_err(|error| DefaultError::Io(path.clone(), error))?;
+        create_private(&path, None).map_err(|error| DefaultError::Io(path.clone(), error))?;
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
@@ -118,10 +118,11 @@ impl HostUserDefaults {
     ) -> Result<Option<(File, PathBuf)>, DefaultError> {
         let cache = cache_home.join("winter");
         let cache_error = |error| DefaultError::Io(cache.clone(), error);
-        if within_config(&cache, config).map_err(cache_error)? {
+        if !create_private(&cache, Some(config)).map_err(cache_error)?
+            || within_config(&cache, config).map_err(cache_error)?
+        {
             return Ok(None);
         }
-        create_private(&cache).map_err(cache_error)?;
         let root = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
@@ -508,20 +509,9 @@ fn skip_trivia(text: &str, from: usize) -> usize {
     }
 }
 
-/// Check before creating even the first missing cache parent. Resolve symlinks on the
-/// existing prefix, then compare its ancestors with the configuration directory we hold.
+/// Resolve an existing directory, including symlinks, before checking its ancestors.
 fn within_config(cache: &Path, config: (u64, u64)) -> io::Result<bool> {
-    let mut prefix = cache;
-    let resolved = loop {
-        match prefix.canonicalize() {
-            Ok(path) => break path,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                prefix = prefix.parent().ok_or(error)?;
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    for ancestor in resolved.ancestors() {
+    for ancestor in cache.canonicalize()?.ancestors() {
         let identity = ancestor.metadata()?;
         if (identity.dev(), identity.ino()) == config {
             return Ok(true);
@@ -530,30 +520,39 @@ fn within_config(cache: &Path, config: (u64, u64)) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Creates `dir` and its missing ancestors with mode `0o700`, flushing the parent of each.
-fn create_private(dir: &Path) -> io::Result<()> {
+/// Create missing directories with mode `0o700`, flushing each parent. Return false
+/// before a cache mkdir would write inside the protected configuration tree.
+fn create_private(dir: &Path, protected: Option<(u64, u64)>) -> io::Result<bool> {
+    let mut missing = Vec::new();
+    for path in dir.ancestors() {
+        if path.try_exists()? {
+            break;
+        }
+        missing.push(path);
+    }
     let mut builder = DirBuilder::new();
     builder.mode(0o700);
-    match builder.create(dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let Some(parent) = dir.parent() else {
-                return Err(error);
-            };
-            create_private(parent)?;
-            match builder.create(dir) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-                Err(error) => return Err(error),
-            }
+    for path in missing.into_iter().rev() {
+        // Creating a prefix can make a later `..` or symlink traversable. Check
+        // the actual parent of each write rather than predicting the final path.
+        if path.try_exists()? {
+            continue;
         }
-        Err(error) => return Err(error),
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        if let Some(config) = protected
+            && within_config(parent, config)?
+        {
+            return Ok(false);
+        }
+        match builder.create(path) {
+            Ok(()) => fs::File::open(parent)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
-    match dir.parent() {
-        Some(parent) => fs::File::open(parent)?.sync_all(),
-        None => Ok(()),
-    }
+    Ok(true)
 }
 
 /// Opens `name` inside `dir`, never through a symlink and never blocking on a fifo. A file it
