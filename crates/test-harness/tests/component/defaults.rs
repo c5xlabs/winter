@@ -140,6 +140,34 @@ fn coincident_cache_and_config_directories_need_no_separate_lock_file() {
 }
 
 #[test]
+fn a_nested_cache_never_adds_directories_or_locks_to_the_config_tree() {
+    let _gate = locking();
+    let tree = Tree::new();
+    let defaults = HostUserDefaults::new(Limits::DEFAULT);
+    let nested = tree.dir().join("cache");
+    store(
+        defaults.lock(&tree.home(), &nested).unwrap().as_mut(),
+        None,
+        Some("1.0.0"),
+    )
+    .unwrap();
+    assert!(!nested.exists());
+    assert_eq!(fs::read_dir(tree.dir()).unwrap().count(), 1);
+
+    let existing = nested.join("winter");
+    fs::create_dir_all(&existing).unwrap();
+    let alias = tree.root.path().join("alias");
+    symlink(&nested, &alias).unwrap();
+    store(
+        defaults.lock(&tree.home(), &alias).unwrap().as_mut(),
+        Some("1.0.0"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read_dir(existing).unwrap().count(), 0);
+}
+
+#[test]
 fn aliases_contend_across_cold_caches_and_edits_survive_cache_removal() {
     let _gate = locking();
     let tree = Tree::new();

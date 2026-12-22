@@ -27,7 +27,7 @@ const TEMPORARY: &str = ".config.toml.tmp-";
 
 /// The adapter of [`UserDefaults`] over the host filesystem.
 ///
-/// A holder exclusively locks the configuration directory and, when distinct, a cache sentinel. It
+/// A holder exclusively locks the configuration directory and, outside its tree, a cache sentinel. It
 /// works relative to the `winter/` directory it opened. `config.toml` changes only by one rename.
 pub struct HostUserDefaults {
     limits: Limits,
@@ -118,6 +118,9 @@ impl HostUserDefaults {
     ) -> Result<Option<(File, PathBuf)>, DefaultError> {
         let cache = cache_home.join("winter");
         let cache_error = |error| DefaultError::Io(cache.clone(), error);
+        if within_config(&cache, config).map_err(cache_error)? {
+            return Ok(None);
+        }
         create_private(&cache).map_err(cache_error)?;
         let root = OpenOptions::new()
             .read(true)
@@ -125,7 +128,7 @@ impl HostUserDefaults {
             .open(&cache)
             .map_err(cache_error)?;
         let identity = root.metadata().map_err(cache_error)?;
-        // When both paths open the same directory, it is itself the cache sentinel.
+        // Recheck the opened directory in case the cache path changed during creation.
         if (identity.dev(), identity.ino()) == config {
             return Ok(None);
         }
@@ -503,6 +506,28 @@ fn skip_trivia(text: &str, from: usize) -> usize {
         };
         rest = comment.find('\n').map_or("", |at| &comment[at..]);
     }
+}
+
+/// Check before creating even the first missing cache parent. Resolve symlinks on the
+/// existing prefix, then compare its ancestors with the configuration directory we hold.
+fn within_config(cache: &Path, config: (u64, u64)) -> io::Result<bool> {
+    let mut prefix = cache;
+    let resolved = loop {
+        match prefix.canonicalize() {
+            Ok(path) => break path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                prefix = prefix.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    for ancestor in resolved.ancestors() {
+        let identity = ancestor.metadata()?;
+        if (identity.dev(), identity.ino()) == config {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Creates `dir` and its missing ancestors with mode `0o700`, flushing the parent of each.
