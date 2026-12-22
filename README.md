@@ -51,6 +51,9 @@ none, and `winter install <role> latest` installs the latest stable release with
 | `GITHUB_TOKEN`            | Authenticates release lookups, raising GitHub's rate limit                                          |
 | `HTTPS_PROXY`, `NO_PROXY` | The proxy for release downloads, and the hosts that bypass it                                       |
 
+The defaults lock coordinates edits on one machine. It does not coordinate concurrent edits from several machines
+sharing a configuration directory over a network filesystem.
+
 ## 💭 Why the name, Winter?
 
 Winter was built in the early winter of 2026, and the name stuck as the theme for everything around it.

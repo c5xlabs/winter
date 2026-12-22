@@ -199,10 +199,12 @@ snapshot.
   opening the sentinel, since creating a missing component can make a later `..` traversable. If a cache write would
   land in the configuration tree, it stops cache setup and uses the configuration directory itself as the sentinel.
   Permission denial or a read-only filesystem during sentinel setup also leaves the directory as the sole guard. Unsafe
-  paths and lock acquisition failures still fail the edit. Every writer locks the configuration directory so different
-  or recreated caches still serialize. Both locks share one wait budget and cover the sweep, reread and publication. The
-  adapter ignores old `config.toml.lock` files. Only a lock holder writes `.config.toml.tmp-<pid>` beside `config.toml`,
-  where the next holder can sweep it. `config.toml` changes only by one rename.
+  paths and lock acquisition failures still fail the edit. Every writer locks the configuration directory so edits on
+  one host serialize even with different or recreated caches. Concurrent edits from multiple hosts sharing the
+  configuration directory over a network filesystem are not coordinated. Both locks share one wait budget and cover the
+  sweep, reread and publication. The adapter ignores old `config.toml.lock` files. Only a lock holder writes
+  `.config.toml.tmp-<pid>` beside `config.toml`, where the next holder can sweep it. `config.toml` changes only by one
+  rename.
 
 No route writes a `.winterrc` or a pin, only `use`, `update` and a first modern dispatch write a user default, and no
 legacy route writes a cached release. The one file the launcher creates that selection also reads is `init`'s empty
