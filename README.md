@@ -3,13 +3,15 @@
 Winter is a platform of agentic development tools, built to scale software development horizontally: more agents, each
 working in parallel on its own piece of the work.
 
+📚 **Documentation:** <https://paul-gross.github.io/winter-docs/>
+
 ## 🌲 Winter Ecosystem
 
 - **[Winter Workspace](https://github.com/c5xlabs/winter-workspace)**: an agentic workspace where agents create and
   manage their own environments. It gives people rich, live information about every environment, and gives agents
   efficient tooling to set environments up, keep them in sync, and orchestrate their services. Run it as `winter
   workspace`.
-- **[Winter Fleet](https://github.com/paul-gross/blizzard)**: orchestration for distributed runners working off a
+- **[Winter Fleet](https://github.com/c5xlabs/winter-fleet)**: orchestration for distributed runners working off a
   central, deterministic hub. Work flows in from a backlog, the runners' agents build and review it in workspace
   environments, and the hub lands it as merged code or pull requests, calling a person in only when an agent is blocked.
   Run it as `winter hub` and `winter runner`.
@@ -66,11 +68,12 @@ glacier, a batch of small changes comes down as a flurry.
 
 ## Contributing
 
-Winter is built by the Winter Fleet. Its own agents write the code, working from the same hub and runners described
-above, so there is no pull request queue to join. What moves it forward is ideas and suggestions, and those are very
-welcome: reach out to share yours, and they can be queued into the fleet to be built.
+Winter is built by the [Winter Fleet](https://github.com/c5xlabs/winter-fleet), whose agents write and land its changes.
+Ideas and suggestions are very welcome. [CONTRIBUTING.md](./CONTRIBUTING.md) says how a change lands here.
 
 ## License
 
-Licensed under FSL-1.1-ALv2; see [LICENSE](./LICENSE). Bundled crates' licenses are in
-[THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).
+Source-available under the Functional Source License 1.1 (FSL-1.1-ALv2). Each version converts to Apache License 2.0 two
+years after it is made available. See [LICENSE](./LICENSE).
+
+Bundled crates' licenses are in [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).
