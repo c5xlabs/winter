@@ -51,8 +51,8 @@ none, and `winter install <role> latest` installs the latest stable release with
 | `GITHUB_TOKEN`            | Authenticates release lookups, raising GitHub's rate limit                                          |
 | `HTTPS_PROXY`, `NO_PROXY` | The proxy for release downloads, and the hosts that bypass it                                       |
 
-The defaults lock coordinates edits on one machine. It does not coordinate concurrent edits from several machines
-sharing a configuration directory over a network filesystem.
+The defaults lock coordinates edits between launchers on one host that use the same view of the configuration directory.
+Network-shared directories and overlapping mount views are not covered.
 
 ## 💭 Why the name, Winter?
 
