@@ -1018,7 +1018,7 @@ mod tests {
     struct Defaults<'a>(&'a Log, Store, Option<&'static str>);
 
     impl UserDefaults for Defaults<'_> {
-        fn lock(&self, home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+        fn lock(&self, home: &Path, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
             self.0.push(format!("lock {}", home.display()));
             Ok(Box::new(Locked(self.0.0.clone(), self.1, self.2)))
         }

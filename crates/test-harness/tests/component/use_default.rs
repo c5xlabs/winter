@@ -265,7 +265,7 @@ fn a_competing_edit_keeps_the_newer_choice_and_points_to_the_listing() {
 struct Unsynced;
 
 impl UserDefaults for Unsynced {
-    fn lock(&self, home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+    fn lock(&self, home: &Path, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
         Ok(Box::new(UnsyncedHolder(home.join("winter"))))
     }
 }

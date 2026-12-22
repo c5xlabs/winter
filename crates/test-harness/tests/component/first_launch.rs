@@ -121,7 +121,7 @@ impl VersionCache for Publishing {
 struct Refusing;
 
 impl UserDefaults for Refusing {
-    fn lock(&self, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+    fn lock(&self, _: &Path, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
         Ok(Box::new(Refusing))
     }
 }

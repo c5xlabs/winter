@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,14 @@ const HOLD_LOCK: &str = "WINTER_TEST_HOLD_LOCK";
 const HOLD_GATE: &str = "WINTER_TEST_HOLD_GATE";
 // The contention tests can perform several consecutive 20-second observations.
 const HOLD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The cache sentinel for an existing configuration directory.
+pub fn defaults_lock(config_dir: &Path, cache_home: &Path) -> std::path::PathBuf {
+    let dir = fs::metadata(config_dir).unwrap();
+    cache_home
+        .join("winter")
+        .join(format!("defaults-{}-{}.lock", dir.dev(), dir.ino()))
+}
 
 /// Starts [`lock_holder_child`] and returns once it holds `lock`, which it keeps until `gate`
 /// exists.
