@@ -22,13 +22,12 @@ use crate::selection::{
     HostFiles, Search, USER_CONFIG_DIR, USER_CONFIG_FILE, Version, ViewFiles, user_config,
 };
 
-const LOCK: &str = "config.toml.lock";
 /// The reserved name of an unpublished file, followed by its writer's process id in decimal.
 const TEMPORARY: &str = ".config.toml.tmp-";
 
 /// The adapter of [`UserDefaults`] over the host filesystem.
 ///
-/// A holder has the exclusive lock of `config.toml.lock`, which is never truncated or removed, and
+/// A holder exclusively locks the configuration directory and, when available, a cache sentinel. It
 /// works relative to the `winter/` directory it opened. `config.toml` changes only by one rename.
 pub struct HostUserDefaults {
     limits: Limits,
@@ -80,39 +79,99 @@ impl Commit for HostCommit {
 }
 
 impl UserDefaults for HostUserDefaults {
-    fn lock(&self, config_home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+    fn lock(
+        &self,
+        config_home: &Path,
+        cache_home: &Path,
+    ) -> Result<Box<dyn LockedDefaults>, DefaultError> {
         let path = config_home.join(USER_CONFIG_DIR);
-        create_private(&path).map_err(|error| DefaultError::Io(path.clone(), error))?;
+        create_private(&path, None).map_err(|error| DefaultError::Io(path.clone(), error))?;
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
             .open(&path)
             .map_err(|error| DefaultError::Io(path.clone(), error))?;
-        let lock = self.take_lock(&dir, &path.join(LOCK))?;
+        let identity = dir
+            .metadata()
+            .map_err(|error| DefaultError::Io(path.clone(), error))?;
+        // Cache write access is not required to edit defaults. Only setup may fall
+        // back to the common directory guard; never bypass a failed lock attempt.
+        let open = || Self::open_sentinel(cache_home, (identity.dev(), identity.ino()));
+        // A concurrent cache cleanup can remove a parent between mkdir and open.
+        let sentinel = match open() {
+            Err(DefaultError::Io(_, error)) if error.kind() == io::ErrorKind::NotFound => open(),
+            result => result,
+        };
+        let lock = match sentinel {
+            Err(DefaultError::Io(_, error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                None
+            }
+            result => result?,
+        };
+        let started = Instant::now();
+        if let Some((file, sentinel)) = &lock {
+            self.take_lock(file, sentinel, started)?;
+        }
+        // Different cache homes (or a recreated cache) need a common inode too.
+        self.take_lock(&dir, &path, started)?;
         sweep(&dir).map_err(|error| DefaultError::Io(path.clone(), error))?;
         Ok(Box::new(Holder {
             config_home: config_home.to_owned(),
             dir,
-            _lock: lock,
+            _lock: lock.map(|(file, _)| file),
             commit: Rc::clone(&self.commit),
         }))
     }
 }
 
 impl HostUserDefaults {
-    /// Takes the exclusive lock, polling until `lock_wait` has passed.
-    fn take_lock(&self, dir: &File, path: &Path) -> Result<File, DefaultError> {
-        let io_error = |error| DefaultError::Io(path.to_owned(), error);
-        let file = open_at(dir, &name(LOCK), libc::O_RDWR | libc::O_CREAT)
-            .map_err(|error| refused(path, error))?;
-        if !file.metadata().map_err(io_error)?.is_file() {
-            return Err(DefaultError::UnsafePath(path.to_owned()));
+    fn open_sentinel(
+        cache_home: &Path,
+        config: (u64, u64),
+    ) -> Result<Option<(File, PathBuf)>, DefaultError> {
+        let cache = cache_home.join("winter");
+        let cache_error = |error| DefaultError::Io(cache.clone(), error);
+        if !create_private(&cache, Some(config)).map_err(cache_error)?
+            || within_config(&cache, config).map_err(cache_error)?
+        {
+            return Ok(None);
         }
-        let started = Instant::now();
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(&cache)
+            .map_err(cache_error)?;
+        let identity = root.metadata().map_err(cache_error)?;
+        // Recheck the opened directory in case the cache path changed during creation.
+        if (identity.dev(), identity.ino()) == config {
+            return Ok(None);
+        }
+        let key = format!("defaults-{}-{}.lock", config.0, config.1);
+        let sentinel = cache.join(&key);
+        let lock = open_at(&root, &name(&key), libc::O_RDWR | libc::O_CREAT)
+            .map_err(|error| refused(&sentinel, error))?;
+        if !lock
+            .metadata()
+            .map_err(|error| DefaultError::Io(sentinel.clone(), error))?
+            .is_file()
+        {
+            return Err(DefaultError::UnsafePath(sentinel));
+        }
+        Ok(Some((lock, sentinel)))
+    }
+
+    /// Takes the exclusive lock, polling until `lock_wait` has passed.
+    fn take_lock(&self, file: &File, path: &Path, started: Instant) -> Result<(), DefaultError> {
+        let io_error = |error| DefaultError::Io(path.to_owned(), error);
         loop {
             // SAFETY: flock takes no pointers, and `file` is open.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(file);
+                return Ok(());
             }
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
@@ -131,7 +190,7 @@ impl HostUserDefaults {
 struct Holder {
     config_home: PathBuf,
     dir: File,
-    _lock: File,
+    _lock: Option<File>,
     commit: Rc<dyn Commit>,
 }
 
@@ -468,30 +527,50 @@ fn skip_trivia(text: &str, from: usize) -> usize {
     }
 }
 
-/// Creates `dir` and its missing ancestors with mode `0o700`, flushing the parent of each.
-fn create_private(dir: &Path) -> io::Result<()> {
+/// Resolve an existing directory, including symlinks, before checking its ancestors.
+fn within_config(cache: &Path, config: (u64, u64)) -> io::Result<bool> {
+    for ancestor in cache.canonicalize()?.ancestors() {
+        let identity = ancestor.metadata()?;
+        if (identity.dev(), identity.ino()) == config {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Create missing directories with mode `0o700`, flushing each parent. Return false
+/// before a cache mkdir would write inside the protected configuration tree.
+fn create_private(dir: &Path, protected: Option<(u64, u64)>) -> io::Result<bool> {
+    let mut missing = Vec::new();
+    for path in dir.ancestors() {
+        if path.try_exists()? {
+            break;
+        }
+        missing.push(path);
+    }
     let mut builder = DirBuilder::new();
     builder.mode(0o700);
-    match builder.create(dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let Some(parent) = dir.parent() else {
-                return Err(error);
-            };
-            create_private(parent)?;
-            match builder.create(dir) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-                Err(error) => return Err(error),
-            }
+    for path in missing.into_iter().rev() {
+        // Creating a prefix can make a later `..` or symlink traversable. Check
+        // the actual parent of each write rather than predicting the final path.
+        if path.try_exists()? {
+            continue;
         }
-        Err(error) => return Err(error),
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        if let Some(config) = protected
+            && within_config(parent, config)?
+        {
+            return Ok(false);
+        }
+        match builder.create(path) {
+            Ok(()) => fs::File::open(parent)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
-    match dir.parent() {
-        Some(parent) => fs::File::open(parent)?.sync_all(),
-        None => Ok(()),
-    }
+    Ok(true)
 }
 
 /// Opens `name` inside `dir`, never through a symlink and never blocking on a fifo. A file it
@@ -892,7 +971,7 @@ mod tests {
         expected: Option<&str>,
     ) -> Result<Publication, DefaultError> {
         HostUserDefaults::with_commit(Limits::DEFAULT, Rc::new(probe))
-            .lock(home)?
+            .lock(home, &home.join("cache"))?
             .store(
                 Role::Hub,
                 expected.map(version).as_ref(),
@@ -925,7 +1004,7 @@ mod tests {
             let error = store(home.path(), probe, Some("1.0.0")).unwrap_err();
             assert!(matches!(error, DefaultError::Io(..)), "{error:?}");
             assert_eq!(config(home.path()), ORIGINAL);
-            assert_eq!(listing(home.path()), [USER_CONFIG_FILE, LOCK]);
+            assert_eq!(listing(home.path()), [USER_CONFIG_FILE]);
         }
     }
 
@@ -959,7 +1038,7 @@ mod tests {
             let error = store(home.path(), probe, expected).unwrap_err();
             assert!(matches!(error, DefaultError::Stale), "{error:?}");
             assert_eq!(config(home.path()), "external = 1\n");
-            assert_eq!(listing(home.path()), [USER_CONFIG_FILE, LOCK]);
+            assert_eq!(listing(home.path()), [USER_CONFIG_FILE]);
         }
     }
 
@@ -1119,11 +1198,15 @@ mod tests {
             assert_eq!(config(home.path()), expected);
             assert_eq!(temporary.exists(), boundary == "before");
             let defaults = HostUserDefaults::new(Limits::DEFAULT);
-            let holder = defaults.lock(home.path()).unwrap();
+            let holder = defaults
+                .lock(home.path(), &home.path().join("cache"))
+                .unwrap();
             assert_eq!(holder.read().unwrap().unwrap(), expected.as_bytes());
             assert!(!temporary.exists());
             drop(holder);
-            let holder = defaults.lock(home.path()).unwrap();
+            let holder = defaults
+                .lock(home.path(), &home.path().join("cache"))
+                .unwrap();
             assert_eq!(holder.read().unwrap().unwrap(), expected.as_bytes());
         }
     }
@@ -1145,15 +1228,10 @@ mod tests {
         fs::create_dir(dir.join(".config.toml.tmp-7")).unwrap();
         symlink("config.toml", dir.join(".config.toml.tmp-8")).unwrap();
         HostUserDefaults::new(Limits::DEFAULT)
-            .lock(home.path())
+            .lock(home.path(), &home.path().join("cache"))
             .unwrap();
         let mut expected: Vec<&str> = kept.to_vec();
-        expected.extend([
-            ".config.toml.tmp-7",
-            ".config.toml.tmp-8",
-            USER_CONFIG_FILE,
-            LOCK,
-        ]);
+        expected.extend([".config.toml.tmp-7", ".config.toml.tmp-8", USER_CONFIG_FILE]);
         expected.sort_unstable();
         assert_eq!(listing(home.path()), expected);
     }
@@ -1171,7 +1249,7 @@ mod tests {
             .join(temporary.borrow().as_deref().unwrap());
         fs::write(&path, "left by a crash").unwrap();
         HostUserDefaults::new(Limits::DEFAULT)
-            .lock(home.path())
+            .lock(home.path(), &home.path().join("cache"))
             .unwrap();
         assert!(!path.exists());
     }

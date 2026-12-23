@@ -1370,11 +1370,7 @@ mod tests {
         }
         assert!(head.starts_with(b"HTTP/1.1 200"));
         assert!(head.windows(17).any(|w| w == b"Content-Length: 4"));
-        let err = socket.read(&mut byte).unwrap_err();
-        assert!(matches!(
-            err.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ));
+        assert_socket_timeout(&socket);
         assert_recorded(&source, path, 1);
     }
     #[test]
@@ -1420,6 +1416,62 @@ mod tests {
         }
         assert_eq!(source.count("/hop6"), 0);
     }
+
+    #[track_caller]
+    fn assert_socket_timeout(mut socket: &TcpStream) {
+        let timeout = socket.read_timeout().unwrap().unwrap();
+        let start = Instant::now();
+        assert_read_timeout(&mut socket, |socket| {
+            // A fresh full timeout after each signal can outlast the fixture.
+            // Even at the deadline require a real timeout, not Interrupted.
+            let remaining = timeout
+                .saturating_sub(start.elapsed())
+                .max(Duration::from_millis(1));
+            socket.set_read_timeout(Some(remaining)).unwrap();
+        });
+        socket.set_read_timeout(Some(timeout)).unwrap();
+    }
+
+    #[track_caller]
+    fn assert_read_timeout<R: Read>(reader: &mut R, retry: impl Fn(&mut R)) {
+        let err = loop {
+            let error = reader.read(&mut [0]).unwrap_err();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                break error;
+            }
+            retry(reader);
+        };
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "expected a read timeout, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn timeout_check_retries_interrupted_read() {
+        struct InterruptedOnce {
+            reads: usize,
+        }
+
+        impl Read for InterruptedOnce {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                match self.reads {
+                    1 => Err(std::io::ErrorKind::Interrupted.into()),
+                    2 => Err(std::io::ErrorKind::TimedOut.into()),
+                    _ => panic!("read again after timeout"),
+                }
+            }
+        }
+
+        let mut reader = InterruptedOnce { reads: 0 };
+        assert_read_timeout(&mut reader, |reader| assert_eq!(reader.reads, 1));
+        assert_eq!(reader.reads, 2);
+    }
+
     #[test]
     fn long_stall_and_hold_honor_configured_lifetimes() {
         let source = FixtureReleaseSource::new().unwrap();
@@ -1443,14 +1495,7 @@ mod tests {
             head.push(byte[0]);
         }
         assert!(head.starts_with(b"HTTP/1.1 200"));
-        let err = socket.read(&mut byte).unwrap_err();
-        assert!(
-            matches!(
-                err.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ),
-            "unexpected stall read error: {err:?}"
-        );
+        assert_socket_timeout(&socket);
         let hold = Hold::new(Duration::from_secs(4));
         source.set_responses(
             path,
@@ -1469,14 +1514,7 @@ mod tests {
         )
         .unwrap();
         assert!(hold.wait_for_arrival(Duration::from_secs(1)));
-        let err = held.read(&mut byte).unwrap_err();
-        assert!(
-            matches!(
-                err.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ),
-            "unexpected hold read error: {err:?}"
-        );
+        assert_socket_timeout(&held);
         hold.release();
         let mut response = Vec::new();
         held.read_to_end(&mut response).unwrap();

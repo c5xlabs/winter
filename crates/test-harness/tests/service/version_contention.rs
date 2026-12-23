@@ -17,6 +17,12 @@ const FLEET: &str = "c5xlabs/winter-fleet";
 const WORKSPACE: &str = "c5xlabs/winter-workspace";
 const WAIT: Duration = Duration::from_secs(20);
 
+fn defaults_lock(launcher: &Launcher) -> std::path::PathBuf {
+    let dir = launcher.path("config/winter");
+    fs::create_dir_all(&dir).unwrap();
+    winter_test_harness::lock_holder::defaults_lock(&dir, &launcher.path("cache"))
+}
+
 fn archive(version: &str) -> String {
     asset(FLEET, "hub", version)
 }
@@ -396,7 +402,7 @@ fn default_commit_protects_an_entry_from_competing_retirement() {
         "hub 2.0.0 fetched\n",
         "",
     );
-    let config_lock = launcher.path("config/winter/config.toml.lock");
+    let config_lock = defaults_lock(&launcher);
     fs::create_dir_all(config_lock.parent().unwrap()).unwrap();
     let gate = launcher.path("tmp/default-release");
     let holder = lock_holder::hold_lock(&launcher.fixture, &config_lock, &gate);
@@ -553,7 +559,7 @@ fn all_role_update_keeps_its_initial_view_when_later_roles_change() {
 fn retirement_holds_entry_until_install_latest_can_publish() {
     let launcher = Launcher::new();
     launcher.publish(FLEET, "hub", &["2.0.0"], "hub");
-    let config_lock = launcher.path("config/winter/config.toml.lock");
+    let config_lock = defaults_lock(&launcher);
     fs::create_dir_all(config_lock.parent().unwrap()).unwrap();
     let gate = launcher.path("tmp/release-config");
     let holder = lock_holder::hold_lock(&launcher.fixture, &config_lock, &gate);
@@ -613,7 +619,7 @@ fn retirement_removes_the_entry_published_by_a_held_latest_install() {
     ));
     wait_locked(&launcher, &lock);
     assert!(!entry.exists());
-    let config_lock = launcher.path("config/winter/config.toml.lock");
+    let config_lock = defaults_lock(&launcher);
     fs::create_dir_all(config_lock.parent().unwrap()).unwrap();
     let gate = launcher.path("tmp/retirement-release");
     let holder = lock_holder::hold_lock(&launcher.fixture, &config_lock, &gate);

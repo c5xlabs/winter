@@ -183,7 +183,7 @@ impl VersionCache for Untouched {
 }
 
 impl UserDefaults for Untouched {
-    fn lock(&self, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+    fn lock(&self, _: &Path, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
         panic!("a check locks nothing")
     }
 }
@@ -298,13 +298,7 @@ fn a_changed_baseline_fails_the_up_to_date_path() {
         )
     );
     assert_eq!(fs::read_to_string(&tree.user).unwrap(), newer);
-    assert!(
-        !tree
-            .env
-            .config_home
-            .join("winter/config.toml.lock")
-            .exists()
-    );
+    assert!(!tree.env.cache_home.join("winter").exists());
 }
 
 #[test]
@@ -365,12 +359,12 @@ fn a_role_without_a_stable_or_verified_release_keeps_its_default_and_stops_no_ot
 struct BusyOnce(HostUserDefaults, Cell<usize>, usize);
 
 impl UserDefaults for BusyOnce {
-    fn lock(&self, home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+    fn lock(&self, home: &Path, cache: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
         self.1.set(self.1.get() + 1);
         if self.1.get() == self.2 {
-            return Err(DefaultError::Busy(home.join("winter/config.toml.lock")));
+            return Err(DefaultError::Busy(home.join("winter")));
         }
-        self.0.lock(home)
+        self.0.lock(home, cache)
     }
 }
 

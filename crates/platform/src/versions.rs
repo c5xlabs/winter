@@ -1409,7 +1409,7 @@ pub fn uninstall(
             target: env.target,
         };
         let mut removal = retirement.begin(&env.cache_home, &release)?;
-        let locked = defaults.lock(&env.config_home)?;
+        let locked = defaults.lock(&env.config_home, &env.cache_home)?;
         let content = locked.read()?;
         let fresh = ViewFiles::with_user_file(files, &env.config_home, content).role(role, env);
         let effective = fresh.effective.map_err(DefaultError::Invalid)?;
@@ -1476,7 +1476,11 @@ fn judge_retirement(
 }
 
 pub trait UserDefaults {
-    fn lock(&self, config_home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError>;
+    fn lock(
+        &self,
+        config_home: &Path,
+        cache_home: &Path,
+    ) -> Result<Box<dyn LockedDefaults>, DefaultError>;
 }
 
 pub trait LockedDefaults {
@@ -1626,7 +1630,7 @@ fn commit(
     let candidate = edit.change.candidate().map(release);
     let entry = candidate.as_ref().map(&mut *hold).transpose()?;
     // Declared after `entry`, so every early return unlocks before it lets the entry go.
-    let mut locked = defaults.lock(&env.config_home)?;
+    let mut locked = defaults.lock(&env.config_home, &env.cache_home)?;
     let content = locked.read()?;
     let fresh = ViewFiles::with_user_file(files, &env.config_home, content).role(edit.role, env);
     let held = entry.as_deref().map(HeldEntry::release);
@@ -1967,7 +1971,7 @@ mod tests {
     /// The ports a check never reaches.
     struct Unreached;
     impl UserDefaults for Unreached {
-        fn lock(&self, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+        fn lock(&self, _: &Path, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
             panic!("a check locks nothing")
         }
     }

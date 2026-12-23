@@ -44,12 +44,15 @@ directory tree. `winter install <role>` installs the selected version, or the la
 none, and `winter install <role> latest` installs the latest stable release without changing a selection. `winter
 --help` lists every command.
 
-| Variable                  | Effect                                                                       |
-| ------------------------- | ---------------------------------------------------------------------------- |
-| `XDG_CONFIG_HOME`         | Holds your default selection in `winter/config.toml`; `~/.config` when unset |
-| `XDG_CACHE_HOME`          | Holds installed releases in `winter/versions`; `~/.cache` when unset         |
-| `GITHUB_TOKEN`            | Authenticates release lookups, raising GitHub's rate limit                   |
-| `HTTPS_PROXY`, `NO_PROXY` | The proxy for release downloads, and the hosts that bypass it                |
+| Variable                  | Effect                                                                                              |
+| ------------------------- | --------------------------------------------------------------------------------------------------- |
+| `XDG_CONFIG_HOME`         | Holds your default selection in `winter/config.toml`; `~/.config` when unset                        |
+| `XDG_CACHE_HOME`          | Holds releases in `winter/versions` and normally defaults locks in `winter/`; `~/.cache` when unset |
+| `GITHUB_TOKEN`            | Authenticates release lookups, raising GitHub's rate limit                                          |
+| `HTTPS_PROXY`, `NO_PROXY` | The proxy for release downloads, and the hosts that bypass it                                       |
+
+The defaults lock coordinates edits between launchers on one host that use the same view of the configuration directory.
+Network-shared directories and overlapping mount views are not covered.
 
 ## 💭 Why the name, Winter?
 

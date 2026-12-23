@@ -27,21 +27,21 @@ Every declared edge counts, whatever its kind, `optional` flag, rename or target
   `ensure_ready`, the one flow that fetches a release only when its entry is absent and then holds it, and
   `install_resolved`, which observes one role's effective selection, resolves an install that names no exact version and
   hands the release to `run_install`, and `commit_default`, which saves or removes a user default, locking in the order
-  entry `SH` → `config.toml.lock` `EX`. It owns `prepare_launch`, which modern dispatch takes: it holds the selected
-  release through `ensure_ready`, fetching only that exact release, or, online with no selection at all, names the
-  latest stable release and saves it through `commit_default` before building the handoff from the held entry.
-  `prepare_dispatch`, which `which` takes, holds the selected release through `CacheView` alone, so it can fetch
-  nothing. It owns `list_local`, which reads every role through one `ViewFiles` and inspects each version once, and
-  `list_available`, which reads the catalog and the cache only, and `use_default`, which observes both selections of one
-  role, resolves `latest` through the catalog alone and hands the observed default to `commit_default`, and `current`,
-  which resolves only the effective selection of every role through one `ViewFiles` and inspects only the selected
-  entries. `update_defaults` observes every requested role through one `ViewFiles` before its first discovery and
-  compares each initial default with the latest stable release. Under `check` it stops there; otherwise it hands the
-  default to `commit_default` with a strictly newer release, or rereads it before reporting the role up to date. The
-  catalog's host adapter is `install/github/catalog.rs` on `GitHubReleases`. The user defaults port has one host
-  adapter: the private child `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the lock, the
-  reread, the key edit and the publishing rename, and a private commit seam for the file sync, the rename and the parent
-  sync. `selection.rs` judges what it reads and writes.
+  entry `SH` → cache sentinel `EX` → configuration directory `EX`. It owns `prepare_launch`, which modern dispatch
+  takes: it holds the selected release through `ensure_ready`, fetching only that exact release, or, online with no
+  selection at all, names the latest stable release and saves it through `commit_default` before building the handoff
+  from the held entry. `prepare_dispatch`, which `which` takes, holds the selected release through `CacheView` alone, so
+  it can fetch nothing. It owns `list_local`, which reads every role through one `ViewFiles` and inspects each version
+  once, and `list_available`, which reads the catalog and the cache only, and `use_default`, which observes both
+  selections of one role, resolves `latest` through the catalog alone and hands the observed default to
+  `commit_default`, and `current`, which resolves only the effective selection of every role through one `ViewFiles` and
+  inspects only the selected entries. `update_defaults` observes every requested role through one `ViewFiles` before its
+  first discovery and compares each initial default with the latest stable release. Under `check` it stops there;
+  otherwise it hands the default to `commit_default` with a strictly newer release, or rereads it before reporting the
+  role up to date. The catalog's host adapter is `install/github/catalog.rs` on `GitHubReleases`. The user defaults port
+  has one host adapter: the private child `versions/defaults.rs::HostUserDefaults` owns the `winter/` directory, the
+  lock, the reread, the key edit and the publishing rename, and a private commit seam for the file sync, the rename and
+  the parent sync. `selection.rs` judges what it reads and writes.
 - `install.rs` holds the install contract, `InstallTarget` among it, and `run_install`, which installs one exact release
   or walks the selected roles through one `ViewFiles` and resolves no version. It performs no effect itself: the version
   cache and the release source arrive as ports. Its one private child, `install/cache.rs`, is `HostVersionCache`, the
@@ -154,16 +154,16 @@ snapshot.
   client. `use` writes only the requested role's key of the user configuration, through `Host.defaults`, and, for a set
   version that is absent and online, its cache entry through `Host.cache`, within the Install boundary; its client is
   built without a fork, so a repository override changes nothing. It never writes a pin or `.winterrc`, removes no
-  entry, and a clear reaches neither the cache nor a release client. `update` writes, for each role with a strictly
-  newer stable release, the same key and cache entry as an online `use` set, through the same ports and a client built
-  without a fork; an up-to-date role takes no lock and writes nothing, and `update --check` reads selections and the
-  catalog only. `run` reads no selection: it inspects and holds through `Host.view`, installs an absent release only
-  through `Host.cache` from the official source, within the Install boundary, and then replaces the process as a modern
-  dispatch does. It saves no default and renders no install row.
+  entry, and a clear uses the defaults guard but accesses neither release entries nor a release client. `update` writes,
+  for each role with a strictly newer stable release, the same key and cache entry as an online `use` set, through the
+  same ports and a client built without a fork; an up-to-date role takes no lock and writes nothing, and `update
+  --check` reads selections and the catalog only. `run` reads no selection: it inspects and holds through `Host.view`,
+  installs an absent release only through `Host.cache` from the official source, within the Install boundary, and then
+  replaces the process as a modern dispatch does. It saves no default and renders no install row.
 - **Uninstall.** It reads both the effective selection and user default under the defaults lock and refuses a protected
-  version even when absent. It may create persistent cache and configuration lock files and their parents, sweep
-  matching abandoned removal staging, and detach and clean only the requested target entry. Taking the defaults lock
-  also sweeps abandoned regular `.config.toml.tmp-<pid>` files, even if the version is protected. It never edits
+  version even when absent. It may create persistent locks in the cache and missing cache and configuration directories,
+  sweep matching abandoned removal staging, and detach and clean only the requested target entry. Taking the defaults
+  lock also sweeps abandoned regular `.config.toml.tmp-<pid>` files, even if the version is protected. It never edits
   selections, installs, runs a component or contacts a release source.
 - **Modern.** `resolve` and `prepare` hold only a `ConfigFiles`, whose one method reads, and `prepare` is given the held
   entry's own. Offline, `prepare_launch` reaches no release client and writes nothing: a missing selected release is
@@ -192,10 +192,19 @@ snapshot.
   through cleanup; a post-rename sync failure is a committed warning, not a rejected removal. Install also sweeps
   matching abandoned removal staging under the target lock, without following links outside the staging tree. The
   adapter never runs a component.
-- **User defaults.** `HostUserDefaults` alone writes a user default, and only at and below the `winter/` directory of
-  the config home it is given. It creates that directory and, when absent, the config home and every missing directory
-  above it. Inside it, `config.toml.lock` stays and is never truncated, a `.config.toml.tmp-<pid>` file is written only
-  by a lock holder and removed by the next one, and `config.toml` changes only by one rename.
+- **User defaults.** `HostUserDefaults` creates `winter/` under the configuration home, including the home itself and
+  any missing ancestors above it. Normally it also creates the cache directory and locks
+  `winter/defaults-<device>-<inode>.lock` in the cache, keyed by the opened configuration directory so aliases share a
+  sentinel. It checks the resolved parent before each cache directory creation and the resolved cache directory before
+  opening the sentinel, since creating a missing component can make a later `..` traversable. If a cache write would
+  land in the configuration tree, it stops cache setup and uses the configuration directory itself as the sentinel.
+  Permission denial or a read-only filesystem during sentinel setup also leaves the directory as the sole guard. Unsafe
+  paths and lock acquisition failures still fail the edit. Every writer locks the configuration directory so edits on
+  one host serialize even with different or recreated caches. Coordination covers launchers on one host using the same
+  view of the configuration directory; network-shared directories and overlapping mount views are not covered. Both
+  locks share one wait budget and cover the sweep, reread and publication. The adapter ignores old `config.toml.lock`
+  files. Only a lock holder writes `.config.toml.tmp-<pid>` beside `config.toml`, where the next holder can sweep it.
+  `config.toml` changes only by one rename.
 
 No route writes a `.winterrc` or a pin, only `use`, `update` and a first modern dispatch write a user default, and no
 legacy route writes a cached release. The one file the launcher creates that selection also reads is `init`'s empty

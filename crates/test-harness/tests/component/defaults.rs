@@ -40,8 +40,17 @@ impl Tree {
         self.dir().join("config.toml")
     }
 
+    fn cache(&self) -> PathBuf {
+        self.root.path().join("cache")
+    }
+
     fn lock_file(&self) -> PathBuf {
-        self.dir().join("config.toml.lock")
+        winter_test_harness::lock_holder::defaults_lock(&self.dir(), &self.cache())
+    }
+
+    fn prepare_lock(&self) {
+        fs::create_dir_all(self.dir()).unwrap();
+        fs::create_dir_all(self.cache().join("winter")).unwrap();
     }
 
     fn write(&self, content: &str) {
@@ -50,7 +59,7 @@ impl Tree {
     }
 
     fn lock(&self) -> Result<Box<dyn LockedDefaults>, DefaultError> {
-        HostUserDefaults::new(Limits::DEFAULT).lock(&self.home())
+        HostUserDefaults::new(Limits::DEFAULT).lock(&self.home(), &self.cache())
     }
 }
 
@@ -91,12 +100,122 @@ fn a_set_creates_private_files_and_a_missing_config_root() {
         holder.read().unwrap().unwrap(),
         b"[versions]\nhub = \"1.0.0\"\n"
     );
-    for dir in [tree.home(), tree.dir()] {
+    assert_eq!(fs::read_dir(tree.dir()).unwrap().count(), 1);
+    for dir in [
+        tree.home(),
+        tree.dir(),
+        tree.cache(),
+        tree.cache().join("winter"),
+    ] {
         assert_eq!(mode(&dir) & !0o700, 0, "{}", dir.display());
     }
     for file in [tree.config(), tree.lock_file()] {
         assert_eq!(mode(&file) & !0o600, 0, "{}", file.display());
     }
+}
+
+#[test]
+fn coincident_cache_and_config_directories_need_no_separate_lock_file() {
+    let _gate = locking();
+    let tree = Tree::new();
+    let defaults = HostUserDefaults::new(Limits {
+        lock_wait: Duration::ZERO,
+        ..Limits::DEFAULT
+    });
+    let mut holder = defaults.lock(&tree.home(), &tree.home()).unwrap();
+    store(holder.as_mut(), None, Some("1.0.0")).unwrap();
+    assert!(matches!(
+        defaults.lock(&tree.home(), &tree.cache()),
+        Err(DefaultError::Busy(_))
+    ));
+    drop(holder);
+
+    let alias = tree.root.path().join("alias");
+    fs::create_dir(&alias).unwrap();
+    symlink(tree.dir(), alias.join("winter")).unwrap();
+    let mut holder = defaults.lock(&tree.home(), &alias).unwrap();
+    store(holder.as_mut(), Some("1.0.0"), None).unwrap();
+    assert!(tree.config().is_file());
+    assert_eq!(fs::read_dir(tree.dir()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_missing_cache_component_before_parent_traversal_cannot_hide_config_writes() {
+    let _gate = locking();
+    let tree = Tree::new();
+    tree.write("[versions]\nhub = \"1.0.0\"\n");
+    let alias = tree.root.path().join("alias");
+    symlink(tree.dir(), &alias).unwrap();
+    let defaults = HostUserDefaults::new(Limits::DEFAULT);
+    for path in [
+        "missing/../config/winter",
+        "another/../alias/sub/cache",
+        "third/../config/winter/stray/../../outside",
+    ] {
+        let cache = tree.root.path().join(path);
+        let mut holder = defaults.lock(&tree.home(), &cache).unwrap();
+        store(holder.as_mut(), Some("1.0.0"), None).unwrap();
+        assert_eq!(fs::read_dir(tree.dir()).unwrap().count(), 1, "{path}");
+        store(holder.as_mut(), None, Some("1.0.0")).unwrap();
+    }
+}
+
+#[test]
+fn a_nested_cache_never_adds_directories_or_locks_to_the_config_tree() {
+    let _gate = locking();
+    let tree = Tree::new();
+    let defaults = HostUserDefaults::new(Limits::DEFAULT);
+    let nested = tree.dir().join("cache");
+    store(
+        defaults.lock(&tree.home(), &nested).unwrap().as_mut(),
+        None,
+        Some("1.0.0"),
+    )
+    .unwrap();
+    assert!(!nested.exists());
+    assert_eq!(fs::read_dir(tree.dir()).unwrap().count(), 1);
+
+    let existing = nested.join("winter");
+    fs::create_dir_all(&existing).unwrap();
+    let alias = tree.root.path().join("alias");
+    symlink(&nested, &alias).unwrap();
+    store(
+        defaults.lock(&tree.home(), &alias).unwrap().as_mut(),
+        Some("1.0.0"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read_dir(existing).unwrap().count(), 0);
+}
+
+#[test]
+fn aliases_contend_across_cold_caches_and_edits_survive_cache_removal() {
+    let _gate = locking();
+    let tree = Tree::new();
+    let mut holder = tree.lock().unwrap();
+    let alias = tree.root.path().join("alias");
+    symlink(tree.home(), &alias).unwrap();
+    let other = tree.root.path().join("other-cache");
+    let quick = HostUserDefaults::new(Limits {
+        lock_wait: Duration::ZERO,
+        ..Limits::DEFAULT
+    });
+    for cache in [&tree.cache(), &other] {
+        assert!(matches!(
+            quick.lock(&alias, cache),
+            Err(DefaultError::Busy(_))
+        ));
+    }
+    store(holder.as_mut(), None, Some("1.0.0")).unwrap();
+    drop(holder);
+    fs::remove_dir_all(tree.cache()).unwrap();
+    let legacy = tree.dir().join("config.toml.lock");
+    fs::write(&legacy, "legacy").unwrap();
+    let old_lock = fs::File::open(&legacy).unwrap();
+    old_lock.try_lock().unwrap();
+    store(tree.lock().unwrap().as_mut(), Some("1.0.0"), Some("2.0.0")).unwrap();
+    assert!(tree.lock_file().is_file());
+    assert_eq!(fs::read_to_string(legacy).unwrap(), "legacy");
 }
 
 #[test]
@@ -220,12 +339,13 @@ fn a_config_that_is_not_a_singly_linked_regular_file_is_refused() {
 fn a_lock_file_that_is_not_a_regular_file_is_refused() {
     let _gate = locking();
     let symbolic = Tree::new();
-    fs::create_dir_all(symbolic.dir()).unwrap();
+    symbolic.prepare_lock();
     symlink("elsewhere", symbolic.lock_file()).unwrap();
     let directory = Tree::new();
+    directory.prepare_lock();
     fs::create_dir_all(directory.lock_file()).unwrap();
     let fifo = Tree::new();
-    fs::create_dir_all(fifo.dir()).unwrap();
+    fifo.prepare_lock();
     mkfifo(&fifo.lock_file());
     for tree in [symbolic, directory, fifo] {
         let error = tree.lock().map(drop).unwrap_err();
@@ -253,7 +373,7 @@ fn a_symlinked_config_directory_is_written_through() {
 fn a_held_lock_is_busy_until_released_and_persists_across_publications() {
     let _gate = spawning();
     let tree = Tree::new();
-    fs::create_dir_all(tree.dir()).unwrap();
+    tree.prepare_lock();
     fs::write(tree.lock_file(), "kept").unwrap();
     let lock = inode(&tree.lock_file());
     let runtime = RuntimeFixture::new().unwrap();
@@ -268,7 +388,7 @@ fn a_held_lock_is_busy_until_released_and_persists_across_publications() {
         ..Limits::DEFAULT
     };
     let error = HostUserDefaults::new(quick)
-        .lock(&tree.home())
+        .lock(&tree.home(), &tree.cache())
         .map(drop)
         .unwrap_err();
     assert!(

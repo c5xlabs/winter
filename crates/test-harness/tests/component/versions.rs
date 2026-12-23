@@ -108,7 +108,7 @@ impl Drop for DefaultGuard {
     }
 }
 impl UserDefaults for Defaults {
-    fn lock(&self, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+    fn lock(&self, _: &Path, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
         Ok(Box::new(DefaultGuard(
             self.0.clone(),
             self.1.clone(),
@@ -182,7 +182,7 @@ fn facade_guards_and_publication() {
     let bytes = Rc::new(RefCell::new(Some(b"first".to_vec())));
     let unsafe_target = Rc::new(Cell::new(false));
     let mut locked = Defaults(drops.clone(), bytes.clone(), unsafe_target.clone())
-        .lock(Path::new("/"))
+        .lock(Path::new("/"), Path::new("/cache"))
         .unwrap();
     assert_eq!(locked.read().unwrap(), Some(b"first".to_vec()));
     *bytes.borrow_mut() = Some(b"second".to_vec());
@@ -724,7 +724,7 @@ impl VersionCache for World {
 }
 
 impl UserDefaults for World {
-    fn lock(&self, config_home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+    fn lock(&self, config_home: &Path, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
         assert_eq!(config_home, Path::new("/xdg/config"));
         note(&self.log, "lock");
         if self.lock_busy {
@@ -1427,7 +1427,7 @@ impl Drop for RetirementDefaults {
 }
 
 impl UserDefaults for RetirementWorld {
-    fn lock(&self, home: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
+    fn lock(&self, home: &Path, _: &Path) -> Result<Box<dyn LockedDefaults>, DefaultError> {
         assert_eq!(home, Path::new("/xdg/config"));
         note(&self.log, "lock");
         if self.lock_fails {
