@@ -332,7 +332,8 @@ fn command(identity: &CliIdentity) -> Command {
         .action(ArgAction::SetTrue)
         .help("Use installed versions only; give it before the command [env: WINTER_OFFLINE]");
     // Written out rather than rendered: clap marks a counted flag `--verbose...`.
-    let options = [("-v, --verbose", &verbose), ("    --offline", &offline)]
+    // Its own option first, then the common one.
+    let options = [("    --offline", &offline), ("-v, --verbose", &verbose)]
         .map(|(flags, arg)| {
             let help = arg.get_help().expect("each option is documented");
             format!("  {flags}  {help}\n")
@@ -810,6 +811,20 @@ fn command_names(command: &Command) -> Vec<String> {
 
 /// Routes `winter context [TOPIC]`.
 fn context_route(command: &mut Command, rest: &[OsString]) -> Result<Route, UsageError> {
+    let asks_for_help = |token: &OsString| token == "--help" || token == "-h";
+    if let Some(option) = rest
+        .iter()
+        .find(|token| is_option(token) && !asks_for_help(token))
+    {
+        return Err(unknown_option(
+            command,
+            "context",
+            &option.to_string_lossy(),
+        ));
+    }
+    if rest.iter().any(asks_for_help) {
+        return Ok(Route::Foundation(Request::Control(Control::ContextHelp)));
+    }
     let guide = match rest {
         [] => Guide::Overview,
         [flag] if flag == "--help" || flag == "-h" => {
@@ -901,8 +916,12 @@ fn guide_text(guide: Guide) -> String {
              <ROLE> <VERSION>` of that tool installs from, into its own cache home | The official \
              repository |\n\
              | `PATH` | Finds `uv`, which prepares a legacy workspace's Python environment | \
-             Required for legacy commands |\n\n\
-             The launcher sets `WINTER_INVOKED_AS` for the tool it runs, and never reads it.\n"
+             Required for legacy commands |\n\
+             | `UV_PROJECT_ENVIRONMENT` | Where a legacy workspace's Python environment and its \
+             lock go, relative to the selected Python CLI's directory | `.venv` there |\n\n\
+             The launcher sets `WINTER_INVOKED_AS` for the tool it runs. For a legacy command it \
+             also sets `WINTER_INVOCATION_CWD`, `WINTER_LAUNCH_TIME`, `VIRTUAL_ENV` and `PATH`, \
+             and removes `PYTHONHOME`. It reads none of these.\n"
         ),
         Guide::ExitCodes => String::from(
             "# Exit codes\n\n\
@@ -912,20 +931,23 @@ fn guide_text(guide: Guide) -> String {
              | Code | Means |\n\
              | --- | --- |\n\
              | `0` | The command did what was asked, including printing help or a guide |\n\
-             | `1` | It failed or was refused, such as an install that could not finish or a \
-             version that is still selected |\n\
+             | `1` | A version command failed or was refused: an install that could not finish, \
+             a version that is still selected, a release it could not look up, or an invalid \
+             configuration or cached entry that `list`, `use`, `current` or another version \
+             command read; or a legacy workspace that is missing, invalid or busy |\n\
              | `2` | The command line is wrong: an unknown command, option or topic, a value \
              the command does not accept, a missing argument, an invalid `WINTER_OFFLINE`, or a \
              legacy command that the workspace has not turned on |\n\
-             | `126` | A command could not be carried out on this host, or the tool could not be \
-             started: an unreadable working directory, a `HOME` that is needed and not absolute, \
-             or a clock before 1970; an invalid configuration or component manifest; a release \
-             handoff this launcher does not support; a cached release that is unusable, busy or \
-             changed; a failed release lookup or download while starting a tool, or `run` \
-             installing one; a default that `run` or first use could not save; a legacy \
-             environment that could not be set up; or a process that could not be replaced |\n\
-             | `127` | No version of the tool is selected, the selected version is not cached \
-             and cannot be fetched, or the legacy Python executable is not found |\n\
+             | `126` | What the launcher needs from this host could not be read, for any command: \
+             the working directory, an absolute `HOME`, or a clock after 1970. Or a tool could not \
+             be started: an invalid configuration or component manifest, a release handoff this \
+             launcher does not support, a cached release that is unusable, busy or changed, a \
+             failed release lookup or download while starting it or for `run`, or a default that \
+             `run` or first use could not save. Or a legacy environment could not be set up, its \
+             configuration is invalid, or the process could not be replaced |\n\
+             | `127` | No version of the tool is selected, or the selected version is not in the \
+             cache and was not installed, as offline; or the legacy Python \
+             executable is not found |\n\
              | `128+N` | Preparing a legacy workspace was ended by signal `N` |\n\n\
              When preparing a legacy workspace fails with a code of its own, the launcher returns \
              that code.\n",
@@ -2200,8 +2222,8 @@ Help:
   context    Read built-in guides by topic
 
 Options:
-  -v, --verbose  Report what the launcher does on stderr; give it before the command
       --offline  Use installed versions only; give it before the command [env: WINTER_OFFLINE]
+  -v, --verbose  Report what the launcher does on stderr; give it before the command
   -h, --help     Print help
   -V, --version  Print version
 
@@ -2532,6 +2554,71 @@ Run 'winter <COMMAND> --help' for a command's details.
         }
     }
 
+    /// Every variable name the launcher's code spells out, outside its tests.
+    fn spelled_variables() -> Vec<String> {
+        let sources = [
+            include_str!("capture.rs"),
+            include_str!("cli.rs"),
+            include_str!("dispatch.rs"),
+            include_str!("exec_image.rs"),
+            include_str!("install.rs"),
+            include_str!("install/github.rs"),
+            include_str!("install/cache.rs"),
+            include_str!("legacy.rs"),
+            include_str!("legacy/uv.rs"),
+            include_str!("legacy/venv.rs"),
+            include_str!("process.rs"),
+            include_str!("selection.rs"),
+            include_str!("versions.rs"),
+            include_str!("versions/defaults.rs"),
+            include_str!("../../cli/src/main.rs"),
+        ];
+        let mut names = Vec::new();
+        for source in sources {
+            let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+            for piece in code.split('"').skip(1).step_by(2) {
+                let is_name = piece.len() > 2
+                    && piece.contains('_')
+                    && piece
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    || ["HOME", "PATH"].contains(&piece);
+                if is_name && !names.iter().any(|name| name == piece) {
+                    names.push(piece.to_owned());
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn the_variables_guide_names_every_variable_the_code_spells() {
+        // Set for a child and never read, or a compile-time input.
+        const NOT_READ: [&str; 6] = [
+            "WINTER_INVOKED_AS",
+            "WINTER_INVOCATION_CWD",
+            "WINTER_LAUNCH_TIME",
+            "PYTHONHOME",
+            "VIRTUAL_ENV",
+            "CARGO_PKG_VERSION",
+        ];
+        let text = guide_text(Guide::Variables);
+        let names = spelled_variables();
+        assert!(
+            names.iter().any(|name| name == "UV_PROJECT_ENVIRONMENT"),
+            "{names:?}"
+        );
+        for name in names {
+            if NOT_READ.contains(&name.as_str()) || name == "WINTER_TARGET" {
+                continue;
+            }
+            assert!(
+                text.contains(&format!("`{name}`")),
+                "the variables guide omits {name}"
+            );
+        }
+    }
+
     #[test]
     fn the_exit_codes_guide_covers_the_launcher_codes_and_the_tools() {
         let text = guide_text(Guide::ExitCodes);
@@ -2563,6 +2650,38 @@ Run 'winter <COMMAND> --help' for a command's details.
         assert_eq!(
             parse(argv(&["help", "-h"])).unwrap(),
             Request::Control(Control::HelpHelp)
+        );
+    }
+
+    #[test]
+    fn clap_wording_never_reaches_stderr() {
+        assert!(
+            usage_text(&["--offline=1", "install"])
+                .starts_with("error: '--offline' takes no value, but was given '1'\n")
+        );
+        assert!(usage_text(&["--", "wrkspace"]).contains("\ntip: did you mean 'workspace'?\n"));
+        let utf8 = usage_reply(
+            classify(
+                [
+                    OsString::from("winter"),
+                    "install".into(),
+                    OsString::from_vec(vec![0xff]),
+                ],
+                &ID,
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            String::from_utf8_lossy(&utf8.stderr)
+                .starts_with("error: an argument is not valid UTF-8\n")
+        );
+        assert_eq!(
+            parse(argv(&["context", "topics", "--help"])).unwrap(),
+            Request::Control(Control::ContextHelp)
+        );
+        assert!(
+            usage_text(&["context", "--hlep", "--help"])
+                .starts_with("error: unknown option '--hlep'\n")
         );
     }
 

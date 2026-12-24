@@ -178,7 +178,9 @@ pub(super) fn clap_failure(
         ErrorKind::UnknownArgument => (format!("unexpected argument '{arg}'"), Vec::new()),
         ErrorKind::InvalidSubcommand => {
             let name = context_text(err, ContextKind::InvalidSubcommand).unwrap_or_default();
-            (format!("unknown command '{name}'"), Vec::new())
+            let names = super::command_names(command);
+            let tips = close(&name, names.iter().map(String::as_str));
+            (format!("unknown command '{name}'"), tips)
         }
         ErrorKind::InvalidValue => {
             let value = context_text(err, ContextKind::InvalidValue).unwrap_or_default();
@@ -199,6 +201,14 @@ pub(super) fn clap_failure(
             let tips = close(&value, named_values(sub, &arg));
             (format!("invalid value '{value}' for '{arg}'{cause}"), tips)
         }
+        ErrorKind::TooManyValues => {
+            let value = context_text(err, ContextKind::InvalidValue).unwrap_or_default();
+            (
+                format!("'{arg}' takes no value, but was given '{value}'"),
+                Vec::new(),
+            )
+        }
+        ErrorKind::InvalidUtf8 => ("an argument is not valid UTF-8".to_owned(), Vec::new()),
         ErrorKind::MissingRequiredArgument => (format!("missing '{arg}'"), Vec::new()),
         ErrorKind::ArgumentConflict => {
             let prior = context_text(err, ContextKind::PriorArg).unwrap_or_default();
