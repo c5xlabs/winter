@@ -187,6 +187,16 @@ fn each_group_fetches_its_missing_selection_and_runs_the_original_invocation() {
 }
 
 #[test]
+fn help_hands_the_selected_tool_its_command_with_help_appended() {
+    let launcher = Launcher::new();
+    launcher.publish(FLEET, "hub", &["1.0.0"], "official");
+    launcher.write("cwd/.winterrc", "[versions]\nhub = \"1.0.0\"\n");
+    let result = launcher.run(Some(&[]), &["help", "hub", "chunk"]);
+    let stderr = exited(&result, 0, "official 1.0.0 chunk --help\n");
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
 fn offline_misses_and_unselected_calls_exit_127_with_distinct_hints() {
     for (role, repo) in ROLES {
         let launcher = Launcher::new();

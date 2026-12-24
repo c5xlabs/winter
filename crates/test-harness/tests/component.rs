@@ -70,7 +70,7 @@ fn reply(args: Vec<OsString>) -> Reply {
 #[test]
 fn facade_help_and_identity() {
     let bare = reply(argv(&[]));
-    for flag in ["-h", "--help"] {
+    for flag in ["-h", "--help", "help"] {
         assert_eq!(reply(argv(&[flag])), bare);
     }
     assert_eq!(bare.exit_code, 0);
@@ -81,15 +81,19 @@ fn facade_help_and_identity() {
     assert!(text.contains("Usage: winter") && !text.contains('\x1b'));
     assert!(text.lines().all(|line| line.chars().count() <= 100));
     for advertised in [
-        "winter workspace",
-        "winter hub",
-        "winter runner",
-        "enable-legacy-winter",
-        "--winter=PATH",
-        "winter init",
-        "--verbose",
+        "\n  workspace  ",
+        "\n  hub        ",
+        "\n  runner     ",
+        "\n  help       ",
+        "\n  context    ",
+        "-v, --verbose",
+        "--offline",
+        "WINTER_OFFLINE",
     ] {
         assert!(text.contains(advertised), "missing {advertised}: {text}");
+    }
+    for moved in ["enable-legacy-winter", "--winter=PATH", "winter init"] {
+        assert!(!text.contains(moved), "unexpected {moved}: {text}");
     }
     assert_eq!(reply(vec![OsString::from_vec(vec![0xff])]), bare);
     for flag in ["-V", "--version"] {

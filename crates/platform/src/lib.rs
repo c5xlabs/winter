@@ -99,11 +99,11 @@ pub use capture::{
 #[cfg(feature = "dev-sample")]
 pub use cli::launch_failure_reply;
 pub use cli::{
-    Classification, CliIdentity, Control, Reply, Request, Route, UsageError, available_reply,
-    classify, control_reply, current_reply, dispatch_failure_reply, fetch_warning_notice,
-    group_failure_reply, install_reply, invalid_release_repo_reply, inventory_reply, launch_notice,
-    legacy_failure_reply, manage_failure_reply, rehearsal_reply, uninstall_reply, update_reply,
-    usage_reply, use_reply, which_reply,
+    Classification, CliIdentity, Control, Guide, Reply, Request, Route, UsageError,
+    available_reply, classify, control_reply, current_reply, dispatch_failure_reply,
+    fetch_warning_notice, group_failure_reply, install_reply, invalid_release_repo_reply,
+    inventory_reply, launch_notice, legacy_failure_reply, manage_failure_reply, rehearsal_reply,
+    uninstall_reply, update_reply, usage_reply, use_reply, which_reply,
 };
 pub use dispatch::{
     DispatchEnv, DispatchError, DispatchRequest, Role, Selection, SelectionSource, prepare,

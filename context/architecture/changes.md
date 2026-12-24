@@ -26,8 +26,8 @@ tests that pin each owner, and the focused run of each, are in [Dispatch tests](
 
 | Change                                     | Touch                                                                                                                                                          |
 | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A token's route                            | `cli.rs::select_route` and the `SURFACE` help text; `dispatch.rs::Role` for a component-group token                                                            |
-| A legacy command name                      | `LEGACY_COMMANDS` with its length and `SURFACE` in `cli.rs`, and the name list of its `classification` test                                                    |
+| A token's route                            | `cli.rs::select_route` and the root help groups of `cli.rs::command`; `dispatch.rs::Role` for a component-group token                                          |
+| A legacy command name                      | `LEGACY_COMMANDS` with its length in `cli.rs`, which the `legacy` guide lists, and the name list of its `classification` test                                  |
 | Which file selects a version               | `selection.rs::Search`, `dispatch.rs::resolve` and `SelectionSource`                                                                                           |
 | What a cached release must declare         | `dispatch.rs::validate` and `prepare`, the shared entry check of `install/cache/view.rs` for what must be on disk, and `write_cached_component` in the harness |
 | Legacy target or source selection          | `legacy.rs::select`, through `LegacyFiles` only                                                                                                                |

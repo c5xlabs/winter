@@ -44,7 +44,7 @@ workspace = "0.1.0"
 A workspace pins its own version in `.winter/config.toml`, and a `.winterrc` with the same table selects versions for a
 directory tree. `winter install <role>` installs the selected version, or the latest stable release when the role has
 none, and `winter install <role> latest` installs the latest stable release without changing a selection. `winter
---help` lists every command.
+--help` lists the tools and the launcher's commands, and `winter context` prints its guides.
 
 | Variable                  | Effect                                                                                              |
 | ------------------------- | --------------------------------------------------------------------------------------------------- |

@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -268,23 +268,25 @@ fn executable_help_and_version() {
     assert!(text.contains("Usage: winter") && !text.contains('\x1b') && !text.contains('\r'));
     assert!(text.lines().all(|line| line.chars().count() <= 100));
     for advertised in [
-        "winter workspace",
-        "winter hub",
-        "winter runner",
-        "enable-legacy-winter",
-        "--winter=PATH",
-        "winter init",
+        "\n  workspace  ",
+        "\n  hub        ",
+        "\n  runner     ",
+        "\n  help       ",
+        "\n  context    ",
         "-v, --verbose",
         "--offline",
-        "WINTER_OFFLINE=1",
+        "WINTER_OFFLINE",
     ] {
         assert!(text.contains(advertised), "missing {advertised}: {text}");
+    }
+    for moved in ["enable-legacy-winter", "--winter=PATH", "winter init"] {
+        assert!(!text.contains(moved), "unexpected {moved}: {text}");
     }
     #[cfg(not(feature = "dev-sample"))]
     assert!(!text.contains("sample"), "{text}");
     #[cfg(feature = "dev-sample")]
-    assert!(text.contains("winter sample [ARG...]"), "{text}");
-    for flag in ["-h", "--help"] {
+    assert!(text.contains("\n  sample     "), "{text}");
+    for flag in ["-h", "--help", "help"] {
         let result = run(&fixture, &input.cli, args(&[flag]));
         assert_eq!(result.termination, Termination::Code(0));
         assert_eq!(result.stdout, bare.stdout);
@@ -298,6 +300,33 @@ fn executable_help_and_version() {
             format!("winter {}\n", input.version).as_bytes()
         );
         assert!(result.stderr.is_empty());
+    }
+    let own = run(&fixture, &input.cli, args(&["install", "--help"]));
+    let help = run(&fixture, &input.cli, args(&["help", "install"]));
+    assert_eq!(help.termination, Termination::Code(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: winter install"));
+    assert_eq!(help.stdout, own.stdout);
+    // No home, no workspace and no release source: help and the guides still answer.
+    for case in [
+        &["help"][..],
+        &["context"],
+        &["context", "offline"],
+        &["context", "legacy"],
+    ] {
+        let mut call = fixture.invocation(&input.cli);
+        call.args = args(case);
+        for name in ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] {
+            call.env.remove(OsStr::new(name));
+        }
+        call.env.insert("WINTER_OFFLINE".into(), "bogus".into());
+        let result = invoke(call).unwrap();
+        assert_eq!(result.termination, Termination::Code(0), "{case:?}");
+        assert!(result.stderr.is_empty(), "{case:?}");
+        assert!(
+            result
+                .stdout
+                .starts_with(if case[0] == "help" { b"Run " } else { b"# " })
+        );
     }
     clean(&fixture);
 }
