@@ -62,17 +62,19 @@ fn alternatives(names: &[String]) -> String {
     }
 }
 
-/// The candidates close to `input`, nearest first, at most three. Leading dashes are compared
-/// apart from the name, so `--hlep` is close to `--help`.
+/// The candidates close to `input`, nearest first, at most three. Whole spellings are compared,
+/// dashes included, and a name of one or two letters has nothing close: `-x` suggests nothing.
 pub(super) fn close<'a>(input: &str, candidates: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let bare = |text: &'a str| text.trim_start_matches('-');
-    let wanted = input.trim_start_matches('-');
+    let limit = match input.trim_start_matches('-').chars().count() {
+        0..=2 => 0,
+        3 | 4 => 1,
+        _ => 2,
+    };
     let mut scored: Vec<(usize, &str)> = candidates
         .into_iter()
         .filter(|candidate| *candidate != input)
         .filter_map(|candidate| {
-            let distance = distance(wanted, bare(candidate));
-            let limit = if wanted.chars().count() <= 4 { 1 } else { 2 };
+            let distance = distance(input, candidate);
             (distance <= limit).then_some((distance, candidate))
         })
         .collect();
@@ -200,7 +202,12 @@ pub(super) fn clap_failure(
         ErrorKind::MissingRequiredArgument => (format!("missing '{arg}'"), Vec::new()),
         ErrorKind::ArgumentConflict => {
             let prior = context_text(err, ContextKind::PriorArg).unwrap_or_default();
-            (format!("'{arg}' cannot be used with '{prior}'"), Vec::new())
+            let message = if prior == arg || prior.is_empty() {
+                format!("'{arg}' is given more than once")
+            } else {
+                format!("'{arg}' cannot be used with '{prior}'")
+            };
+            (message, Vec::new())
         }
         _ => {
             let rendered = err.render().to_string();
@@ -223,7 +230,12 @@ mod tests {
         assert_eq!(close("hbu", names), ["hub"]);
         assert!(close("zzzzzz", names).is_empty());
         assert_eq!(close("--hlep", ["--verbose", "--help", "-h"]), ["--help"]);
-        assert_eq!(close("ab", ["aa", "ba", "ac", "ad", "zz"]).len(), MAX_TIPS);
+        assert_eq!(
+            close("abcd", ["abce", "abcf", "abcg", "abch", "zz"]).len(),
+            MAX_TIPS
+        );
+        assert!(close("-x", ["-v", "-h", "-V", "--verbose"]).is_empty());
+        assert!(close("--x", ["--offline"]).is_empty());
     }
 
     #[test]

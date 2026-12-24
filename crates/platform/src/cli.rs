@@ -734,7 +734,16 @@ fn help_route(command: &mut Command, mut rest: Vec<OsString>) -> Result<Route, U
         rest.push(OsString::from("--help"));
         return Ok(Route::Modern(DispatchRequest { role, args: rest }));
     }
-    if rest.iter().any(|token| token == "--help" || token == "-h") || name == "help" {
+    let asks_for_help = |token: &OsString| token == "--help" || token == "-h";
+    #[cfg(feature = "dev-sample")]
+    let sample = name == "sample";
+    #[cfg(not(feature = "dev-sample"))]
+    let sample = false;
+    let registered = asks_for_help(&name) || sample || command.find_subcommand(&name).is_some();
+    if !registered {
+        return Err(unknown_help_subject(command, &name));
+    }
+    if name == "help" || rest.iter().any(asks_for_help) {
         return answer(Control::HelpHelp);
     }
     if let Some(extra) = rest.get(1) {
@@ -748,25 +757,31 @@ fn help_route(command: &mut Command, mut rest: Vec<OsString>) -> Result<Route, U
         return answer(Control::ContextHelp);
     }
     #[cfg(feature = "dev-sample")]
-    if name == "sample" {
+    if sample {
         return Ok(Route::Foundation(Request::Sample(SampleRequest {
             args: vec![OsString::from("--help")],
         })));
     }
-    if command.find_subcommand(&name).is_some() {
-        return select_route(command, vec![name, OsString::from("--help")], 0, None);
-    }
+    select_route(command, vec![name, OsString::from("--help")], 0, None)
+}
+
+/// The error for `winter help NAME` when NAME is no tool or launcher command.
+fn unknown_help_subject(command: &mut Command, name: &OsStr) -> UsageError {
     let lossy = name.to_string_lossy();
-    if is_option(&name) {
-        return Err(unknown_option(command, "help", &lossy));
+    if is_option(name) {
+        return unknown_option(command, "help", &lossy);
     }
-    if Guide::named(&name).is_some() {
+    if Guide::named(name).is_some() {
         let message = format!("'{lossy}' is a guide; run 'winter context {lossy}'");
-        return Err(usage_error(command, Some("help"), &message, &[]));
+        return usage_error(command, Some("help"), &message, &[]);
     }
     let tips = close(&lossy, command_names(command).iter().map(String::as_str));
-    let message = format!("unknown command '{lossy}'");
-    Err(usage_error(command, Some("help"), &message, &tips))
+    usage_error(
+        command,
+        Some("help"),
+        &format!("unknown command '{lossy}'"),
+        &tips,
+    )
 }
 
 /// An option that a command answered by its own route does not take: only `-h, --help`.
@@ -902,10 +917,15 @@ fn guide_text(guide: Guide) -> String {
              | `2` | The command line is wrong: an unknown command, option or topic, a value \
              the command does not accept, a missing argument, an invalid `WINTER_OFFLINE`, or a \
              legacy command that the workspace has not turned on |\n\
-             | `126` | The tool could not be started: an invalid configuration or cached release, \
-             or a home directory that cannot be found |\n\
-             | `127` | No version of the tool is selected or installed, or the legacy Python \
-             environment is missing |\n\
+             | `126` | A command could not be carried out on this host, or the tool could not be \
+             started: an unreadable working directory, a `HOME` that is needed and not absolute, \
+             or a clock before 1970; an invalid configuration or component manifest; a release \
+             handoff this launcher does not support; a cached release that is unusable, busy or \
+             changed; a failed release lookup or download while starting a tool, or `run` \
+             installing one; a default that `run` or first use could not save; a legacy \
+             environment that could not be set up; or a process that could not be replaced |\n\
+             | `127` | No version of the tool is selected, the selected version is not cached \
+             and cannot be fetched, or the legacy Python executable is not found |\n\
              | `128+N` | Preparing a legacy workspace was ended by signal `N` |\n\n\
              When preparing a legacy workspace fails with a code of its own, the launcher returns \
              that code.\n",
@@ -2519,6 +2539,45 @@ Run 'winter <COMMAND> --help' for a command's details.
             assert!(text.contains(code), "{code}: {text}");
         }
         assert!(text.contains("tool's own exit code"), "{text}");
+    }
+
+    #[test]
+    fn help_of_an_unknown_command_is_an_error_even_with_help_asked() {
+        for args in [
+            &["help", "wrkspace"][..],
+            &["help", "wrkspace", "-h"],
+            &["help", "wrkspace", "--help"],
+        ] {
+            let text = usage_text(args);
+            assert!(
+                text.starts_with(
+                    "error: unknown command 'wrkspace'\ntip: did you mean 'workspace'?\n"
+                ),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parse(argv(&["help", "install", "--help"])).unwrap(),
+            Request::Control(Control::HelpHelp)
+        );
+        assert_eq!(
+            parse(argv(&["help", "-h"])).unwrap(),
+            Request::Control(Control::HelpHelp)
+        );
+    }
+
+    #[test]
+    fn single_letter_options_get_no_unrelated_tip_and_repeats_are_named() {
+        let text = usage_text(&["-x"]);
+        assert!(
+            text.starts_with("error: unknown option '-x'\nUsage:"),
+            "{text}"
+        );
+        let text = usage_text(&["list", "hub", "--available", "--available"]);
+        assert!(
+            text.starts_with("error: '--available' is given more than once\n"),
+            "{text}"
+        );
     }
 
     #[test]
