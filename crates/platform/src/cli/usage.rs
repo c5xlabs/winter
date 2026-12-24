@@ -168,7 +168,11 @@ pub(super) fn clap_failure(
     sub: Option<&str>,
     err: &clap::Error,
 ) -> UsageError {
-    let arg = context_text(err, ContextKind::InvalidArg).unwrap_or_default();
+    // clap marks a counted flag `--verbose...`; the input had no dots.
+    let arg = context_text(err, ContextKind::InvalidArg)
+        .unwrap_or_default()
+        .trim_end_matches("...")
+        .to_owned();
     let (message, tips) = match err.kind() {
         ErrorKind::UnknownArgument if arg.starts_with('-') => {
             let candidates = options(command, sub);

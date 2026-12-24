@@ -744,7 +744,7 @@ fn help_route(command: &mut Command, mut rest: Vec<OsString>) -> Result<Route, U
     if !registered {
         return Err(unknown_help_subject(command, &name));
     }
-    if name == "help" || rest.iter().any(asks_for_help) {
+    if rest.iter().any(asks_for_help) {
         return answer(Control::HelpHelp);
     }
     if let Some(extra) = rest.get(1) {
@@ -753,6 +753,9 @@ fn help_route(command: &mut Command, mut rest: Vec<OsString>) -> Result<Route, U
             extra.to_string_lossy()
         );
         return Err(usage_error(command, Some("help"), &message, &[]));
+    }
+    if name == "help" {
+        return answer(Control::HelpHelp);
     }
     if name == "context" {
         return answer(Control::ContextHelp);
@@ -934,20 +937,23 @@ fn guide_text(guide: Guide) -> String {
              | `1` | A version command failed or was refused: an install that could not finish, \
              a version that is still selected, a release it could not look up, or an invalid \
              configuration or cached entry that `list`, `use`, `current` or another version \
-             command read; or a legacy workspace that is missing, invalid or busy |\n\
+             command read, or a tool `which` cannot find; or a legacy workspace that is missing, \
+             invalid or busy; or, for any command, a reply that could not be written to its \
+             stream |\n\
              | `2` | The command line is wrong: an unknown command, option or topic, a value \
              the command does not accept, a missing argument, an invalid `WINTER_OFFLINE`, or a \
              legacy command that the workspace has not turned on |\n\
-             | `126` | What the launcher needs from this host could not be read, for any command: \
+             | `126` | What a version command, a tool or a legacy command needs from this host could \
+             not be read (`help` and `context` need none of it): \
              the working directory, an absolute `HOME`, or a clock after 1970. Or a tool could not \
              be started: an invalid configuration or component manifest, a release handoff this \
              launcher does not support, a cached release that is unusable, busy or changed, a \
              failed release lookup or download while starting it or for `run`, or a default that \
              `run` or first use could not save. Or a legacy environment could not be set up, its \
              configuration is invalid, or the process could not be replaced |\n\
-             | `127` | No version of the tool is selected, or the selected version is not in the \
-             cache and was not installed, as offline; or the legacy Python \
-             executable is not found |\n\
+             | `127` | Starting a tool, no version of it is selected, or the selected version is \
+             not in the cache and was not installed, as offline; or the legacy Python executable \
+             is not found. `which` and the version commands exit 1 for these instead |\n\
              | `128+N` | Preparing a legacy workspace was ended by signal `N` |\n\n\
              When preparing a legacy workspace fails with a code of its own, the launcher returns \
              that code.\n",
@@ -2650,6 +2656,14 @@ Run 'winter <COMMAND> --help' for a command's details.
         assert_eq!(
             parse(argv(&["help", "-h"])).unwrap(),
             Request::Control(Control::HelpHelp)
+        );
+        assert!(
+            usage_text(&["help", "help", "bogus"])
+                .starts_with("error: unexpected argument 'bogus'")
+        );
+        assert!(
+            usage_text(&["--verbose=1", "current"])
+                .starts_with("error: '--verbose' takes no value, but was given '1'\n")
         );
     }
 
