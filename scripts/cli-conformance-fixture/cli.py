@@ -156,7 +156,7 @@ def add_big_group():
 
 def variant(name):
     """Applies the variant's departure from the style to TREE and TOPICS."""
-    behaviour = {"short-help": None, "errors": "shared", "bare-group": "help", "loop": False, "broken-help": None}
+    behaviour = {"short-help": None, "errors": "shared", "bare-group": "help", "loop": False, "broken-help": None, "isolation": False}
     edit = lambda path, old, new: TREE[path].__setitem__("help", TREE[path]["help"].replace(old, new))
     if name == "pass":
         pass
@@ -171,7 +171,7 @@ def variant(name):
     elif name == "pass-example-continuation":
         edit(("copy",), "  fake copy one two\n", "  fake copy one \\\n    two  # copies one to two\n")
     elif name == "pass-root-placeholder":
-        edit((), "  -h, --help     Print help\n", "      --config <CONFIG_FILE>  Read settings from CONFIG_FILE\n  -h, --help     Print help\n")
+        edit((), "  -v, --verbose  Report", "      --config <CONFIG_FILE>  Read settings from CONFIG_FILE\n  -v, --verbose  Report")
         TREE[()]["options"].append("--config")
     elif name == "leaf-heading":
         edit(("copy",), "  -h, --help     Print help\n", "  -h, --help     Print help\n\nNotes:\n  two  Copies twice\n")
@@ -207,6 +207,35 @@ def variant(name):
         edit(("copy",), "  fake copy one two\n", "  fake copy thing two --no-such-flag\n")
     elif name == "listed-help-fails":
         behaviour["broken-help"] = ("thing", "get")
+    elif name == "orphan-row":
+        TREE[("stray",)] = {"help": "Do a stray thing.\n\nUsage: fake stray\n\nOptions:\n  -h, --help  Print help\n", "arity": 0, "options": []}
+        TREE[()]["commands"].append("stray")
+        edit((), "<COMMAND>\n\n", "<COMMAND>\n\n  stray    Do a stray thing.\n\n")
+    elif name == "lowercase-args":
+        edit(("copy",), "<FROM> <TO>", "<from> <to>")
+        edit(("copy",), "Arguments:\n  <FROM>  The thing to copy\n  <TO>    Where to copy it\n\n", "")
+        edit(("copy",), "\nExamples:\n  fake copy --dry-run one two\n  fake copy one two\n", "")
+    elif name == "bare-caps-args":
+        edit(("copy",), "<FROM> <TO>", "FROM TO")
+        edit(("copy",), "Arguments:\n  <FROM>  The thing to copy\n  <TO>    Where to copy it\n\n", "")
+        edit(("copy",), "\nExamples:\n  fake copy --dry-run one two\n  fake copy one two\n", "")
+    elif name == "common-first":
+        edit(("thing", "list"), "  -h, --help  Print help\n", "      --all   List hidden things too\n  -h, --help  Print help\n")
+        TREE[("thing", "list")]["options"].append("--all")
+    elif name == "note-order":
+        edit(("thing", "list"), "one JSON document\n", "one JSON document [default: x] [env: FAKE_ALL]\n")
+    elif name == "no-version":
+        edit((), "  -V, --version  Print version\n", "")
+    elif name == "pass-global-value-option":
+        edit((), "  -v, --verbose  Report", "      --at <PLACE>   Act at PLACE\n  -v, --verbose  Report")
+        TREE[()]["options"].append("--at")
+        edit(("copy",), "  fake copy one two\n", "  fake --at here copy one two\n")
+    elif name == "pass-heading-punctuation":
+        edit((), "Things:\n", "Day-to-day work:\n")
+    elif name == "pass-markup-lookalike":
+        edit(("thing", "get"), "  <NAME>  The thing to print\n", "  <NAME>  The thing to print, such as out/**; set the default to it later\n")
+    elif name == "isolation":
+        behaviour["isolation"] = True
     elif name == "loop":
         behaviour["loop"] = True
     elif name == "help-forms":
@@ -255,6 +284,24 @@ def fail(behaviour, path, message, tips=()):
     sys.exit(2)
 
 
+def isolation_leaks():
+    """What of the caller's environment reached this run."""
+    leaks = []
+    home = os.environ.get("HOME", "")
+    if not os.path.isdir(home) or os.listdir(home):
+        leaks.append(f"HOME {home!r} is not an empty directory")
+    if os.listdir(os.getcwd()):
+        leaks.append("the working directory is not empty")
+    if os.environ.get("PWD", os.getcwd()) != os.getcwd() or "OLDPWD" in os.environ:
+        leaks.append("PWD or OLDPWD names another directory")
+    for key, value in os.environ.items():
+        if key.startswith(("WINTER_", "WH_", "WR_", "BLIZZARD_")) and not value.startswith("http://127.0.0.1:"):
+            leaks.append(f"{key} is inherited")
+    if not os.environ.get("WH_URL", "").startswith("http://127.0.0.1:"):
+        leaks.append("WH_URL is not on loopback")
+    return leaks
+
+
 def close(word, names):
     return difflib.get_close_matches(word, names, n=3, cutoff=0.6)
 
@@ -273,12 +320,17 @@ def print_help(behaviour, path, short=False):
 def resolve(behaviour, args):
     """Walks the tree; returns the command path, its positional values and its help flag."""
     path, values, help_flag = (), [], None
+    skip_value = False
     for arg in args:
         node = TREE[path]
         if arg in ("-h", "--help"):
             help_flag = arg
             continue
+        if skip_value:
+            skip_value = False
+            continue
         if arg.startswith("-"):
+            skip_value = arg == "--at"
             options = node["options"] + ["--help", "-h"] + (["--version", "-V"] if not path else [])
             if arg not in options:
                 fail(behaviour, path, f"unknown option '{arg}'", close(arg, options))
@@ -303,8 +355,16 @@ def main(argv):
     args = argv[1:]
     if behaviour["loop"]:
         print_help(behaviour, ())
+    if behaviour["isolation"]:
+        leaks = isolation_leaks()
+        if leaks:
+            sys.stderr.write("cli.py: not isolated: " + "; ".join(leaks) + "\n")
+            sys.exit(3)
     if args[:1] == ["help"]:
         rest = args[1:]
+        unknown = [arg for arg in rest if arg.startswith("-") and arg not in ("-h", "--help")]
+        if unknown:
+            fail(behaviour, ("help",), f"unknown option '{unknown[0]}'", close(unknown[0], ["--help"]))
         if any(arg in ("-h", "--help") for arg in rest) or rest == ["help"]:
             print_help(behaviour, ("help",))
         if rest and rest[0] in TOPICS:

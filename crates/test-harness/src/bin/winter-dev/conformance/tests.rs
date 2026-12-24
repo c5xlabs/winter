@@ -55,6 +55,9 @@ fn the_passing_fixtures_pass() {
         "pass-two-words",
         "pass-global-option-example",
         "pass-wrapped-description",
+        "pass-global-value-option",
+        "pass-heading-punctuation",
+        "pass-markup-lookalike",
     ] {
         let output = conformance(&[], variant);
         assert_eq!(
@@ -84,6 +87,33 @@ fn departures_in_less_common_forms_fail() {
         ("markdown", "fake copy: option-text: "),
         ("json-short", "fake thing list: common-options: "),
         ("loop", "fake thing: help-forms: prints the same help"),
+        (
+            "orphan-row",
+            "fake: command-groups: 'stray' is under no heading",
+        ),
+        ("orphan-row", "fake stray: summaries: "),
+        (
+            "lowercase-args",
+            "fake copy: option-text: the value name '<from>'",
+        ),
+        ("lowercase-args", "fake copy: examples: has no example"),
+        (
+            "bare-caps-args",
+            "fake copy: option-text: 'FROM' in its usage is not described",
+        ),
+        ("bare-caps-args", "fake copy: examples: has no example"),
+        (
+            "common-first",
+            "fake thing list: common-options: '--all' comes after",
+        ),
+        (
+            "note-order",
+            "fake thing list: option-text: the notes of '--json'",
+        ),
+        (
+            "no-version",
+            "fake: common-options: root options do not end",
+        ),
     ];
     // A CLI that repeats its help stops the walk whatever is skipped.
     let skipped = conformance(&["--skip", "help-forms"], "loop");
@@ -119,6 +149,40 @@ fn a_listed_command_without_help_fails_whatever_is_skipped() {
     assert!(
         text.contains("fake thing get: help-forms: no help"),
         "{text}"
+    );
+}
+
+#[test]
+fn every_run_is_isolated_from_the_caller() {
+    // The fixture fails each run that sees a home or working directory with anything in it,
+    // another PWD or OLDPWD, an inherited product variable, or a service address off loopback.
+    let root = crate::root();
+    let mut cmd = Command::new("python3");
+    cmd.arg(root.join(SCRIPT))
+        .args(["--", "python3"])
+        .arg(root.join(FIXTURE))
+        .arg("isolation")
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("PWD", "/")
+        .env("OLDPWD", "/")
+        .env("WINTER_LEAK", "1")
+        .env("WH_TOKEN", "secret")
+        .env("WR_RUNNER", "1")
+        .env("BLIZZARD_LEAK", "1")
+        .env("WH_URL", "https://hub.example");
+    let output = cmd.output().expect("python3 runs");
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let mut direct = Command::new("python3");
+    direct
+        .arg(root.join(FIXTURE))
+        .args(["isolation", "--help"])
+        .current_dir(&root)
+        .env("WINTER_LEAK", "1");
+    assert_eq!(
+        direct.output().unwrap().status.code(),
+        Some(3),
+        "the fixture detects a leak"
     );
 }
 
@@ -219,4 +283,14 @@ fn the_check_runs_on_the_launcher_with_nothing_skipped() {
         .collect();
     assert!(!args.iter().any(|arg| arg == "--skip"), "{args:?}");
     assert_eq!(args.last().map(String::as_str), Some("/bin/winter"));
+}
+
+#[test]
+fn a_relative_cli_path_is_resolved_before_runs_leave_the_directory() {
+    let mut cmd = Command::new("python3");
+    cmd.arg(crate::root().join(SCRIPT))
+        .args(["--", "python3", FIXTURE, "pass"])
+        .current_dir(crate::root());
+    let output = cmd.output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
 }

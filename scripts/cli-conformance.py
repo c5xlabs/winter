@@ -14,12 +14,13 @@ Options:
                      its arguments to another executable, as the launcher's tools do; repeatable
   -h, --help         Print this help
 
-It runs only forms that cannot act: -h, --help, 'help <command>', a bare root or group,
+It runs only forms that cannot act on a CLI that follows the style: -h, --help, 'help <command>', a bare root or group,
 'context', 'context topics', 'context <topic>', 'help <topic>', a misspelled command, option
 and topic, and each example with --help appended (before a '--', where the example has one).
 An example whose command, or whose 'help' subject, is a --no-descend command is not run. An example is run with --help,
 so one whose command hands trailing arguments on without a '--' could act: give such an example
-its '--'. A misspelled name is never a word that
+its '--'. The misspelled option of each command is given with --help after it, so a CLI that
+ignores an unknown option prints help rather than acting; one that ignores --help could still act. A misspelled name is never a word that
 any help or guide the CLI printed contains, so it cannot be a hidden or forwarded command.
 
 Every run has a new empty home and working directory, no inherited WINTER_, WH_, WR_ or
@@ -33,6 +34,7 @@ Assertions:
 import os
 import re
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -95,9 +97,12 @@ NOTE = re.compile(r"\s*\[(?:env|default|possible values|aliases): [^\]]*\]\s*$")
 NOTE_LINE = re.compile(r"\[(?:env|default|possible values|aliases): ")
 PLACEHOLDER = re.compile(r"<[^>]*>|\[[A-Z][A-Z0-9_]*\]")
 VARIABLE = re.compile(r"\$[A-Za-z_]|\b[A-Z][A-Z0-9]*_[A-Z0-9_]*[A-Z0-9]\b")
-DEFAULT = re.compile(r"\(default\b|\bdefaults? (?:is|to)\b|\bdefault:|\bby default\b", re.I)
-MARKUP = re.compile(r"`|\*\*|__|\[[^\]]*\]\(|</?[a-z]+>|^#+ |^\s*[-*] ")
-HEADING = re.compile(r"[A-Z][A-Za-z ]*:")
+DEFAULT = re.compile(r"\(default\b|(?<!the )\bdefaults? (?:is|to)\b|\bdefault:|\bby default\b", re.I)
+MARKUP = re.compile(r"`|\*\*\S[^*]*\*\*|__\S[^_]*__|\[[^\]]*\]\(|</?[a-z]+>|^#+ |^\s*[-*] ")
+HEADING = re.compile(r"[A-Z][^:]*:")
+NOTE_RANK = {"env": 0, "default": 1, "possible values": 2, "aliases": 3}
+# The options of the common-options table: a command's own options come before them.
+COMMON = {"help", "version", "verbose", "json", "dry-run", "yes", "force", "limit", "since", "until"}
 ROOT_POINTER = re.compile(r"Run '(.+) <COMMAND> --help' for a command's details\.")
 GUIDE_POINTER = re.compile(r"For guidance, run '(.+) context (\S+)'\.")
 HELP_POINTER = re.compile(r"For help, run '.+ --help'\.")
@@ -162,13 +167,16 @@ class Result:
 
 class Runner:
     def __init__(self, command):
-        # Runs start in an empty directory, so a relative path is resolved here first.
-        self.command = [os.path.abspath(command[0]) if os.sep in command[0] else command[0], *command[1:]]
+        # Runs start in an empty directory, so each relative path among its words is resolved first.
+        self.command = [
+            os.path.abspath(word) if os.sep in word and os.path.exists(word) else word
+            for word in command
+        ]
         port = closed_port()
         self.base = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(STRIPPED_PREFIXES) and key not in UNSET
+            if not key.startswith(STRIPPED_PREFIXES) and key not in UNSET + ("PWD", "OLDPWD")
         }
         for key in ADDRESS_VARIABLES:
             self.base[key] = f"http://127.0.0.1:{port}"
@@ -180,24 +188,33 @@ class Runner:
             cwd = os.path.join(scratch, "cwd")
             os.mkdir(home)
             os.mkdir(cwd)
-            env = dict(self.base, HOME=home, COLUMNS=str(columns), TMPDIR=scratch)
+            env = dict(self.base, HOME=home, PWD=cwd, COLUMNS=str(columns), TMPDIR=scratch)
             try:
-                done = subprocess.run(
+                process = subprocess.Popen(
                     self.command + list(args),
                     cwd=cwd,
                     env=env,
                     stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=TIMEOUT,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
                 )
-            except subprocess.TimeoutExpired:
-                return Result(None, "", "")
             except OSError as error:
                 raise Unrunnable(f"cannot run '{self.command[0]}': {error.strerror or error}")
-        out = done.stdout.decode("utf-8", "replace")
-        err = done.stderr.decode("utf-8", "replace")
+            try:
+                stdout, stderr = process.communicate(timeout=TIMEOUT)
+            except subprocess.TimeoutExpired:
+                # The whole session, so nothing it started outlives the run.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+                return Result(None, "", "")
+        out = stdout.decode("utf-8", "replace")
+        err = stderr.decode("utf-8", "replace")
         self.corpus.update(re.findall(r"[A-Za-z0-9][A-Za-z0-9_/-]*", out + "\n" + err))
-        return Result(done.returncode, out, err)
+        return Result(process.returncode, out, err)
 
 
 class Row:
@@ -224,8 +241,11 @@ class Help:
         # An indented block continues the part before it.
         merged = []
         for block in blocks:
-            if merged and block[0].startswith(" "):
+            if merged and block[0].startswith(" ") and HEADING.fullmatch(merged[-1][0]):
                 merged[-1].extend(block)
+            elif block[0].startswith(" "):
+                # Indented rows with no heading of their own.
+                merged.append([None, *block])
             else:
                 merged.append(block)
         self.parts = []
@@ -235,7 +255,12 @@ class Help:
         seen_part = False
         for index, block in enumerate(merged):
             first = block[0]
-            if index == 0:
+            if first is None:
+                if not seen_part and usage_lists_commands:
+                    self.parts.append(("commands", None, block))
+                else:
+                    self.parts.append(("unknown", "an indented block with no heading", block))
+            elif index == 0:
                 self.parts.append(("summary", None, block))
             elif first.startswith("Usage:"):
                 self.parts.append(("usage", None, block))
@@ -319,6 +344,25 @@ def parse_rows(block):
     return rows
 
 
+def usage_arguments(usage, program):
+    """The argument names a command's usage line shows, and the value names in lower case."""
+    rest = usage[len(program) :] if usage.startswith(program) else usage
+    names = []
+    for first in re.findall(r"[<\[]\s*([A-Za-z][A-Za-z0-9_-]*)", rest):
+        if first == "OPTIONS":
+            continue
+        names.append(first.upper())
+    bare = rest
+    while True:
+        stripped = re.sub(r"<[^<>]*>|\[[^\[\]]*\]", " ", bare)
+        if stripped == bare:
+            break
+        bare = stripped
+    names += [word for word in re.findall(r"(?<![\w-])[A-Z][A-Z0-9_]+(?![\w-])", bare)]
+    lower_names = [match for match in re.findall(r"<\s*([a-z][A-Za-z0-9_-]*)", rest)]
+    return list(dict.fromkeys(names)), lower_names
+
+
 def without_notes(text):
     while True:
         stripped = NOTE.sub("", text)
@@ -347,6 +391,7 @@ class Check:
         self.program = os.path.basename(command[-1])
         self.helps = {}
         self.texts = {}
+        self.value_options = set()
 
     def stop(self, path, what):
         """A failure no --skip hides: part of the tree went unchecked."""
@@ -396,6 +441,9 @@ class Check:
                 self.fail(path, "help-forms", f"'{form}' prints other text than '--help'")
         if not path:
             self.program = Help(long.out).program() or self.program
+            for row in Help(long.out).rows("Options"):
+                if re.search(r"[<=]", row.name):
+                    self.value_options.update(re.findall(r"--?[A-Za-z0-9][A-Za-z0-9-]*", row.name))
         help_ = Help(long.out)
         if long.out in self.texts:
             # The same help as another command: a CLI that ignores what it is given.
@@ -457,7 +505,8 @@ class Check:
         kinds = []
         for kind, name, block in help_.parts:
             if kind == "unknown":
-                self.fail(path, "help-parts", f"'{name}:' is not a part of help")
+                label = f"'{name}:'" if block[0] is not None else name
+                self.fail(path, "help-parts", f"{label} is not a part of help")
                 continue
             if kind == "description" and any(MARKUP.search(line) for line in block):
                 self.fail(path, "help-parts", "a description paragraph has markup")
@@ -522,11 +571,19 @@ class Check:
                     self.fail(path, "option-text", f"the description of '{row.name}' names '{found}'")
                 if MARKUP.search(text):
                     self.fail(path, "option-text", f"the description of '{row.name}' has markup")
+                kinds = [NOTE_RANK[k] for k in re.findall(r"\[(env|default|possible values|aliases): ", row.text)]
+                if kinds != sorted(kinds):
+                    self.fail(path, "option-text", f"the notes of '{row.name}' are not in the order env, default, possible values")
+                for value in re.findall(r"<([^<>]*)>", row.name):
+                    if not value[:1].isupper():
+                        self.fail(path, "option-text", f"the value name '<{value}>' of '{row.name}' is not in capitals")
         if help_.command_rows() or not path:
             return
-        usage = help_.usage()
-        for name in re.findall(r"[<\[]([A-Z][A-Z0-9_]*)", usage):
-            if name != "OPTIONS" and name not in described:
+        arguments, lower = usage_arguments(help_.usage(), self.program)
+        for name in lower:
+            self.fail(path, "option-text", f"the value name '<{name}>' in its usage is not in capitals")
+        for name in arguments:
+            if name not in described:
                 self.fail(path, "option-text", f"'{name}' in its usage is not described under 'Arguments:'")
 
     def summary(self, path, what, text):
@@ -544,12 +601,17 @@ class Check:
         own = help_.rows("Options")
         rows = own + help_.rows("Target options")
         longs = []
+        common_seen = None
         for index, row in enumerate(rows):
             short = re.match(r"-([A-Za-z0-9])\b", row.name)
             long = re.search(r"--([a-z0-9][a-z0-9-]*)", row.name)
             short, long = (short.group(1) if short else None), (long.group(1) if long else None)
             if index < len(own):
                 longs.append(long)
+                if long in COMMON or short in FIXED_SHORTS:
+                    common_seen = common_seen or row.name
+                elif common_seen:
+                    self.fail(path, "common-options", f"'{row.name}' comes after the common option '{common_seen}'")
             text = without_notes(row.text)
             if long in FIXED_OPTIONS:
                 want_short, texts = FIXED_OPTIONS[long]
@@ -564,8 +626,10 @@ class Check:
             self.fail(path, "common-options", "has no '-h, --help' under 'Options:'")
             return
         after = longs[longs.index("help") + 1 :]
-        if after not in ([], ["version"]) or (after and path):
+        if path and after:
             self.fail(path, "common-options", "'-h, --help' is not the last option")
+        if not path and after != ["version"]:
+            self.fail(path, "common-options", "root options do not end with '-h, --help' then '-V, --version'")
         if path and "version" in longs:
             self.fail(path, "common-options", "'--version' belongs to the root only")
 
@@ -574,6 +638,8 @@ class Check:
         seen = {}
         for heading, rows in groups:
             for row in rows:
+                if heading is None:
+                    self.fail(path, "command-groups", f"'{row.name}' is under no heading")
                 if row.name in seen:
                     self.fail(path, "command-groups", f"'{row.name}' is under both '{seen[row.name]}:' and '{heading}:'")
                 seen[row.name] = heading
@@ -583,7 +649,7 @@ class Check:
                     self.fail([*path, row.name], "summaries", f"its listing line is {widest} columns, over {LISTING_COLUMNS}")
                 if len(row.lines) > 1:
                     self.fail([*path, row.name], "summaries", "its listed summary wraps onto another line")
-        names = [heading for heading, _ in groups]
+        names = [heading for heading, _ in groups if heading is not None] or [None]
         if path:
             if len(seen) > 10 and names == ["Commands"]:
                 self.fail(path, "command-groups", f"lists {len(seen)} commands under 'Commands:' without headings")
@@ -601,7 +667,8 @@ class Check:
         arguments = help_.rows("Arguments")
         usage = help_.usage()
         reasons = []
-        if len(arguments) >= 2:
+        named, _ = usage_arguments(usage, self.program)
+        if len(arguments) >= 2 or len(set(named)) >= 2:
             reasons.append("takes two or more arguments")
         if "..." in usage or any("..." in row.name for row in arguments):
             reasons.append("takes a repeated argument")
@@ -637,7 +704,9 @@ class Check:
                 self.fail(path, "examples", f"'{example}' is not a command line: {error}")
                 continue
             # Global options may come before the command.
-            start = next((i for i, word in enumerate(words) if not word.startswith("-")), len(words))
+            start = 0
+            while start < len(words) and words[start].startswith("-") and words[start] != "--":
+                start += 2 if words[start] in self.value_options else 1
             if words[start : start + len(path)] != path:
                 self.fail(path, "examples", f"'{example}' is not an example of this command")
                 continue
@@ -710,7 +779,9 @@ class Check:
         bad = self.misspelled(name)
         if bad is None:
             return
-        result = self.runner.run([*prefix, bad])
+        # An option probe ends in --help, so a CLI that ignores an unknown option prints help
+        # rather than acting.
+        result = self.runner.run([*prefix, bad, *(["--help"] if what == "option" else [])])
         where = f"misspelled {what} '{bad}'"
         if result.code != 2:
             self.fail(path, "errors", f"{where} gives {result.describe()}, not exit 2")
