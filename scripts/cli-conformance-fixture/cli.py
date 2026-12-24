@@ -3,12 +3,14 @@
 
 usage: cli.py VARIANT [ARG]...
 
-VARIANT 'pass' follows the command-line style; every other variant breaks one assertion of
-the check, as VARIANTS below says. The CLI acts on nothing: a command that would act prints
-'acted' and exits 0.
+VARIANT 'pass' follows the command-line style. Each 'pass-…' variant follows it too, in a
+form the check must accept; every other variant breaks one assertion of the check. The CLI
+acts on nothing: a command that would act prints 'acted', appends its arguments to the file
+CONFORMANCE_FIXTURE_MARKER names, if set, and exits 0.
 """
 
 import difflib
+import os
 import sys
 
 ROOT = """Try the conformance check on a small CLI
@@ -127,12 +129,71 @@ TREE = {
 }
 
 
+def add_big_group():
+    """A group of eleven commands under headings, listed at the root."""
+    names = [f"cmd{chr(ord('a') + i)}" for i in range(11)]
+    rows = lambda chosen: "".join(f"  {n}  Run {n}\n" for n in chosen)
+    TREE[("big",)] = {
+        "help": "Run many commands\n\nUsage: fake big <COMMAND>\n\nReading:\n" + rows(names[:6])
+        + "\nChanging:\n" + rows(names[6:9]) + "\nHelp:\n" + rows(names[9:])
+        + "\nOptions:\n  -h, --help  Print help\n",
+        "commands": names,
+        "options": [],
+    }
+    for n in names:
+        TREE[("big", n)] = {
+            "help": f"Run {n}\n\nUsage: fake big {n}\n\nOptions:\n  -h, --help  Print help\n",
+            "arity": 0,
+            "options": [],
+        }
+    TREE[()]["commands"].insert(0, "big")
+    TREE[()]["help"] = TREE[()]["help"].replace(
+        "Things:\n", "Things:\n  big      Run many commands\n"
+    )
+
+
 def variant(name):
     """Applies the variant's departure from the style to TREE and TOPICS."""
-    behaviour = {"short-help": None, "errors": "shared", "bare-group": "help"}
+    behaviour = {"short-help": None, "errors": "shared", "bare-group": "help", "loop": False}
     edit = lambda path, old, new: TREE[path].__setitem__("help", TREE[path]["help"].replace(old, new))
     if name == "pass":
         pass
+    elif name == "pass-target-options":
+        edit(("thing", "list"), "  -h, --help  Print help\n", "  -h, --help  Print help\n\nTarget options:\n      --at <PLACE>  The place to list\n")
+        TREE[("thing", "list")]["options"].append("--at")
+    elif name == "pass-wrapped-note":
+        edit(("thing", "list"), "      --json  Print the result as one JSON document\n",
+             "      --json  Print the result as one JSON document\n              [env: FAKE_JSON]\n")
+    elif name == "pass-many-commands":
+        add_big_group()
+    elif name == "pass-example-continuation":
+        edit(("copy",), "  fake copy one two\n", "  fake copy one \\\n    two  # copies one to two\n")
+    elif name == "pass-root-placeholder":
+        edit((), "  -h, --help     Print help\n", "      --config <CONFIG_FILE>  Read settings from CONFIG_FILE\n  -h, --help     Print help\n")
+        TREE[()]["options"].append("--config")
+    elif name == "leaf-heading":
+        edit(("copy",), "  -h, --help     Print help\n", "  -h, --help     Print help\n\nNotes:\n  two  Copies twice\n")
+        edit(("thing", "list"), "  -h, --help  Print help\n", "  -h, --help  Print help\n\nNotes:\n  more  Lists more\n")
+    elif name == "root-section":
+        edit((), "  -V, --version  Print version\n", "  -V, --version  Print version\n\nExit codes:\n  0  Success\n")
+    elif name == "alias-row":
+        edit((), "  copy     Copy a thing to another place", "  copy, cp Copy a thing somewhere")
+        edit((), "  copy, cp Copy", "  copy, cp  Copy")
+    elif name == "underscore-row":
+        TREE[("copy_it",)] = {"help": "Copy it.\n\nUsage: fake copy_it\n\nOptions:\n  -h, --help  Print help\n", "arity": 0, "options": []}
+        TREE[()]["commands"].append("copy_it")
+        edit((), "  copy     Copy a thing to another place\n", "  copy     Copy a thing to another place\n  copy_it  Copy it.\n")
+    elif name == "example-program":
+        edit(("copy",), "  fake copy one two\n", "  copy one two\n")
+    elif name == "wrapped-summary":
+        edit((), "  copy     Copy a thing to another place\n", "  copy     Copy a thing to another place\n           and then some\n")
+    elif name == "markdown":
+        edit(("copy",), "Copies nothing that already exists", "Copies **nothing** that already exists")
+        edit(("copy",), "  <FROM>  The thing to copy", "  <FROM>  The `thing` to copy")
+    elif name == "json-short":
+        edit(("thing", "list"), "      --json  Print", "  -j, --json  Print")
+    elif name == "loop":
+        behaviour["loop"] = True
     elif name == "help-forms":
         behaviour["short-help"] = ("thing", "list")
     elif name == "help-parts":
@@ -222,6 +283,8 @@ def main(argv):
         sys.exit("usage: cli.py VARIANT [ARG]...")
     behaviour = variant(argv[0])
     args = argv[1:]
+    if behaviour["loop"]:
+        print_help(behaviour, ())
     if args[:1] == ["help"]:
         rest = args[1:]
         if any(arg in ("-h", "--help") for arg in rest) or rest == ["help"]:
@@ -256,6 +319,10 @@ def main(argv):
         if path and behaviour["bare-group"] == "error":
             fail(behaviour, path, "a command is required")
         print_help(behaviour, path)
+    marker = os.environ.get("CONFORMANCE_FIXTURE_MARKER")
+    if marker:
+        with open(marker, "a") as file:
+            file.write(" ".join(args) + "\n")
     sys.stdout.write("acted\n")
 
 

@@ -2,19 +2,40 @@
 //! each variant breaks one assertion, and the check names the command and the assertion.
 
 use super::*;
+use crate::tests::scratch;
 use std::process::Output;
 
 const FIXTURE: &str = "scripts/cli-conformance-fixture/cli.py";
 
+/// Runs the check on the fixture's `variant`, and asserts that no form it ran acted: the
+/// fixture records an acting run in the marker file.
 fn conformance(options: &[&str], variant: &str) -> Output {
     let root = crate::root();
+    let dir = scratch();
+    let marker = dir.path().join("acted");
     let mut cmd = Command::new("python3");
     cmd.arg(root.join(SCRIPT))
         .args(options)
         .args(["--", "python3"])
         .arg(root.join(FIXTURE))
         .arg(variant)
+        .env("CONFORMANCE_FIXTURE_MARKER", &marker)
         .current_dir(&root);
+    let output = cmd.output().expect("python3 runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Traceback"), "{variant}: {stderr}");
+    if let Ok(acted) = std::fs::read_to_string(&marker) {
+        panic!("{variant}: the check ran a command that acts: {acted}");
+    }
+    output
+}
+
+fn check_on(command: &[&str], options: &[&str]) -> Output {
+    let mut cmd = Command::new("python3");
+    cmd.arg(crate::root().join(SCRIPT))
+        .args(options)
+        .arg("--")
+        .args(command);
     cmd.output().expect("python3 runs")
 }
 
@@ -23,10 +44,71 @@ fn stdout(output: &Output) -> String {
 }
 
 #[test]
-fn the_passing_fixture_passes() {
-    let output = conformance(&[], "pass");
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
-    assert!(output.stdout.is_empty());
+fn the_passing_fixtures_pass() {
+    for variant in [
+        "pass",
+        "pass-target-options",
+        "pass-wrapped-note",
+        "pass-many-commands",
+        "pass-example-continuation",
+        "pass-root-placeholder",
+    ] {
+        let output = conformance(&[], variant);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{variant}: {}",
+            stdout(&output)
+        );
+        assert!(output.stdout.is_empty(), "{variant}");
+    }
+}
+
+#[test]
+fn departures_in_less_common_forms_fail() {
+    let cases = [
+        ("leaf-heading", "fake copy: help-parts: 'Notes:'"),
+        ("leaf-heading", "fake thing list: help-parts: 'Notes:'"),
+        ("root-section", "fake: help-parts: 'Exit codes:'"),
+        ("alias-row", "fake copy: summaries: "),
+        ("underscore-row", "fake copy_it: summaries: "),
+        ("example-program", "fake copy: examples: "),
+        (
+            "wrapped-summary",
+            "fake copy: summaries: its listed summary wraps",
+        ),
+        ("markdown", "fake copy: help-parts: "),
+        ("markdown", "fake copy: option-text: "),
+        ("json-short", "fake thing list: common-options: "),
+        ("loop", "fake thing: help-forms: prints the same help"),
+    ];
+    for (variant, want) in cases {
+        let output = conformance(&[], variant);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(1), "{variant}: {text}");
+        assert!(
+            text.lines().any(|line| line.starts_with(want)),
+            "{variant}: no line starts with {want:?}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn a_cli_that_cannot_run_or_print_help_is_never_a_pass() {
+    let missing = check_on(&["/nonexistent/cli"], &[]);
+    assert_eq!(missing.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.starts_with("error: cannot run") && !stderr.contains("Traceback"),
+        "{stderr}"
+    );
+    let silent = check_on(&["false"], &["--skip", "help-forms"]);
+    assert_eq!(silent.status.code(), Some(1));
+    assert!(
+        stdout(&silent).contains("no root help"),
+        "{}",
+        stdout(&silent)
+    );
 }
 
 #[test]

@@ -90,13 +90,21 @@ FIXED_OPTIONS = {
 FIXED_SHORTS = {"h": "help", "V": "version", "v": "verbose"}
 
 NOTE = re.compile(r"\s*\[(?:env|default|possible values|aliases): [^\]]*\]\s*$")
+NOTE_LINE = re.compile(r"\[(?:env|default|possible values|aliases): ")
+PLACEHOLDER = re.compile(r"<[^>]*>|\[[A-Z][A-Z0-9_]*\]")
 VARIABLE = re.compile(r"\$[A-Za-z_]|\b[A-Z][A-Z0-9]*_[A-Z0-9_]*[A-Z0-9]\b")
 DEFAULT = re.compile(r"\(default\b|\bdefaults? (?:is|to)\b|\bdefault:|\bby default\b", re.I)
-MARKUP = re.compile(r"`|\*\*|__|\[[^\]]*\]\(|</?[a-z]+>")
+MARKUP = re.compile(r"`|\*\*|__|\[[^\]]*\]\(|</?[a-z]+>|^#+ |^\s*[-*] ")
 HEADING = re.compile(r"[A-Z][A-Za-z ]*:")
 ROOT_POINTER = re.compile(r"Run '(.+) <COMMAND> --help' for a command's details\.")
 GUIDE_POINTER = re.compile(r"For guidance, run '(.+) context (\S+)'\.")
 HELP_POINTER = re.compile(r"For help, run '.+ --help'\.")
+COMMAND_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+MAX_DEPTH = 8
+
+
+class Unrunnable(Exception):
+    pass
 
 
 class Usage(Exception):
@@ -182,6 +190,8 @@ class Runner:
                 )
             except subprocess.TimeoutExpired:
                 return Result(None, "", "")
+            except OSError as error:
+                raise Unrunnable(f"cannot run '{self.command[0]}': {error.strerror or error}")
         out = done.stdout.decode("utf-8", "replace")
         err = done.stderr.decode("utf-8", "replace")
         self.corpus.update(re.findall(r"[A-Za-z0-9][A-Za-z0-9_/-]*", out + "\n" + err))
@@ -191,6 +201,7 @@ class Runner:
 class Row:
     def __init__(self, name, text, line):
         self.name, self.text, self.line = name, text, line
+        self.lines = [line]
 
 
 class Help:
@@ -216,6 +227,10 @@ class Help:
             else:
                 merged.append(block)
         self.parts = []
+        usage_lists_commands = any(
+            line.startswith("Usage:") and "<COMMAND>" in line for line in self.lines
+        )
+        seen_part = False
         for index, block in enumerate(merged):
             first = block[0]
             if index == 0:
@@ -224,7 +239,14 @@ class Help:
                 self.parts.append(("usage", None, block))
             elif HEADING.fullmatch(first) and len(block) > 1:
                 name = first[:-1]
-                kind = "part" if name in PART_HEADINGS else "commands"
+                if name in PART_HEADINGS:
+                    seen_part = True
+                    kind = "part"
+                elif not seen_part and (name == "Commands" or usage_lists_commands):
+                    # A command listing comes before the command's own parts.
+                    kind = "commands"
+                else:
+                    kind = "unknown"
                 self.parts.append((kind, name, block))
             elif index == len(merged) - 1 and len(block) == 1 and (
                 ROOT_POINTER.fullmatch(first) or GUIDE_POINTER.fullmatch(first)
@@ -232,6 +254,14 @@ class Help:
                 self.parts.append(("pointer", None, block))
             else:
                 self.parts.append(("description", None, block))
+
+    def variable(self, text):
+        """The first environment variable `text` names, apart from this help's value names."""
+        names = set(re.findall(r"[<\[]([A-Z][A-Z0-9_]*)", self.text))
+        for found in VARIABLE.finditer(PLACEHOLDER.sub("", text)):
+            if found.group(0).lstrip("$") not in names:
+                return found.group(0)
+        return None
 
     @property
     def summary(self):
@@ -265,8 +295,12 @@ def parse_rows(block):
     for line in block[1:]:
         stripped = line.strip()
         indent = len(line) - len(stripped)
-        if rows and indent > 6 and not stripped.startswith(("-", "<", "[")):
+        continues = indent > 6 and (
+            not stripped.startswith(("-", "<", "[")) or NOTE_LINE.match(stripped)
+        )
+        if rows and continues:
             rows[-1].text = f"{rows[-1].text} {stripped}".strip()
+            rows[-1].lines.append(line)
             continue
         pieces = re.split(r"\s{2,}", stripped, maxsplit=1)
         rows.append(Row(pieces[0], pieces[1] if len(pieces) > 1 else "", line))
@@ -300,6 +334,7 @@ class Check:
         self.failures = []
         self.program = os.path.basename(command[-1])
         self.helps = {}
+        self.texts = {}
 
     def fail(self, path, assertion, what):
         if assertion in self.skip:
@@ -314,6 +349,8 @@ class Check:
     def run(self):
         root = self.walk([])
         if root is None:
+            # Nothing can be checked without root help, whatever is skipped.
+            self.failures.append(f"{self.display([])}: help-forms: no root help, so nothing was checked")
             return
         self.bare([], root)
         if any(name == "context" for _, rows in root.command_rows() for name in (r.name for r in rows)):
@@ -340,14 +377,25 @@ class Check:
         if not path:
             self.program = Help(long.out).program() or self.program
         help_ = Help(long.out)
+        if long.out in self.texts:
+            # The same help as another command: a CLI that ignores what it is given.
+            earlier = self.display(self.texts[long.out])
+            self.fail(path, "help-forms", f"prints the same help as '{earlier}', so it is not walked")
+            return None
+        self.texts[long.out] = path
         self.helps[tuple(path)] = help_
         self.inspect(path, help_)
+        if help_.command_rows() and len(path) >= MAX_DEPTH:
+            self.fail(path, "command-groups", f"nests deeper than {MAX_DEPTH} levels, so it is not walked")
+            return help_
         for _, rows in help_.command_rows():
             for row in rows:
-                child = [*path, row.name]
-                if not path and row.name in self.no_descend:
+                name = row.name.split(",")[0].strip()
+                if not COMMAND_NAME.fullmatch(name):
+                    self.fail(path, "command-groups", f"'{row.name}' is not a command name")
                     continue
-                if not re.fullmatch(r"[a-z][a-z0-9-]*", row.name):
+                child = [*path, name]
+                if not path and name in self.no_descend:
                     continue
                 sub = self.walk(child)
                 if sub is None:
@@ -378,10 +426,9 @@ class Check:
         else:
             self.examples(path, help_)
         if not path:
-            plain = NOTE.sub("", "\n".join(re.sub(r"\[env: [^\]]*\]", "", l) for l in help_.lines))
-            found = VARIABLE.search(plain)
+            found = help_.variable("\n".join(re.sub(r"\[env: [^\]]*\]", "", l) for l in help_.lines))
             if found:
-                self.fail(path, "root-variables", f"names '{found.group(0)}' outside an [env: ...] note")
+                self.fail(path, "root-variables", f"names '{found}' outside an [env: ...] note")
 
     def parts(self, path, help_):
         if "\x1b" in help_.text:
@@ -389,6 +436,11 @@ class Check:
         level = "root" if not path else "group" if help_.command_rows() else "command"
         kinds = []
         for kind, name, block in help_.parts:
+            if kind == "unknown":
+                self.fail(path, "help-parts", f"'{name}:' is not a part of help")
+                continue
+            if kind == "description" and any(MARKUP.search(line) for line in block):
+                self.fail(path, "help-parts", "a description paragraph has markup")
             if kind == "summary" and len(block) > 1:
                 self.fail(path, "help-parts", "the summary is more than one line")
             rank = PART_HEADINGS[name] if kind == "part" else RANK[kind]
@@ -396,7 +448,7 @@ class Check:
                 label = f"'{name}:'" if name else kind
                 self.fail(path, "help-parts", f"{label} comes after {kinds[-1][1]}")
             kinds.append((rank, f"'{name}:'" if name else kind))
-        present = [kind if kind != "part" else name for kind, name, _ in help_.parts]
+        present = [kind if kind != "part" else name for kind, name, _ in help_.parts if kind != "unknown"]
         for part in ("usage", "Options"):
             if part not in present:
                 self.fail(path, "help-parts", f"has no {'Usage:' if part == 'usage' else 'Options:'}")
@@ -445,9 +497,11 @@ class Check:
                     self.fail(path, "option-text", f"the description of '{row.name}' ends with a period")
                 if DEFAULT.search(text):
                     self.fail(path, "option-text", f"the description of '{row.name}' spells out a default")
-                found = VARIABLE.search(text)
+                found = help_.variable(text)
                 if found:
-                    self.fail(path, "option-text", f"the description of '{row.name}' names '{found.group(0)}'")
+                    self.fail(path, "option-text", f"the description of '{row.name}' names '{found}'")
+                if MARKUP.search(text):
+                    self.fail(path, "option-text", f"the description of '{row.name}' has markup")
         if help_.command_rows() or not path:
             return
         usage = help_.usage()
@@ -467,24 +521,27 @@ class Check:
             self.fail(path, "summaries", f"{what} does not start with a capital")
 
     def options(self, path, help_):
-        rows = help_.rows("Options") + help_.rows("Target options")
+        own = help_.rows("Options")
+        rows = own + help_.rows("Target options")
         longs = []
-        for row in rows:
+        for index, row in enumerate(rows):
             short = re.match(r"-([A-Za-z0-9])\b", row.name)
             long = re.search(r"--([a-z0-9][a-z0-9-]*)", row.name)
             short, long = (short.group(1) if short else None), (long.group(1) if long else None)
-            longs.append(long)
+            if index < len(own):
+                longs.append(long)
             text = without_notes(row.text)
             if long in FIXED_OPTIONS:
                 want_short, texts = FIXED_OPTIONS[long]
                 if text not in texts:
                     self.fail(path, "common-options", f"'--{long}' is described '{text}', not '{sorted(texts)[0]}'")
-                if want_short and short not in (None, want_short):
-                    self.fail(path, "common-options", f"'--{long}' takes '-{short}', not '-{want_short}'")
+                if short not in (None, want_short):
+                    want = f"'-{want_short}'" if want_short else "no short form"
+                    self.fail(path, "common-options", f"'--{long}' takes '-{short}', not {want}")
             if short in FIXED_SHORTS and long != FIXED_SHORTS[short]:
                 self.fail(path, "common-options", f"'-{short}' belongs to '--{FIXED_SHORTS[short]}', not '{row.name}'")
         if "help" not in longs:
-            self.fail(path, "common-options", "has no '-h, --help'")
+            self.fail(path, "common-options", "has no '-h, --help' under 'Options:'")
             return
         after = longs[longs.index("help") + 1 :]
         if after not in ([], ["version"]) or (after and path):
@@ -501,15 +558,18 @@ class Check:
                     self.fail(path, "command-groups", f"'{row.name}' is under both '{seen[row.name]}:' and '{heading}:'")
                 seen[row.name] = heading
                 self.summary([*path, row.name], "its listed summary", row.text)
-                if len(row.line) > LISTING_COLUMNS:
-                    self.fail([*path, row.name], "summaries", f"its listing line is {len(row.line)} columns, over {LISTING_COLUMNS}")
+                widest = max(len(line) for line in row.lines)
+                if widest > LISTING_COLUMNS:
+                    self.fail([*path, row.name], "summaries", f"its listing line is {widest} columns, over {LISTING_COLUMNS}")
+                if len(row.lines) > 1:
+                    self.fail([*path, row.name], "summaries", "its listed summary wraps onto another line")
         names = [heading for heading, _ in groups]
         if path:
             if len(seen) > 10 and names == ["Commands"]:
                 self.fail(path, "command-groups", f"lists {len(seen)} commands under 'Commands:' without headings")
             if len(seen) <= 10 and names != ["Commands"]:
                 self.fail(path, "command-groups", f"lists {len(seen)} commands under headings, not 'Commands:'")
-        if (not path or names != ["Commands"]) and names[-1] != "Help":
+        if (not path or "Help" in names) and names[-1] != "Help":
             self.fail(path, "command-groups", "'Help:' is not the last heading")
         if not path:
             helps = dict(groups).get("Help", [])
@@ -527,15 +587,32 @@ class Check:
             reasons.append("takes a repeated argument")
         if re.search(r"<[^>]*=[^>]*>", usage + " " + " ".join(r.name for r in help_.rows("Options"))):
             reasons.append("takes a KEY=VALUE value")
-        lines = [row.line.strip() for row in help_.rows("Examples")]
-        examples = [line for line in lines if line.split()[:1] == [self.program]]
+        examples = []
+        pending = ""
+        for kind, name, block in help_.parts:
+            if name != "Examples":
+                continue
+            for line in block[1:]:
+                text = pending + line.strip()
+                if text.endswith("\\"):
+                    pending = text[:-1].rstrip() + " "
+                    continue
+                pending = ""
+                if text.startswith("$ "):
+                    text = text[2:]
+                if not text or text.startswith("#"):
+                    continue
+                if text.split()[0] != self.program:
+                    self.fail(path, "examples", f"'{text}' is not a command line of {self.program}")
+                    continue
+                examples.append(text)
         if reasons and not examples:
             self.fail(path, "examples", f"has no example, but {reasons[0]}")
         if len(examples) > 3:
             self.fail(path, "examples", f"has {len(examples)} examples, more than three")
         for example in examples:
             try:
-                words = shlex.split(example)[1:]
+                words = shlex.split(example, comments=True)[1:]
             except ValueError as error:
                 self.fail(path, "examples", f"'{example}' is not a command line: {error}")
                 continue
@@ -637,7 +714,12 @@ def main(argv):
         print("For help, run 'cli-conformance.py --help'.", file=sys.stderr)
         return 2
     check = Check(command, skip, no_descend)
-    check.run()
+    try:
+        check.run()
+    except Unrunnable as error:
+        print(f"error: {error}", file=sys.stderr)
+        print("For help, run 'cli-conformance.py --help'.", file=sys.stderr)
+        return 2
     for line in check.failures:
         print(line)
     return 1 if check.failures else 0
