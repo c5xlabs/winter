@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod checks;
+mod conformance;
 mod notes;
 mod notices;
 mod release;

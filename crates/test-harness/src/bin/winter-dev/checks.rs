@@ -1,6 +1,7 @@
 //! The named verification operations and the runner shared by `check`, `format`, `lint`,
 //! `architecture` and `notes check`. One ordered list owns every operation; each verb runs its slice.
 
+use super::conformance;
 use super::tools::{self, Tool};
 use super::{
     Configuration, Tier, build, cargo, cargo_plain, checked, features, metadata_bytes, notes,
@@ -20,6 +21,7 @@ pub enum Slice {
     Notices,
     Dist,
     Build,
+    Conformance,
     Test,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +40,7 @@ pub enum Op {
     NoticesCheck,
     DistGenerateCheck,
     Build(Configuration),
+    CliConformance,
     Test(Tier, Configuration),
 }
 
@@ -84,6 +87,7 @@ impl Op {
             Op::NoticesCheck => "notices-check".into(),
             Op::DistGenerateCheck => "dist-generate-check".into(),
             Op::Build(c) => format!("build-{}", config_name(c)),
+            Op::CliConformance => "cli-conformance".into(),
             Op::Test(t, c) => format!(
                 "test-{}-{}",
                 match t {
@@ -111,6 +115,7 @@ pub fn slice(which: Slice) -> Vec<Op> {
         Slice::Notices => vec![Op::NoticesCheck],
         Slice::Dist => vec![Op::DistGenerateCheck],
         Slice::Build => BOTH.into_iter().map(Op::Build).collect(),
+        Slice::Conformance => vec![Op::CliConformance],
         Slice::Test => TIERS
             .into_iter()
             .flat_map(|t| BOTH.into_iter().map(move |c| Op::Test(t, c)))
@@ -128,6 +133,7 @@ pub fn all() -> Vec<Op> {
         Slice::Notices,
         Slice::Dist,
         Slice::Build,
+        Slice::Conformance,
         Slice::Test,
     ]
     .into_iter()
@@ -194,6 +200,7 @@ pub fn execute(root: &Path, op: Op, cancel: &AtomicBool) -> Result<(), String> {
         Op::NoticesCheck => notices::check(root, cancel),
         Op::DistGenerateCheck => release::generate_check(root, cancel),
         Op::Build(c) => build(root, c, cancel).map(|_| ()),
+        Op::CliConformance => conformance::check(root, cancel),
         Op::Test(t, c) => test(root, t, c, None, cancel),
     }
 }
@@ -305,6 +312,7 @@ mod tests {
             Slice::Notices,
             Slice::Dist,
             Slice::Build,
+            Slice::Conformance,
             Slice::Test,
         ] {
             expected.extend(slice(s));
@@ -338,6 +346,7 @@ mod tests {
                 "dist-generate-check",
                 "build-production",
                 "build-development",
+                "cli-conformance",
                 "test-unit-production",
                 "test-unit-development",
                 "test-component-production",

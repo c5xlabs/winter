@@ -4,8 +4,8 @@ Tier meanings are owned by [testing.md](../standards/testing.md); method IDs by 
 
 ## Fresh checkout
 
-This walkthrough needs no Python, installation, services or credentials. Python 3 is needed only for the `winter:manual`
-exercise.
+This walkthrough needs no Python, installation, services or credentials. Python 3.11 or newer is needed for `cargo dev
+check` and for the `winter:manual` exercise.
 
 1. `./scripts/bootstrap-dev.sh` (network required).
 2. `cargo dev build --configuration production`
@@ -16,7 +16,8 @@ exercise.
 ## Setup and commands
 
 Host prerequisites: rustup 1.28 or newer, a C linker toolchain (`cc`), on Linux also `gcc` (which `ring` uses for the
-musl targets), Bash, curl, tar, `xz`, `jq` usable with an isolated `HOME`, and `sha256sum` or `shasum`.
+musl targets), Bash, curl, tar, `xz`, `jq` usable with an isolated `HOME`, `sha256sum` or `shasum`, and `python3` 3.11
+or newer for the command-line style check.
 
 Run `./scripts/bootstrap-dev.sh` explicitly once per checkout, with network access. It installs the pinned Rust
 toolchain, fetches locked crates, installs tools pinned in `dev-tools.env` into `.tools/`, and warms dprint's plugin
@@ -61,12 +62,13 @@ wrapper does the same from any working directory, selecting this checkout's pinn
 `bash-syntax-bootstrap`, `bash-syntax-release-body`, `bash-syntax-release-check`, `bash-syntax-release-smoke`,
 `bash-syntax-release-verify`, `bash-syntax-release-formula`, `bash-syntax-winter-cli`, `architecture-self-test`,
 `architecture-allowlist`, `notes-check`, `notices-check`, `dist-generate-check`, `build-production`,
-`build-development`, then the unit, component and service tiers in both configurations. It prints `winter-dev: [i/N]
-<name>` before each operation and `ok` or `FAILED` after it with the failed operation's retained diagnostics, keeps
-going after a failure, and ends with `winter-dev: failed checks: <names>` and exit 1. `format`, `lint`, `architecture`
-and `notes check` run their slice of the same list. They and `check` never rewrite files; the writers are `cargo dev
-format --write` (`cargo fmt --all` and `dprint fmt`), `cargo dev notes cut` and `cargo dev notices`. Extra arguments are
-a usage error (exit 2); failed checks, missing prerequisites, timeouts and orchestration failures exit 1.
+`build-development`, `cli-conformance`, then the unit, component and service tiers in both configurations. It prints
+`winter-dev: [i/N] <name>` before each operation and `ok` or `FAILED` after it with the failed operation's retained
+diagnostics, keeps going after a failure, and ends with `winter-dev: failed checks: <names>` and exit 1. `format`,
+`lint`, `architecture` and `notes check` run their slice of the same list. They and `check` never rewrite files; the
+writers are `cargo dev format --write` (`cargo fmt --all` and `dprint fmt`), `cargo dev notes cut` and `cargo dev
+notices`. Extra arguments are a usage error (exit 2); failed checks, missing prerequisites, timeouts and orchestration
+failures exit 1.
 
 Before using a pinned tool, the driver verifies it with a bounded version probe of `.tools/bin/<tool>` against
 `dev-tools.env`, and checks that `cargo fmt` and `cargo clippy` exist in the pinned toolchain. A missing or mismatched
@@ -75,6 +77,16 @@ never installs or downloads anything (`RUSTUP_AUTO_INSTALL=0`, and dprint and ca
 missing dprint plugin cache entry fails with the same guidance). actionlint runs with its shellcheck and pyflakes
 integrations disabled, so unrelated tools on `PATH` cannot change the result. After bootstrap `cargo dev check` runs
 offline and without services.
+
+`cli-conformance` runs `scripts/cli-conformance.py` on the production launcher with no assertion skipped, listing
+`workspace`, `hub` and `runner` with `--no-descend` because each is another executable. The script needs only Python
+3.11 and reads the command tree from printed help; `scripts/cli-conformance.py --help` names its assertions and the
+forms it runs. Every run has an empty home and working directory, no inherited `WINTER_`, `WH_`, `WR_` or `BLIZZARD_`
+variable, service addresses and proxies on a closed loopback port, and a time limit. Where `unshare --user
+--map-root-user --net` works, as on most Linux hosts, the whole check runs in a network namespace with no usable
+interface, so a pass shows it needed no network; elsewhere, such as on macOS, only that isolation applies. Its fixture
+CLI, `scripts/cli-conformance-fixture/cli.py`, breaks one assertion per variant, and the unit tier's
+`conformance::tests` prove each failure names the command and the assertion.
 
 `notes-check` (`cargo dev notes check`) validates every file under `changes/` against
 [the change note format](../../changes/README.md), and that each released directory has its `CHANGELOG.md` section. Each

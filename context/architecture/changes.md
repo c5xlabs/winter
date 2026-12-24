@@ -16,7 +16,9 @@ CLI, so using one changes what existing invocations run and is not routine.
    (`winter:component-test`); an executable case in `crates/test-harness/tests/service.rs` (`winter:service-test`).
 
 Gate a development-only command behind `#[cfg(feature = "dev-sample")]`, as `sample` is, and verify it with
-`winter:sample-test` too. Finish with `winter:check`.
+`winter:sample-test` too. Finish with `winter:check`, whose `cli-conformance` holds the new command's help, examples and
+usage errors to the command-line style; build a usage error with `usage::usage_error` or `usage::clap_failure`, never
+clap's own rendering.
 
 ## Changing dispatch
 
