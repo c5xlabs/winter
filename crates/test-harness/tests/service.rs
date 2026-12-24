@@ -353,6 +353,43 @@ fn executable_unknown_arguments() {
     clean(&fixture);
 }
 
+#[test]
+fn executable_suggests_a_mistyped_tool() {
+    let input = inputs();
+    let fixture = isolated();
+    let marker = fixture.path().join("cwd/decoy-ran");
+    executable(
+        &fixture,
+        &fixture.path().join("bin/winter"),
+        b"#!/bin/sh\nprintf ran > \"$MARKER\"\n",
+    );
+    let mut call = fixture.invocation(&input.cli);
+    call.args = args(&["wrkspace"]);
+    call.env
+        .insert("MARKER".into(), marker.clone().into_os_string());
+    let result = invoke(call).unwrap();
+    assert_eq!(result.termination, Termination::Code(2));
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr),
+        "error: unknown command 'wrkspace'\n\
+         tip: did you mean 'workspace'?\n\
+         Usage: winter [OPTIONS] <COMMAND> [ARG]...\n\
+         For help, run 'winter --help'.\n"
+    );
+    assert!(!marker.exists(), "a suggestion ran");
+    let topics = run(&fixture, &input.cli, args(&["context", "topics"]));
+    assert_eq!(topics.termination, Termination::Code(0));
+    let listing = String::from_utf8_lossy(&topics.stdout);
+    for topic in ["offline", "legacy", "variables", "exit-codes"] {
+        assert!(
+            listing.contains(&format!("winter context {topic} ")),
+            "{listing}"
+        );
+    }
+    clean(&fixture);
+}
+
 #[cfg(not(feature = "dev-sample"))]
 #[test]
 fn production_rejects_commands_and_decoys() {

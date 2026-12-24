@@ -19,6 +19,10 @@ use crate::legacy::{LegacyError, LegacyRequest};
 #[cfg(feature = "dev-sample")]
 use crate::sample::{LaunchError, SAMPLE_PATH_ENV, SampleRequest};
 use crate::selection::Version;
+use usage::{clap_failure, close, usage_error};
+
+mod usage;
+
 use crate::versions::{
     AvailableError, AvailableRow, CacheError, ChangeError, Choice, CommitError, Current,
     DefaultError, DefaultWrite, DiscoveryError, FetchWarning, Installation, LaunchFailure,
@@ -59,6 +63,8 @@ pub enum Control {
     ContextHelp,
     /// A built-in guide, or the overview naming them.
     Context(Guide),
+    /// The listing of every guide.
+    ContextTopics,
 }
 
 /// A built-in guide `winter context` prints.
@@ -70,20 +76,37 @@ pub enum Guide {
     Offline,
     /// The Python commands the launcher still forwards.
     Legacy,
+    /// Every environment variable the launcher reads.
+    Variables,
+    /// What each exit code of the launcher means.
+    ExitCodes,
 }
 
+/// The argument of `winter context` that lists the guides rather than printing one.
+const TOPICS_LISTING: &str = "topics";
+
 impl Guide {
-    /// The topics, in the order the overview names them, with their summaries.
-    const TOPICS: [(Guide, &'static str, &'static str); 2] = [
+    /// The topics, in the order the overview names them, with when to read each.
+    const TOPICS: [(Guide, &'static str, &'static str); 4] = [
         (
             Guide::Offline,
             "offline",
-            "Run on installed versions only, contacting no release source",
+            "Working without a network, on installed versions only",
         ),
         (
             Guide::Legacy,
             "legacy",
-            "Run the Python commands of a legacy workspace",
+            "Running the Python commands of a legacy workspace",
+        ),
+        (
+            Guide::Variables,
+            "variables",
+            "Setting an environment variable the launcher reads",
+        ),
+        (
+            Guide::ExitCodes,
+            "exit-codes",
+            "Telling what an exit code of the launcher means",
         ),
     ];
 
@@ -158,7 +181,7 @@ pub struct Reply {
     pub exit_code: u8,
 }
 
-/// A command-line usage error carrying clap's rendered diagnostic.
+/// A command-line usage error, rendered in the form of `usage.rs`.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct UsageError(String);
@@ -218,30 +241,72 @@ fn command_groups(version_commands: &[Command], help_commands: &[Command]) -> St
     groups.join("\n")
 }
 
+/// Lays a subcommand's help out as summary, description, usage, arguments, options, then
+/// examples, each part only when it has one.
+fn laid_out(command: Command, description: &str, examples: &[&str]) -> Command {
+    let mut template = String::from("{about}\n\n");
+    if !description.is_empty() {
+        template.push_str(description);
+        template.push_str("\n\n");
+    }
+    template.push_str("{usage-heading} {usage}\n\n{all-args}");
+    if !examples.is_empty() {
+        template.push_str("\n\nExamples:\n");
+        for example in examples {
+            template.push_str(&format!("  {example}\n"));
+        }
+    }
+    command.help_template(template)
+}
+
+/// The argument naming a tool, `required` or optional.
+fn role_arg(required: bool, help: &'static str) -> Arg {
+    Arg::new("role")
+        .value_name("ROLE")
+        .value_parser(role_parser())
+        .required(required)
+        .help(help)
+}
+
 /// The `help` command: answered by `help_route`, registered for its own help.
 fn help_command() -> Command {
-    Command::new("help")
+    let command = Command::new("help")
         .about("Show the help of a command")
         .override_usage("winter help [COMMAND [ARG]...]")
-        .after_help(
-            "A tool is handed the rest with --help appended: 'winter help workspace env' runs\n\
-             'winter workspace env --help'. Without a command, prints the launcher's help.",
+        .arg(
+            Arg::new("command")
+                .value_name("COMMAND")
+                .help("The command whose help to print, a tool or a launcher command"),
         )
+        .arg(
+            Arg::new("args")
+                .value_name("ARG")
+                .num_args(0..)
+                .help("A tool's command and arguments, handed to it with --help appended"),
+        );
+    laid_out(
+        command,
+        "A tool is handed the rest with --help appended: 'winter help workspace env' runs\n\
+         'winter workspace env --help'. Without a command, prints the launcher's help.",
+        &["winter help install", "winter help workspace env"],
+    )
 }
 
 /// The `context` command: answered by `context_route`, registered for its own help.
 fn context_command() -> Command {
-    let topics = Guide::TOPICS
-        .iter()
-        .map(|(_, topic, _)| *topic)
-        .collect::<Vec<_>>()
-        .join(", ");
-    Command::new("context")
+    let command = Command::new("context")
         .about("Read built-in guides by topic")
         .override_usage("winter context [TOPIC]")
-        .after_help(format!(
-            "Topics: {topics}. Without a topic, prints an overview naming them."
-        ))
+        .arg(
+            Arg::new("topic")
+                .value_name("TOPIC")
+                .help("The guide to print, or topics to list every guide"),
+        );
+    laid_out(
+        command,
+        "Without a topic, prints an overview that names the guides.",
+        &[],
+    )
 }
 
 fn command(identity: &CliIdentity) -> Command {
@@ -304,50 +369,35 @@ fn role_parser() -> impl TypedValueParser<Value = Role> {
 }
 
 fn uninstall_command() -> Command {
-    Command::new("uninstall")
+    let command = Command::new("uninstall")
         .about("Remove an installed version that is not selected")
-        .arg(
-            Arg::new("role")
-                .value_name("ROLE")
-                .value_parser(role_parser())
-                .required(true)
-                .hide_possible_values(true)
-                .help("workspace, hub or runner"),
-        )
+        .arg(role_arg(true, "The tool"))
         .arg(
             Arg::new("version")
                 .value_name("VERSION")
                 .value_parser(Version::parse)
                 .required(true)
                 .help("The installed version to remove; nothing here may select it"),
-        )
+        );
+    laid_out(
+        command,
+        "Refuses a version that a workspace pin, a .winterrc or your default selects.",
+        &["winter uninstall hub 0.2.0"],
+    )
 }
 
 /// The `which` subcommand: exactly one role.
 fn which_command() -> Command {
     Command::new("which")
         .about("Print the path of the executable a tool runs here")
-        .arg(
-            Arg::new("role")
-                .value_name("ROLE")
-                .value_parser(role_parser())
-                .required(true)
-                .hide_possible_values(true)
-                .help("workspace, hub or runner"),
-        )
+        .arg(role_arg(true, "The tool"))
 }
 
 /// The `list` subcommand: an optional role, and `--available` only with one.
 fn list_command() -> Command {
     Command::new("list")
         .about("List installed versions, or the releases available for a tool")
-        .arg(
-            Arg::new("role")
-                .value_name("ROLE")
-                .value_parser(role_parser())
-                .hide_possible_values(true)
-                .help("workspace, hub or runner; omit it to list every role"),
-        )
+        .arg(role_arg(false, "The tool; omit it to list every tool"))
         .arg(
             Arg::new("available")
                 .long("available")
@@ -360,17 +410,10 @@ fn list_command() -> Command {
 /// The `run` subcommand: a role and an exact version, then `--` and the component's arguments.
 /// The parser reads only the tokens before the delimiter.
 fn run_command() -> Command {
-    Command::new("run")
+    let command = Command::new("run")
         .about("Run one exact version of a tool, whatever is selected")
         .override_usage("winter run <ROLE> <VERSION> -- [ARG]...")
-        .arg(
-            Arg::new("role")
-                .value_name("ROLE")
-                .value_parser(role_parser())
-                .required(true)
-                .hide_possible_values(true)
-                .help("workspace, hub or runner"),
-        )
+        .arg(role_arg(true, "The tool"))
         .arg(
             Arg::new("version")
                 .value_name("VERSION")
@@ -378,30 +421,32 @@ fn run_command() -> Command {
                 .required(true)
                 .help("The exact release version, MAJOR.MINOR.PATCH[-PRERELEASE]"),
         )
-        .after_help(
-            "Every ARG after the required `--` is handed to the component unchanged.\n\
-             A version that is not installed is installed first.\n\
-             No selection or default is read or saved. Offline, only a cached release runs.",
-        )
+        .arg(
+            Arg::new("args")
+                .value_name("ARG")
+                .num_args(0..)
+                .last(true)
+                .help("Handed to the tool unchanged; the -- before them is required"),
+        );
+    laid_out(
+        command,
+        "A version that is not installed is installed first. No selection or default is read or\n\
+         saved. Offline, only a cached release runs.",
+        &["winter run hub 0.3.0 -- --version"],
+    )
 }
+
 /// The `use` subcommand: a role and exactly one of a version, `latest` or `--clear`.
 fn use_command() -> Command {
-    Command::new("use")
+    let command = Command::new("use")
         .about("Set or clear your default version of a tool")
         .override_usage("winter use <ROLE> <VERSION | latest | --clear>")
-        .arg(
-            Arg::new("role")
-                .value_name("ROLE")
-                .value_parser(role_parser())
-                .required(true)
-                .hide_possible_values(true)
-                .help("workspace, hub or runner"),
-        )
+        .arg(role_arg(true, "The tool"))
         .arg(
             Arg::new("version")
                 .value_name("VERSION")
                 .value_parser(wanted)
-                .help("The exact release version, or `latest` for the latest stable release"),
+                .help("The exact release version, or latest for the latest stable release"),
         )
         .arg(
             Arg::new("clear")
@@ -414,46 +459,48 @@ fn use_command() -> Command {
                 .args(["version", "clear"])
                 .required(true)
                 .multiple(false),
-        )
-        .after_help(
-            "Installs the release first if it is not cached, then saves its exact version in your \
-             user\nconfiguration only. A workspace pin or .winterrc selecting ROLE still wins.",
-        )
+        );
+    laid_out(
+        command,
+        "Installs the release first if it is not cached, then saves its exact version in your user\n\
+         configuration only. A workspace pin or .winterrc selecting ROLE still wins.",
+        &[
+            "winter use hub 0.3.0",
+            "winter use hub latest",
+            "winter use hub --clear",
+        ],
+    )
 }
 
 /// The `current` subcommand: no operand.
 fn current_command() -> Command {
-    Command::new("current")
-        .about("Show the version of each tool that runs here, and why")
-        .after_help(
-            "Reads only the selections that win here and inspects only their cached entries;\n\
-             it works offline and installs, runs and saves nothing.",
-        )
+    laid_out(
+        Command::new("current").about("Show the version of each tool that runs here, and why"),
+        "Reads only the selections that win here and inspects only their cached entries;\n\
+         it works offline and installs, runs and saves nothing.",
+        &[],
+    )
 }
 
 /// The `update` subcommand: an optional role and `--check`.
 fn update_command() -> Command {
-    Command::new("update")
+    let command = Command::new("update")
         .about("Move your default versions to the latest stable releases")
         .override_usage("winter update [ROLE] [--check]")
-        .arg(
-            Arg::new("role")
-                .value_name("ROLE")
-                .value_parser(role_parser())
-                .hide_possible_values(true)
-                .help("workspace, hub or runner; every role with a default when omitted"),
-        )
+        .arg(role_arg(false, "The tool; omit it for every default"))
         .arg(
             Arg::new("check")
                 .long("check")
                 .action(ArgAction::SetTrue)
                 .help("Only report newer releases, installing and saving nothing"),
-        )
-        .after_help(
-            "Installs each newer stable release, then saves its exact version in your user \
-             configuration\nonly. A role without a default is skipped. A workspace pin or \
-             .winterrc still wins.",
-        )
+        );
+    laid_out(
+        command,
+        "Installs each newer stable release, then saves its exact version in your user\n\
+         configuration only. A tool without a default is skipped. A workspace pin or .winterrc\n\
+         still wins.",
+        &[],
+    )
 }
 
 /// Reads `latest` or an exact version.
@@ -466,32 +513,41 @@ fn wanted(text: &str) -> Result<Wanted, crate::selection::VersionError> {
 
 /// The `install` subcommand. A version needs the role before it.
 fn install_command() -> Command {
-    let role = role_parser();
-    Command::new("install")
+    let command = Command::new("install")
         .about("Install a version of a tool, or every version selected here")
-        .arg(
-            Arg::new("role")
-                .value_name("ROLE")
-                .value_parser(role)
-                .hide_possible_values(true)
-                .help("workspace, hub or runner; omit it to install every selected version"),
-        )
+        .arg(role_arg(
+            false,
+            "The tool; omit it for every selected version",
+        ))
         .arg(
             Arg::new("version")
                 .value_name("VERSION")
                 .value_parser(wanted)
-                .help("MAJOR.MINOR.PATCH[-PRERELEASE] or latest; omit for ROLE's selection, else latest"),
-        )
+                .help("MAJOR.MINOR.PATCH[-PRERELEASE] or latest; omit it for ROLE's selection"),
+        );
+    laid_out(
+        command,
+        "Without a version, installs the version selected here, or the latest stable release when\n\
+         nothing selects one. Selects nothing itself.",
+        &[
+            "winter install hub 0.3.0",
+            "winter install workspace latest",
+            "winter install",
+        ],
+    )
 }
 
 /// Reads the control a root parser result asks for.
-fn control(parsed: Result<ArgMatches, clap::Error>) -> Result<Control, UsageError> {
+fn control(
+    command: &mut Command,
+    parsed: Result<ArgMatches, clap::Error>,
+) -> Result<Control, UsageError> {
     match parsed {
         Ok(_) => Ok(Control::Help),
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp => Ok(Control::Help),
             ErrorKind::DisplayVersion => Ok(Control::Version),
-            _ => Err(UsageError(err.render().to_string())),
+            _ => Err(clap_failure(command, None, &err)),
         },
     }
 }
@@ -548,8 +604,9 @@ fn take_source_override(
         Some([] | [b'=']) => {
             return Err(usage_error(
                 command,
-                ErrorKind::InvalidValue,
+                None,
                 "'--winter' needs a source path, written '--winter=PATH'",
+                &[],
             ));
         }
         _ => return Ok(None),
@@ -642,13 +699,15 @@ fn select_route(
     }
     if command.find_subcommand(&token).is_some() {
         reject_override(command, source_override.is_some(), &token)?;
-        return answer(control(
-            command.try_get_matches_from_mut(&args[position..]),
-        )?);
+        let parsed = command.try_get_matches_from_mut(&args[position..]);
+        return answer(control(command, parsed)?);
     }
     if !is_legacy_command(&token) {
         if !is_option(&token) {
-            return answer(control(command.try_get_matches_from_mut([&token]))?);
+            let lossy = token.to_string_lossy();
+            let tips = close(&lossy, command_names(command).iter().map(String::as_str));
+            let message = format!("unknown command '{lossy}'");
+            return Err(usage_error(command, None, &message, &tips));
         }
         // An opaque legacy option prefix: its arity is unknown, so only a legacy name counts.
         if !args[position + 1..].iter().any(|t| is_legacy_command(t)) {
@@ -663,7 +722,8 @@ fn select_route(
 }
 
 /// Routes `winter help [COMMAND [ARG]...]`. A tool is handed the rest with `--help` appended; a
-/// launcher command answers its own help.
+/// launcher command answers its own help. A launcher command followed by `-h` or `--help` asks
+/// for the help of `help` itself.
 fn help_route(command: &mut Command, mut rest: Vec<OsString>) -> Result<Route, UsageError> {
     let answer = |control| Ok(Route::Foundation(Request::Control(control)));
     let Some(name) = rest.first().cloned() else {
@@ -674,18 +734,15 @@ fn help_route(command: &mut Command, mut rest: Vec<OsString>) -> Result<Route, U
         rest.push(OsString::from("--help"));
         return Ok(Route::Modern(DispatchRequest { role, args: rest }));
     }
-    if let Some(extra) = rest.get(1) {
-        return Err(usage_error(
-            command,
-            ErrorKind::UnknownArgument,
-            &format!(
-                "unexpected argument '{}': only a tool's help takes more than a command",
-                extra.to_string_lossy()
-            ),
-        ));
-    }
-    if name == "--help" || name == "-h" || name == "help" {
+    if rest.iter().any(|token| token == "--help" || token == "-h") || name == "help" {
         return answer(Control::HelpHelp);
+    }
+    if let Some(extra) = rest.get(1) {
+        let message = format!(
+            "unexpected argument '{}': only a tool's help takes more than a command",
+            extra.to_string_lossy()
+        );
+        return Err(usage_error(command, Some("help"), &message, &[]));
     }
     if name == "context" {
         return answer(Control::ContextHelp);
@@ -700,11 +757,40 @@ fn help_route(command: &mut Command, mut rest: Vec<OsString>) -> Result<Route, U
         return select_route(command, vec![name, OsString::from("--help")], 0, None);
     }
     let lossy = name.to_string_lossy();
-    let message = match Guide::named(&name) {
-        Some(_) => format!("'{lossy}' is a guide; run 'winter context {lossy}'"),
-        None => format!("no command '{lossy}'"),
-    };
-    Err(usage_error(command, ErrorKind::InvalidSubcommand, &message))
+    if is_option(&name) {
+        return Err(unknown_option(command, "help", &lossy));
+    }
+    if Guide::named(&name).is_some() {
+        let message = format!("'{lossy}' is a guide; run 'winter context {lossy}'");
+        return Err(usage_error(command, Some("help"), &message, &[]));
+    }
+    let tips = close(&lossy, command_names(command).iter().map(String::as_str));
+    let message = format!("unknown command '{lossy}'");
+    Err(usage_error(command, Some("help"), &message, &tips))
+}
+
+/// An option that a command answered by its own route does not take: only `-h, --help`.
+fn unknown_option(command: &mut Command, sub: &str, option: &str) -> UsageError {
+    let tips = close(option, ["--help", "-h"]);
+    usage_error(
+        command,
+        Some(sub),
+        &format!("unknown option '{option}'"),
+        &tips,
+    )
+}
+
+/// The names root help lists: the tools, then the registered commands.
+fn command_names(command: &Command) -> Vec<String> {
+    TOOLS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .chain(
+            command
+                .get_subcommands()
+                .map(|sub| sub.get_name().to_owned()),
+        )
+        .collect()
 }
 
 /// Routes `winter context [TOPIC]`.
@@ -714,28 +800,48 @@ fn context_route(command: &mut Command, rest: &[OsString]) -> Result<Route, Usag
         [flag] if flag == "--help" || flag == "-h" => {
             return Ok(Route::Foundation(Request::Control(Control::ContextHelp)));
         }
-        [topic] => Guide::named(topic).ok_or_else(|| {
-            usage_error(
-                command,
-                ErrorKind::InvalidValue,
-                &format!(
-                    "no guide '{}'; run 'winter context' for the topics",
-                    topic.to_string_lossy()
-                ),
-            )
-        })?,
+        [topics] if topics == TOPICS_LISTING => {
+            return Ok(Route::Foundation(Request::Control(Control::ContextTopics)));
+        }
+        [topic] => match Guide::named(topic) {
+            Some(guide) => guide,
+            None if is_option(topic) => {
+                return Err(unknown_option(command, "context", &topic.to_string_lossy()));
+            }
+            None => {
+                let lossy = topic.to_string_lossy();
+                let names = Guide::TOPICS
+                    .iter()
+                    .map(|(_, name, _)| *name)
+                    .chain([TOPICS_LISTING]);
+                let tips = close(&lossy, names);
+                let message = format!("unknown topic '{lossy}'");
+                return Err(usage_error(command, Some("context"), &message, &tips));
+            }
+        },
         [_, extra, ..] => {
-            return Err(usage_error(
-                command,
-                ErrorKind::UnknownArgument,
-                &format!(
-                    "unexpected argument '{}': 'winter context' takes one topic",
-                    extra.to_string_lossy()
-                ),
-            ));
+            let message = format!(
+                "unexpected argument '{}': 'winter context' takes one topic",
+                extra.to_string_lossy()
+            );
+            return Err(usage_error(command, Some("context"), &message, &[]));
         }
     };
     Ok(Route::Foundation(Request::Control(Control::Context(guide))))
+}
+
+/// The listing of every guide, one per line: the command that prints it and when to read it.
+fn topics_text() -> String {
+    let commands: Vec<String> = Guide::TOPICS
+        .iter()
+        .map(|(_, topic, _)| format!("winter context {topic}"))
+        .collect();
+    let width = commands.iter().map(String::len).max().unwrap_or(0);
+    commands
+        .iter()
+        .zip(Guide::TOPICS)
+        .map(|(command, (_, _, when))| format!("{command:<width$}  {when}\n"))
+        .collect()
 }
 
 /// The text of a built-in guide, Markdown opening with its title.
@@ -743,13 +849,67 @@ fn guide_text(guide: Guide) -> String {
     match guide {
         Guide::Overview => {
             let mut text = String::from(
-                "# Winter launcher guides\n\nRun `winter context <TOPIC>` to read one.\n\n",
+                "# Winter launcher guides\n\nRun `winter context <TOPIC>` to read one, and \
+                 `winter context topics` to list them.\n\n",
             );
-            for (_, topic, summary) in Guide::TOPICS {
-                text.push_str(&format!("- `{topic}`: {summary}\n"));
+            for (_, topic, when) in Guide::TOPICS {
+                text.push_str(&format!("- `{topic}`: {when}\n"));
             }
             text
         }
+        Guide::Variables => format!(
+            "# Environment variables\n\n\
+             The launcher reads these. A tool it runs reads its own; see that tool's guides.\n\n\
+             | Variable | Effect | When unset |\n\
+             | --- | --- | --- |\n\
+             | `{OFFLINE_VARIABLE}` | `1` keeps every command that inherits it from contacting a \
+             release source, as `--offline` does; `0` or empty allows it, and any other value is \
+             refused with exit 2 | Release sources are contacted |\n\
+             | `XDG_CONFIG_HOME` | Holds your default versions in `winter/config.toml` | \
+             `~/.config` |\n\
+             | `XDG_CACHE_HOME` | Holds installed releases in `winter/versions`, and their locks | \
+             `~/.cache` |\n\
+             | `HOME` | Locates the two directories above when they are unset | Required then |\n\
+             | `GITHUB_TOKEN` | Authenticates release lookups, raising GitHub's rate limit | \
+             Lookups are anonymous |\n\
+             | `HTTPS_PROXY`, `https_proxy` | The proxy for release lookups and downloads | No \
+             proxy |\n\
+             | `NO_PROXY`, `no_proxy` | The hosts reached without the proxy | Every host uses it |\n\
+             | `SSL_CERT_FILE`, `SSL_CERT_DIR` | The certificates trusted for release sources | \
+             The host's store |\n\
+             | `WINTER_RELEASE_DOWNLOAD_URL` | Replaces the base of release downloads: an \
+             `https://` URL, or `http://` on a loopback host | GitHub |\n\
+             | `WINTER_RELEASE_API_URL` | Replaces the base of release lookups, as above | \
+             GitHub's API |\n\
+             | `WINTER_WORKSPACE_RELEASE_REPO`, `WINTER_HUB_RELEASE_REPO`, \
+             `WINTER_RUNNER_RELEASE_REPO` | An `owner/repo` fork that an exact `winter install \
+             <ROLE> <VERSION>` of that tool installs from, into its own cache home | The official \
+             repository |\n\
+             | `PATH` | Finds `uv`, which prepares a legacy workspace's Python environment | \
+             Required for legacy commands |\n\n\
+             The launcher sets `WINTER_INVOKED_AS` for the tool it runs, and never reads it.\n"
+        ),
+        Guide::ExitCodes => String::from(
+            "# Exit codes\n\n\
+             Once the launcher has handed over to a tool, the tool's own exit code is the \
+             launcher's: the tool replaces the launcher's process. The codes below are the ones \
+             the launcher returns itself.\n\n\
+             | Code | Means |\n\
+             | --- | --- |\n\
+             | `0` | The command did what was asked, including printing help or a guide |\n\
+             | `1` | It failed or was refused, such as an install that could not finish or a \
+             version that is still selected |\n\
+             | `2` | The command line is wrong: an unknown command, option or topic, a value \
+             the command does not accept, a missing argument, an invalid `WINTER_OFFLINE`, or a \
+             legacy command that the workspace has not turned on |\n\
+             | `126` | The tool could not be started: an invalid configuration or cached release, \
+             or a home directory that cannot be found |\n\
+             | `127` | No version of the tool is selected or installed, or the legacy Python \
+             environment is missing |\n\
+             | `128+N` | Preparing a legacy workspace was ended by signal `N` |\n\n\
+             When preparing a legacy workspace fails with a code of its own, the launcher returns \
+             that code.\n",
+        ),
         Guide::Offline => format!(
             "# Offline\n\n\
              `winter --offline <COMMAND>` uses installed versions only: no release source is \
@@ -793,7 +953,7 @@ fn uninstall_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, 
         Err(err) if err.kind() == ErrorKind::DisplayHelp => {
             Request::Control(Control::UninstallHelp)
         }
-        Err(err) => return Err(UsageError(err.render().to_string())),
+        Err(err) => return Err(clap_failure(command, Some("uninstall"), &err)),
     };
     Ok(Route::Foundation(request))
 }
@@ -812,7 +972,7 @@ fn install(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageErr
             Request::Install(named.unwrap_or(InstallTarget::SelectedRoles))
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::InstallHelp),
-        Err(err) => return Err(UsageError(err.render().to_string())),
+        Err(err) => return Err(clap_failure(command, Some("install"), &err)),
     };
     Ok(Route::Foundation(request))
 }
@@ -828,7 +988,7 @@ fn which_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, Usag
             Request::Manage(Management::Which(role))
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::WhichHelp),
-        Err(err) => return Err(UsageError(err.render().to_string())),
+        Err(err) => return Err(clap_failure(command, Some("which"), &err)),
     };
     Ok(Route::Foundation(request))
 }
@@ -847,7 +1007,7 @@ fn list_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, Usage
             })
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::ListHelp),
-        Err(err) => return Err(UsageError(err.render().to_string())),
+        Err(err) => return Err(clap_failure(command, Some("list"), &err)),
     };
     Ok(Route::Foundation(request))
 }
@@ -857,7 +1017,7 @@ fn current_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, Us
     let request = match command.try_get_matches_from_mut(tokens) {
         Ok(_) => Request::Manage(Management::Current),
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::CurrentHelp),
-        Err(err) => return Err(UsageError(err.render().to_string())),
+        Err(err) => return Err(clap_failure(command, Some("current"), &err)),
     };
     Ok(Route::Foundation(request))
 }
@@ -880,18 +1040,11 @@ fn run_route(command: &mut Command, mut tokens: Vec<OsString>) -> Result<Route, 
         Err(err) if err.kind() == ErrorKind::DisplayHelp => {
             return Ok(Route::Foundation(Request::Control(Control::RunHelp)));
         }
-        Err(err) => return Err(UsageError(err.render().to_string())),
+        Err(err) => return Err(clap_failure(command, Some("run"), &err)),
     };
     let Some(args) = tail else {
-        let run = command
-            .find_subcommand_mut("run")
-            .expect("the subcommand is registered");
         let message = "the component arguments must follow '--', even when there are none";
-        return Err(UsageError(
-            run.error(ErrorKind::MissingRequiredArgument, message)
-                .render()
-                .to_string(),
-        ));
+        return Err(usage_error(command, Some("run"), message, &[]));
     };
     let matches = matches
         .subcommand_matches("run")
@@ -926,7 +1079,7 @@ fn use_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, UsageE
             Request::Manage(Management::Use { role, choice })
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::UseHelp),
-        Err(err) => return Err(UsageError(err.render().to_string())),
+        Err(err) => return Err(clap_failure(command, Some("use"), &err)),
     };
     Ok(Route::Foundation(request))
 }
@@ -945,7 +1098,7 @@ fn update_route(command: &mut Command, tokens: &[OsString]) -> Result<Route, Usa
             })
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Request::Control(Control::UpdateHelp),
-        Err(err) => return Err(UsageError(err.render().to_string())),
+        Err(err) => return Err(clap_failure(command, Some("update"), &err)),
     };
     Ok(Route::Foundation(request))
 }
@@ -960,14 +1113,14 @@ fn inspect(
     if let Ok(matches) = &parsed {
         // A platform command counts only at the leading position.
         if let Some(name) = matches.subcommand_name() {
-            let message = format!("unexpected argument '{name}' found");
-            return Err(usage_error(command, ErrorKind::UnknownArgument, &message));
+            let message = format!("unexpected argument '{name}'");
+            return Err(usage_error(command, None, &message, &[]));
         }
         if overridden {
             return Err(override_without_command(command));
         }
     }
-    control(parsed).map(|control| Route::Foundation(Request::Control(control)))
+    control(command, parsed).map(|control| Route::Foundation(Request::Control(control)))
 }
 
 fn is_legacy_command(token: &OsStr) -> bool {
@@ -991,20 +1144,16 @@ fn reject_override(
         "'--winter=PATH' selects a legacy source and cannot be used with '{}'",
         token.display()
     );
-    Err(usage_error(command, ErrorKind::ArgumentConflict, &message))
+    Err(usage_error(command, None, &message, &[]))
 }
 
 fn override_without_command(command: &mut Command) -> UsageError {
     usage_error(
         command,
-        ErrorKind::MissingSubcommand,
+        None,
         "'--winter=PATH' needs a legacy command or 'init'",
+        &[],
     )
-}
-
-/// Renders a platform diagnostic the way the root parser renders its own.
-fn usage_error(command: &mut Command, kind: ErrorKind, message: &str) -> UsageError {
-    UsageError(command.error(kind, message).render().to_string())
 }
 
 /// Renders the reply for a control request.
@@ -1028,6 +1177,7 @@ pub fn control_reply(request: Control, identity: CliIdentity) -> Reply {
         Control::HelpHelp => trimmed(subcommand_help(identity, "help")),
         Control::ContextHelp => trimmed(subcommand_help(identity, "context")),
         Control::Context(guide) => guide_text(guide),
+        Control::ContextTopics => topics_text(),
     };
     Reply {
         stdout: stdout.into_bytes(),
@@ -2196,6 +2346,213 @@ Run 'winter <COMMAND> --help' for a command's details.
         assert_eq!(listed, LEGACY_COMMANDS, "{text}");
     }
 
+    fn usage_text(args: &[&str]) -> String {
+        let reply = usage_reply(classify(argv(args), &ID).expect_err(&format!("{args:?}")));
+        assert!(reply.stdout.is_empty());
+        assert_eq!(reply.exit_code, 2);
+        String::from_utf8(reply.stderr).unwrap()
+    }
+
+    #[test]
+    fn a_mistyped_tool_is_suggested_and_never_run() {
+        assert_eq!(
+            usage_text(&["wrkspace"]),
+            "error: unknown command 'wrkspace'\n\
+             tip: did you mean 'workspace'?\n\
+             Usage: winter [OPTIONS] <COMMAND> [ARG]...\n\
+             For help, run 'winter --help'.\n"
+        );
+        assert_eq!(
+            usage_text(&["instal", "hub"]),
+            "error: unknown command 'instal'\n\
+             tip: did you mean 'install'?\n\
+             Usage: winter [OPTIONS] <COMMAND> [ARG]...\n\
+             For help, run 'winter --help'.\n"
+        );
+    }
+
+    #[test]
+    fn nothing_close_leaves_the_tip_out() {
+        assert_eq!(
+            usage_text(&["zzzzzzzz"]),
+            "error: unknown command 'zzzzzzzz'\n\
+             Usage: winter [OPTIONS] <COMMAND> [ARG]...\n\
+             For help, run 'winter --help'.\n"
+        );
+    }
+
+    #[test]
+    fn usage_errors_name_the_subcommand_usage_and_help() {
+        assert_eq!(
+            usage_text(&["list", "hbu"]),
+            "error: invalid value 'hbu' for '[ROLE]'\n\
+             tip: did you mean 'hub'?\n\
+             Usage: winter list [OPTIONS] [ROLE]\n\
+             For help, run 'winter list --help'.\n"
+        );
+        assert_eq!(
+            usage_text(&["install", "--hlep"]),
+            "error: unknown option '--hlep'\n\
+             tip: did you mean '--help'?\n\
+             Usage: winter install [ROLE] [VERSION]\n\
+             For help, run 'winter install --help'.\n"
+        );
+        assert_eq!(
+            usage_text(&["--oflfine", "install"]),
+            "error: unknown option '--oflfine'\n\
+             tip: did you mean '--offline'?\n\
+             Usage: winter [OPTIONS] <COMMAND> [ARG]...\n\
+             For help, run 'winter --help'.\n"
+        );
+        assert_eq!(
+            usage_text(&["context", "oflfine"]),
+            "error: unknown topic 'oflfine'\n\
+             tip: did you mean 'offline'?\n\
+             Usage: winter context [TOPIC]\n\
+             For help, run 'winter context --help'.\n"
+        );
+        let run = usage_text(&["run", "hub", "1.0.0"]);
+        assert!(
+            run.starts_with("error: the component arguments must follow '--'"),
+            "{run}"
+        );
+        assert!(
+            run.ends_with("For help, run 'winter run --help'.\n"),
+            "{run}"
+        );
+    }
+
+    #[test]
+    fn every_usage_error_has_the_shared_form() {
+        for args in [
+            &["--bogus"][..],
+            &["use", "hub"],
+            &["use", "hub", "1.0.0", "--clear"],
+            &["uninstall", "hub", "nope"],
+            &["which"],
+            &["help", "bogus"],
+            &["help", "offline"],
+            &["context", "a", "b"],
+            &["--winter=x", "list"],
+            &["--winter="],
+        ] {
+            let text = usage_text(args);
+            let lines: Vec<&str> = text.lines().collect();
+            assert!(lines[0].starts_with("error: "), "{args:?}: {text}");
+            assert!(
+                lines[lines.len() - 2].starts_with("Usage: winter"),
+                "{args:?}: {text}"
+            );
+            assert!(
+                lines[lines.len() - 1].starts_with("For help, run 'winter"),
+                "{args:?}: {text}"
+            );
+            assert!(!text.contains("For more information"), "{args:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_legacy_name_still_routes_to_the_legacy_cli() {
+        for name in LEGACY_COMMANDS {
+            let route = classify(argv(&[name]), &ID).expect(name).route;
+            assert!(matches!(route, Route::Legacy(_)), "{name}: {route:?}");
+        }
+    }
+
+    #[test]
+    fn context_topics_lists_each_guide_with_its_command() {
+        let text = String::from_utf8(help_for(argv(&["context", "topics"])).stdout).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), Guide::TOPICS.len(), "{text}");
+        for ((_, topic, when), line) in Guide::TOPICS.iter().zip(&lines) {
+            let (command, rest) = line.split_once("  ").expect("two columns");
+            assert_eq!(command, format!("winter context {topic}"));
+            assert_eq!(rest.trim_start(), *when);
+        }
+        for topic in ["variables", "exit-codes"] {
+            assert!(Guide::named(OsStr::new(topic)).is_some(), "{topic}");
+        }
+    }
+
+    #[test]
+    fn the_variables_guide_names_every_variable_the_launcher_reads() {
+        let text = guide_text(Guide::Variables);
+        for variable in [
+            OFFLINE_VARIABLE,
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "HOME",
+            "GITHUB_TOKEN",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "WINTER_RELEASE_DOWNLOAD_URL",
+            "WINTER_RELEASE_API_URL",
+            "PATH",
+        ] {
+            assert!(
+                text.contains(&format!("`{variable}`")),
+                "{variable}: {text}"
+            );
+        }
+        for role in Role::ALL {
+            let variable = repo_variable(role);
+            assert!(text.contains(&format!("`{variable}`")), "{variable}");
+        }
+    }
+
+    #[test]
+    fn the_exit_codes_guide_covers_the_launcher_codes_and_the_tools() {
+        let text = guide_text(Guide::ExitCodes);
+        for code in ["`0`", "`1`", "`2`", "`126`", "`127`", "`128+N`"] {
+            assert!(text.contains(code), "{code}: {text}");
+        }
+        assert!(text.contains("tool's own exit code"), "{text}");
+    }
+
+    #[test]
+    fn help_of_a_guide_names_its_context_command() {
+        for (_, topic, _) in Guide::TOPICS {
+            let text = usage_text(&["help", topic]);
+            assert!(
+                text.contains(&format!("run 'winter context {topic}'")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_example_in_help_parses_with_help_appended() {
+        for name in [
+            "install",
+            "use",
+            "run",
+            "uninstall",
+            "help",
+            "context",
+            "update",
+        ] {
+            let text = subcommand_help(ID, name);
+            let Some((_, examples)) = text.split_once("Examples:\n") else {
+                continue;
+            };
+            for example in examples.lines().map(str::trim) {
+                let mut words: Vec<&str> = example.split(' ').skip(1).collect();
+                if words
+                    .iter()
+                    .any(|word| Role::ALL.iter().any(|r| r.name() == *word))
+                    && words[0] == "help"
+                {
+                    continue;
+                }
+                let cut = words.iter().position(|w| *w == "--").unwrap_or(words.len());
+                words.insert(cut, "--help");
+                let reply = help_for(argv(&words));
+                assert_eq!(reply.exit_code, 0, "{example}");
+            }
+        }
+    }
+
     #[cfg(not(feature = "dev-sample"))]
     #[test]
     fn help_content_is_production_only() {
@@ -2928,7 +3285,7 @@ Run 'winter <COMMAND> --help' for a command's details.
 
         #[test]
         fn malformed_list_arguments_are_usage_errors() {
-            assert_usage(&["list", "--available"], "--available");
+            assert_usage(&["list", "--available"], "<ROLE>");
             assert_usage(&["list", "fleet"], "fleet");
             assert_usage(&["list", "Hub"], "Hub");
             assert_usage(&["list", "hub", "extra"], "extra");
