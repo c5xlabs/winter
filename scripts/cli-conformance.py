@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a command-line interface against the Winter command-line style.
 
-usage: cli-conformance.py [--skip ASSERTION]... [--no-descend NAME]... -- COMMAND...
+usage: cli-conformance.py [--skip ASSERTION]... [--no-descend NAME]... [--timeout SECONDS] -- COMMAND...
 
 COMMAND is one CLI, such as target/debug/winter, with any leading arguments it needs. The
 check finds the command tree from the help the CLI prints, so it needs nothing from its source.
@@ -10,6 +10,7 @@ exits 1 when there is any, 0 when there is none, and 2 for a mistake in its own 
 
 Options:
   --skip ASSERTION   Leave out one assertion, by its name below; repeatable
+  --timeout SECONDS  How long one run may take before it is killed; 20 when not given
   --no-descend NAME  Check a root command's listing, but not its help: for a command that hands
                      its arguments to another executable, as the launcher's tools do; repeatable
   -h, --help         Print this help
@@ -97,7 +98,13 @@ NOTE = re.compile(r"\s*\[(?:env|default|possible values|aliases): [^\]]*\]\s*$")
 NOTE_LINE = re.compile(r"\[(?:env|default|possible values|aliases): ")
 PLACEHOLDER = re.compile(r"<[^>]*>|\[[A-Z][A-Z0-9_]*\]")
 VARIABLE = re.compile(r"\$[A-Za-z_]|\b[A-Z][A-Z0-9]*_[A-Z0-9_]*[A-Z0-9]\b")
-DEFAULT = re.compile(r"\(default\b|(?<!the )\bdefaults? (?:is|to)\b|\bdefault:|\bby default\b", re.I)
+DEFAULT = re.compile(
+    r"\([Dd]efault\b|\b[Dd]efaults? is\b|(?<![Tt]he )\b[Dd]efaults? to\b|\b[Dd]efault:|\b[Bb]y default\b"
+)
+COMMAND_SLOT = re.compile(r"[<\[](?:SUB)?COMMAND[>\]]")
+# A value with a syntax of its own needs an example.
+SYNTAX_VALUE = re.compile(r"<[^>]*(?:=|PATTERN|GLOB|REGEX|EXPR|QUERY|FILTER|SPEC)[^>]*>")
+POST_KILL_WAIT = 2
 MARKUP = re.compile(r"`|\*\*\S[^*]*\*\*|__\S[^_]*__|\[[^\]]*\]\(|</?[a-z]+>|^#+ |^\s*[-*] ")
 HEADING = re.compile(r"[A-Z][^:]*:")
 NOTE_RANK = {"env": 0, "default": 1, "possible values": 2, "aliases": 3}
@@ -120,6 +127,7 @@ class Usage(Exception):
 
 def parse_arguments(argv):
     skip, no_descend = set(), set()
+    options = {"timeout": TIMEOUT}
     args = list(argv)
     while args:
         arg = args.pop(0)
@@ -131,7 +139,18 @@ def parse_arguments(argv):
         if arg == "--":
             if not args:
                 raise Usage("no COMMAND after '--'")
-            return skip, no_descend, args
+            return skip, no_descend, args, options["timeout"]
+        if arg == "--timeout":
+            if not args:
+                raise Usage("'--timeout' needs a value")
+            value = args.pop(0)
+            try:
+                options["timeout"] = float(value)
+            except ValueError:
+                raise Usage(f"invalid value '{value}' for '--timeout'; give seconds") from None
+            if options["timeout"] <= 0:
+                raise Usage(f"invalid value '{value}' for '--timeout'; give seconds")
+            continue
         if arg in ("--skip", "--no-descend"):
             if not args:
                 raise Usage(f"'{arg}' needs a value")
@@ -166,7 +185,8 @@ class Result:
 
 
 class Runner:
-    def __init__(self, command):
+    def __init__(self, command, timeout=TIMEOUT):
+        self.timeout = timeout
         # Runs start in an empty directory, so each relative path among its words is resolved first.
         self.command = [
             os.path.abspath(word) if os.sep in word and os.path.exists(word) else word
@@ -183,7 +203,9 @@ class Runner:
         self.corpus = set()
 
     def run(self, args, columns=1000):
-        with tempfile.TemporaryDirectory(prefix="cli-conformance-") as scratch:
+        with tempfile.TemporaryDirectory(prefix="cli-conformance-") as made:
+            # Resolved, so PWD and HOME name the directories as the run itself sees them.
+            scratch = os.path.realpath(made)
             home = os.path.join(scratch, "home")
             cwd = os.path.join(scratch, "cwd")
             os.mkdir(home)
@@ -202,14 +224,19 @@ class Runner:
             except OSError as error:
                 raise Unrunnable(f"cannot run '{self.command[0]}': {error.strerror or error}")
             try:
-                stdout, stderr = process.communicate(timeout=TIMEOUT)
+                stdout, stderr = process.communicate(timeout=self.timeout)
             except subprocess.TimeoutExpired:
                 # The whole session, so nothing it started outlives the run.
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                process.communicate()
+                try:
+                    process.communicate(timeout=POST_KILL_WAIT)
+                except subprocess.TimeoutExpired:
+                    # Something outside its session still holds the pipes: abandon them.
+                    for stream in (process.stdout, process.stderr):
+                        stream.close()
                 return Result(None, "", "")
         out = stdout.decode("utf-8", "replace")
         err = stderr.decode("utf-8", "replace")
@@ -250,7 +277,7 @@ class Help:
                 merged.append(block)
         self.parts = []
         usage_lists_commands = any(
-            line.startswith("Usage:") and "<COMMAND>" in line for line in self.lines
+            line.startswith("Usage:") and COMMAND_SLOT.search(line) for line in self.lines
         )
         seen_part = False
         for index, block in enumerate(merged):
@@ -344,23 +371,30 @@ def parse_rows(block):
     return rows
 
 
-def usage_arguments(usage, program):
-    """The argument names a command's usage line shows, and the value names in lower case."""
-    rest = usage[len(program) :] if usage.startswith(program) else usage
-    names = []
-    for first in re.findall(r"[<\[]\s*([A-Za-z][A-Za-z0-9_-]*)", rest):
-        if first == "OPTIONS":
-            continue
-        names.append(first.upper())
-    bare = rest
-    while True:
-        stripped = re.sub(r"<[^<>]*>|\[[^\[\]]*\]", " ", bare)
-        if stripped == bare:
-            break
-        bare = stripped
-    names += [word for word in re.findall(r"(?<![\w-])[A-Z][A-Z0-9_]+(?![\w-])", bare)]
-    lower_names = [match for match in re.findall(r"<\s*([a-z][A-Za-z0-9_-]*)", rest)]
-    return list(dict.fromkeys(names)), lower_names
+class UsageLine:
+    """What a command's usage line shows: its positionals apart from its options' values."""
+
+    def __init__(self, usage, program):
+        rest = usage[len(program) :] if usage.startswith(program) else usage
+        self.positionals, self.values, self.lower = [], [], []
+        self.repeated = False
+        previous = ""
+        for token in rest.split():
+            option_value = bool(re.fullmatch(r"[\[(]*--?[A-Za-z0-9][\w-]*", previous)) or bool(
+                re.match(r"[\[(]*--?[A-Za-z0-9][\w-]*=", token)
+            )
+            for name in re.findall(r"[<\[]\s*([A-Za-z][\w-]*)", token) or re.findall(
+                r"^[\[(]*([A-Z][A-Z0-9_]+)\b", token
+            ):
+                if name == "OPTIONS":
+                    continue
+                if not name[0].isupper():
+                    self.lower.append(name)
+                (self.values if option_value else self.positionals).append(name.upper())
+                if "..." in token:
+                    self.repeated = True
+            previous = token
+        self.positionals = list(dict.fromkeys(self.positionals))
 
 
 def without_notes(text):
@@ -383,8 +417,11 @@ def misspellings(name):
 
 
 class Check:
-    def __init__(self, command, skip, no_descend):
-        self.runner = Runner(command)
+    def __init__(self, command, skip, no_descend, timeout=TIMEOUT):
+        self.runner = Runner(command, timeout)
+        # Groups whose listed commands each printed help: only these are run bare or probed
+        # with a misspelled command.
+        self.confirmed = set()
         self.skip = skip
         self.no_descend = no_descend
         self.failures = []
@@ -415,7 +452,8 @@ class Check:
             # Nothing can be checked without root help, whatever is skipped.
             self.failures.append(f"{self.display([])}: help-forms: no root help, so nothing was checked")
             return
-        self.bare([], root)
+        for path in sorted(self.confirmed, key=len):
+            self.bare(list(path), self.helps[path])
         if any(name == "context" for _, rows in root.command_rows() for name in (r.name for r in rows)):
             topics = self.context(root)
         else:
@@ -456,17 +494,20 @@ class Check:
         if help_.command_rows() and len(path) >= MAX_DEPTH:
             self.fail(path, "command-groups", f"nests deeper than {MAX_DEPTH} levels, so it is not walked")
             return help_
+        confirmed = bool(help_.command_rows())
         for _, rows in help_.command_rows():
             for row in rows:
                 name = row.name.split(",")[0].strip()
                 if not COMMAND_NAME.fullmatch(name):
                     self.fail(path, "command-groups", f"'{row.name}' is not a command name")
+                    confirmed = False
                     continue
                 child = [*path, name]
-                if not path and name in self.no_descend:
+                if not path and name in self.no_descend or tuple(child) in self.helps:
                     continue
                 sub = self.walk(child)
                 if sub is None:
+                    confirmed = False
                     continue
                 if sub.summary != row.text:
                     self.fail(
@@ -474,8 +515,8 @@ class Check:
                         "summaries",
                         f"listed as '{row.text}' but its help opens with '{sub.summary}'",
                     )
-                if sub.command_rows():
-                    self.bare(child, sub)
+        if confirmed:
+            self.confirmed.add(tuple(path))
         return help_
 
     def bare(self, path, help_):
@@ -494,7 +535,8 @@ class Check:
         else:
             self.examples(path, help_)
         if not path:
-            found = help_.variable("\n".join(re.sub(r"\[env: [^\]]*\]", "", l) for l in help_.lines))
+            # A note may wrap across lines.
+            found = help_.variable(re.sub(r"\[env:[^\]]*\]", "", help_.text))
             if found:
                 self.fail(path, "root-variables", f"names '{found}' outside an [env: ...] note")
 
@@ -555,7 +597,9 @@ class Check:
         described = set()
         for heading in ("Arguments", "Options", "Target options"):
             for row in help_.rows(heading):
-                described.update(re.findall(r"[A-Z][A-Z0-9_]*", row.name))
+                if heading == "Arguments":
+                    # An option's value name describes no positional.
+                    described.update(re.findall(r"[A-Z][A-Z0-9_]*", row.name))
                 text = without_notes(row.text)
                 if not text:
                     self.fail(path, "option-text", f"'{row.name}' has no description")
@@ -579,10 +623,10 @@ class Check:
                         self.fail(path, "option-text", f"the value name '<{value}>' of '{row.name}' is not in capitals")
         if help_.command_rows() or not path:
             return
-        arguments, lower = usage_arguments(help_.usage(), self.program)
-        for name in lower:
+        line = UsageLine(help_.usage(), self.program)
+        for name in line.lower:
             self.fail(path, "option-text", f"the value name '<{name}>' in its usage is not in capitals")
-        for name in arguments:
+        for name in line.positionals:
             if name not in described:
                 self.fail(path, "option-text", f"'{name}' in its usage is not described under 'Arguments:'")
 
@@ -667,13 +711,14 @@ class Check:
         arguments = help_.rows("Arguments")
         usage = help_.usage()
         reasons = []
-        named, _ = usage_arguments(usage, self.program)
-        if len(arguments) >= 2 or len(set(named)) >= 2:
+        line = UsageLine(usage, self.program)
+        options = help_.rows("Options") + help_.rows("Target options")
+        if len(arguments) >= 2 or len(line.positionals) >= 2:
             reasons.append("takes two or more arguments")
-        if "..." in usage or any("..." in row.name for row in arguments):
-            reasons.append("takes a repeated argument")
-        if re.search(r"<[^>]*=[^>]*>", usage + " " + " ".join(r.name for r in help_.rows("Options"))):
-            reasons.append("takes a KEY=VALUE value")
+        if line.repeated or any("..." in row.name for row in arguments + options):
+            reasons.append("takes a repeated argument or option")
+        if SYNTAX_VALUE.search(usage + " " + " ".join(row.name for row in arguments + options)):
+            reasons.append("takes a value with a syntax of its own")
         examples = []
         pending = ""
         for kind, name, block in help_.parts:
@@ -695,6 +740,13 @@ class Check:
                 examples.append(text)
         if reasons and not examples:
             self.fail(path, "examples", f"has no example, but {reasons[0]}")
+        longs = {long for row in options for long in re.findall(r"--[a-z0-9][a-z0-9-]*", row.name)}
+        if "--dry-run" in longs and examples and "--dry-run" not in examples[0].split():
+            self.fail(path, "examples", "has --dry-run, but its first example is not the dry run")
+        value_options = set(self.value_options)
+        for row in options:
+            if re.search(r"[<=]", row.name):
+                value_options.update(re.findall(r"--?[A-Za-z0-9][A-Za-z0-9-]*", row.name))
         if len(examples) > 3:
             self.fail(path, "examples", f"has {len(examples)} examples, more than three")
         for example in examples:
@@ -716,6 +768,9 @@ class Check:
             if command[:1] and command[0] in self.no_descend:
                 continue
             cut = words.index("--") if "--" in words else len(words)
+            if cut and words[cut - 1] in value_options:
+                # --help there would be taken for the option's value.
+                cut = start + len(path)
             result = self.runner.run(words[:cut] + ["--help"] + words[cut:])
             if result.code != 0:
                 self.fail(path, "examples", f"'{example}' does not parse: {result.describe()}")
@@ -739,6 +794,10 @@ class Check:
                 self.fail(["context", "topics"], "context", f"'{line}' is not a command and when to read it")
                 continue
             topics.append(pieces[0][len(prefix) :].strip())
+        for pointed, help_ in self.helps.items():
+            match = GUIDE_POINTER.fullmatch(help_.lines[-1]) if help_.lines else None
+            if match and match.group(2) not in topics:
+                self.fail(list(pointed), "context", f"points to the guide '{match.group(2)}', which 'context topics' does not list")
         for required in ("variables", "exit-codes"):
             if required not in topics:
                 self.fail(["context", "topics"], "context", f"lists no '{required}' guide")
@@ -765,9 +824,9 @@ class Check:
         self.known = set(self.runner.corpus)
         for path, help_ in list(self.helps.items()):
             path = list(path)
-            rows = [row.name for _, rows in help_.command_rows() for row in rows]
+            rows = [row.name.split(",")[0].strip() for _, rows in help_.command_rows() for row in rows]
             usable = [name for name in rows if name not in self.no_descend and len(name) >= 3]
-            if usable:
+            if usable and tuple(path) in self.confirmed:
                 self.error(path, "command", usable[0], [*path])
             self.error(path, "option", "--help", [*path])
         if topics:
@@ -803,13 +862,13 @@ class Check:
 
 def main(argv):
     try:
-        skip, no_descend, command = parse_arguments(argv)
+        skip, no_descend, command, timeout = parse_arguments(argv)
     except Usage as error:
         print(f"error: {error}", file=sys.stderr)
         print("Usage: cli-conformance.py [--skip ASSERTION]... [--no-descend NAME]... -- COMMAND...", file=sys.stderr)
         print("For help, run 'cli-conformance.py --help'.", file=sys.stderr)
         return 2
-    check = Check(command, skip, no_descend)
+    check = Check(command, skip, no_descend, timeout)
     try:
         check.run()
     except Unrunnable as error:

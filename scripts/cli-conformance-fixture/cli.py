@@ -156,7 +156,7 @@ def add_big_group():
 
 def variant(name):
     """Applies the variant's departure from the style to TREE and TOPICS."""
-    behaviour = {"short-help": None, "errors": "shared", "bare-group": "help", "loop": False, "broken-help": None, "isolation": False}
+    behaviour = {"short-help": None, "errors": "shared", "bare-group": "help", "loop": False, "broken-help": None, "isolation": False, "sleep": False, "error-stream": "stderr"}
     edit = lambda path, old, new: TREE[path].__setitem__("help", TREE[path]["help"].replace(old, new))
     if name == "pass":
         pass
@@ -236,6 +236,73 @@ def variant(name):
         edit(("thing", "get"), "  <NAME>  The thing to print\n", "  <NAME>  The thing to print, such as out/**; set the default to it later\n")
     elif name == "isolation":
         behaviour["isolation"] = True
+    elif name == "exec-leaf":
+        # A leaf that runs whatever it is given, with a command slot and text after its usage.
+        TREE[("exec",)] = {
+            "help": "Run a program\n\nUsage: fake exec <COMMAND>\n\nCommands:\n  Any program on PATH, with its arguments.\n\n"
+            "Arguments:\n  <COMMAND>  The program to run\n\nOptions:\n  -h, --help  Print help\n",
+            "arity": 99, "options": [], "acts": True,
+        }
+        TREE[()]["commands"].append("exec")
+        edit((), "  copy     Copy a thing to another place\n", "  copy     Copy a thing to another place\n  exec     Run a program\n")
+    elif name == "sleep":
+        behaviour["sleep"] = True
+    elif name == "subcommand-slot":
+        edit(("thing",), "Usage: fake thing <COMMAND>\n\nCommands:", "Usage: fake thing <SUBCOMMAND>\n\nReading:")
+        edit(("thing", "list"), "List every thing\n", "List every thing.\n")
+    elif name == "pass-optional-command":
+        edit((), "Usage: fake [OPTIONS] <COMMAND>", "Usage: fake [OPTIONS] [COMMAND]")
+    elif name == "default-is":
+        edit(("thing", "get"), "  <NAME>  The thing to print\n", "  <NAME>  The thing to print; the default is all\n")
+    elif name == "pattern-value":
+        edit(("thing", "list"), "  -h, --help  Print help", "  -h, --help  Print help")
+        edit(("thing", "list"), "      --json  Print", "      --match <PATTERN>  List the things matching PATTERN\n      --json  Print")
+        TREE[("thing", "list")]["options"].append("--match")
+    elif name == "repeated-option":
+        edit(("thing", "list"), "      --json  Print", "      --tag <TAG>...  List the things with TAG\n      --json  Print")
+        TREE[("thing", "list")]["options"].append("--tag")
+    elif name == "dry-run-second":
+        edit(("copy",), "  fake copy --dry-run one two\n  fake copy one two\n", "  fake copy one two\n  fake copy --dry-run one two\n")
+    elif name == "pass-option-value-not-argument":
+        edit(("thing", "get"), "Usage: fake thing get <NAME>", "Usage: fake thing get --in <PLACE> <NAME>")
+        edit(("thing", "get"), "  -h, --help  Print help", "      --in <PLACE>  The place to look in\n  -h, --help  Print help")
+        TREE[("thing", "get")]["options"].append("--in")
+    elif name == "hidden-positional":
+        edit(("thing", "get"), "Usage: fake thing get <NAME>", "Usage: fake thing get [--as <NAME>] <NAME>")
+        edit(("thing", "get"), "Arguments:\n  <NAME>  The thing to print\n\n", "")
+        edit(("thing", "get"), "  -h, --help  Print help", "      --as <NAME>  The name to print it as\n  -h, --help  Print help")
+        TREE[("thing", "get")]["options"].append("--as")
+    elif name == "pass-wrapped-root-env":
+        edit((), "  -v, --verbose  Report what fake does on stderr\n", "  -v, --verbose  Report what fake does on stderr [env:\n                 FAKE_VERBOSE]\n")
+    elif name == "missing-topic":
+        edit(("thing", "get"), "fake context things", "fake context nothing")
+    elif name == "pass-example-value-last":
+        edit(("copy",), "      --dry-run  Report", "      --to <DIR>  Copy into DIR\n      --dry-run  Report")
+        TREE[("copy",)]["options"].append("--to")
+        edit(("copy",), "  fake copy one two\n", "  fake copy one two --to\n")
+    elif name == "long-line":
+        edit(("copy",), "Copies nothing that already exists at the destination.", "Copies nothing that already exists at the destination, " + "and so on " * 6 + "here.")
+    elif name == "lower-description":
+        edit(("copy",), "  <TO>    Where to copy it", "  <TO>    where to copy it")
+    elif name == "period-description":
+        edit(("copy",), "  <TO>    Where to copy it", "  <TO>    Where to copy it.")
+    elif name == "group-examples":
+        edit(("thing",), "  -h, --help  Print help\n", "  -h, --help  Print help\n\nExamples:\n  fake thing list\n")
+    elif name == "duplicate-row":
+        edit(("thing",), "  get   Print one thing\n", "  get   Print one thing\n  list  List every thing\n")
+    elif name == "help-not-under-help":
+        edit((), "Help:\n  help     Show the help of a command\n  context  Read built-in guides by topic\n",
+             "Help:\n  context  Read built-in guides by topic\n\nOther:\n  help     Show the help of a command\n")
+    elif name == "four-examples":
+        edit(("copy",), "  fake copy one two\n", "  fake copy one two\n  fake copy a b\n  fake copy c d\n")
+    elif name == "foreign-example":
+        edit(("copy",), "  fake copy one two\n", "  fake thing list\n")
+    elif name == "version-in-leaf":
+        edit(("copy",), "  -h, --help     Print help\n", "  -h, --help     Print help\n  -V, --version  Print version\n")
+    elif name == "escape":
+        edit(("copy",), "Copy a thing to another place\n\nCopies", "Copy a thing to another place\n\n\x1b[1mCopies\x1b[0m")
+    elif name == "error-on-stdout":
+        behaviour["error-stream"] = "stdout"
     elif name == "loop":
         behaviour["loop"] = True
     elif name == "help-forms":
@@ -274,6 +341,9 @@ def variant(name):
 
 def fail(behaviour, path, message, tips=()):
     usage = next(line for line in TREE[path]["help"].splitlines() if line.startswith("Usage:"))
+    if behaviour["error-stream"] == "stdout":
+        sys.stdout.write(f"error: {message}\n")
+        sys.exit(2)
     if behaviour["errors"] == "clap":
         sys.stderr.write(f"error: {message}\n\n{usage}\n\nFor more information, try '--help'.\n")
     else:
@@ -355,6 +425,11 @@ def main(argv):
     args = argv[1:]
     if behaviour["loop"]:
         print_help(behaviour, ())
+    if behaviour["sleep"]:
+        import subprocess, time
+        # A descendant in a session of its own that keeps the pipes open.
+        subprocess.Popen(["sleep", "30"], start_new_session=True)
+        time.sleep(30)
     if behaviour["isolation"]:
         leaks = isolation_leaks()
         if leaks:
@@ -393,15 +468,22 @@ def main(argv):
     path, values, help_flag = resolve(behaviour, args)
     if help_flag:
         print_help(behaviour, path, short=help_flag == "-h")
+    if TREE[path].get("acts") and values:
+        acted(args)
     if "commands" in TREE[path]:
         if path and behaviour["bare-group"] == "error":
             fail(behaviour, path, "a command is required")
         print_help(behaviour, path)
+    acted(args)
+
+
+def acted(args):
     marker = os.environ.get("CONFORMANCE_FIXTURE_MARKER")
     if marker:
         with open(marker, "a") as file:
             file.write(" ".join(args) + "\n")
     sys.stdout.write("acted\n")
+    sys.exit(0)
 
 
 if __name__ == "__main__":

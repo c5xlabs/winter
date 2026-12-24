@@ -58,6 +58,10 @@ fn the_passing_fixtures_pass() {
         "pass-global-value-option",
         "pass-heading-punctuation",
         "pass-markup-lookalike",
+        "pass-optional-command",
+        "pass-option-value-not-argument",
+        "pass-wrapped-root-env",
+        "pass-example-value-last",
     ] {
         let output = conformance(&[], variant);
         assert_eq!(
@@ -113,6 +117,68 @@ fn departures_in_less_common_forms_fail() {
         (
             "no-version",
             "fake: common-options: root options do not end",
+        ),
+        ("exec-leaf", "fake exec: command-groups: "),
+        ("subcommand-slot", "fake thing: command-groups: "),
+        ("subcommand-slot", "fake thing list: summaries: "),
+        (
+            "default-is",
+            "fake thing get: option-text: the description of '<NAME>' spells out a default",
+        ),
+        ("pattern-value", "fake thing list: examples: has no example"),
+        (
+            "repeated-option",
+            "fake thing list: examples: has no example",
+        ),
+        (
+            "dry-run-second",
+            "fake copy: examples: has --dry-run, but its first example",
+        ),
+        (
+            "hidden-positional",
+            "fake thing get: option-text: 'NAME' in its usage is not described",
+        ),
+        (
+            "missing-topic",
+            "fake thing get: context: points to the guide 'nothing'",
+        ),
+        ("long-line", "fake copy: option-text: line "),
+        (
+            "lower-description",
+            "fake copy: option-text: the description of '<TO>' starts in lower case",
+        ),
+        (
+            "period-description",
+            "fake copy: option-text: the description of '<TO>' ends with a period",
+        ),
+        (
+            "group-examples",
+            "fake thing: help-parts: a group's help has Examples",
+        ),
+        (
+            "duplicate-row",
+            "fake thing: command-groups: 'list' is under both",
+        ),
+        (
+            "help-not-under-help",
+            "fake: command-groups: 'help' is not under 'Help:'",
+        ),
+        ("four-examples", "fake copy: examples: has 4 examples"),
+        (
+            "foreign-example",
+            "fake copy: examples: 'fake thing list' is not an example",
+        ),
+        (
+            "version-in-leaf",
+            "fake copy: common-options: '--version' belongs to the root only",
+        ),
+        (
+            "escape",
+            "fake copy: help-parts: help holds terminal escape sequences",
+        ),
+        (
+            "error-on-stdout",
+            "fake: errors: misspelled command 'tihng' prints on stdout",
         ),
     ];
     // A CLI that repeats its help stops the walk whatever is skipped.
@@ -184,6 +250,47 @@ fn every_run_is_isolated_from_the_caller() {
         Some(3),
         "the fixture detects a leak"
     );
+}
+
+#[test]
+fn isolation_holds_when_the_temporary_directory_is_a_symlink() {
+    // On macOS the temporary directory is reached through a link; a run's PWD and HOME must
+    // name the directories as the run itself resolves them.
+    let dir = scratch();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let root = crate::root();
+    let mut cmd = Command::new("python3");
+    cmd.arg(root.join(SCRIPT))
+        .args(["--", "python3"])
+        .arg(root.join(FIXTURE))
+        .arg("isolation")
+        .current_dir(&root)
+        .env("TMPDIR", &link);
+    let output = cmd.output().expect("python3 runs");
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+}
+
+#[test]
+fn a_run_that_outlasts_the_timeout_is_ended_with_its_descendants_pipes_abandoned() {
+    let started = std::time::Instant::now();
+    let output = conformance(&["--timeout", "1"], "sleep");
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("timed out") && text.contains("no root help"),
+        "{text}"
+    );
+    // Three help forms, each one second and a bounded wait after the kill.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    let bad = check_on(&["true"], &["--timeout", "0"]);
+    assert_eq!(bad.status.code(), Some(2));
 }
 
 #[test]
