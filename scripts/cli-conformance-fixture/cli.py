@@ -111,6 +111,8 @@ Options:
   -h, --help  Print help
 """
 
+PROGRAM = "fake"
+
 TOPICS = {
     "things": ("Working with things", "# Things\n\nA thing is a thing.\n"),
     "variables": ("Setting a variable fake reads", "# Variables\n\nNone.\n"),
@@ -154,7 +156,7 @@ def add_big_group():
 
 def variant(name):
     """Applies the variant's departure from the style to TREE and TOPICS."""
-    behaviour = {"short-help": None, "errors": "shared", "bare-group": "help", "loop": False}
+    behaviour = {"short-help": None, "errors": "shared", "bare-group": "help", "loop": False, "broken-help": None}
     edit = lambda path, old, new: TREE[path].__setitem__("help", TREE[path]["help"].replace(old, new))
     if name == "pass":
         pass
@@ -192,6 +194,19 @@ def variant(name):
         edit(("copy",), "  <FROM>  The thing to copy", "  <FROM>  The `thing` to copy")
     elif name == "json-short":
         edit(("thing", "list"), "      --json  Print", "  -j, --json  Print")
+    elif name == "pass-two-words":
+        global PROGRAM
+        PROGRAM = "winter fake"
+        for node in TREE.values():
+            node["help"] = node["help"].replace("fake ", "winter fake ").replace("'fake ", "'winter fake ")
+    elif name == "pass-global-option-example":
+        edit(("copy",), "  fake copy one two\n", "  fake -v copy one two\n")
+    elif name == "pass-wrapped-description":
+        edit(("thing", "get"), "  <NAME>  The thing to print\n", "  <NAME>  The thing to print, by its name as\n          <KIND>/<ID> or alone\n")
+    elif name == "example-role-value":
+        edit(("copy",), "  fake copy one two\n", "  fake copy thing two --no-such-flag\n")
+    elif name == "listed-help-fails":
+        behaviour["broken-help"] = ("thing", "get")
     elif name == "loop":
         behaviour["loop"] = True
     elif name == "help-forms":
@@ -236,7 +251,7 @@ def fail(behaviour, path, message, tips=()):
         sys.stderr.write(f"error: {message}\n")
         if tips:
             sys.stderr.write("tip: did you mean " + " or ".join(f"'{tip}'" for tip in tips) + "?\n")
-        sys.stderr.write(f"{usage}\nFor help, run '{' '.join(('fake',) + path)} --help'.\n")
+        sys.stderr.write(f"{usage}\nFor help, run '{' '.join((PROGRAM,) + path)} --help'.\n")
     sys.exit(2)
 
 
@@ -245,6 +260,9 @@ def close(word, names):
 
 
 def print_help(behaviour, path, short=False):
+    if behaviour["broken-help"] == path:
+        sys.stderr.write("cli.py: help is broken here\n")
+        sys.exit(1)
     text = TREE[path]["help"]
     if short and behaviour["short-help"] == path:
         text += "\nShort help says a little more.\n"
@@ -290,7 +308,7 @@ def main(argv):
         if any(arg in ("-h", "--help") for arg in rest) or rest == ["help"]:
             print_help(behaviour, ("help",))
         if rest and rest[0] in TOPICS:
-            fail(behaviour, ("help",), f"'{rest[0]}' is a guide; run 'fake context {rest[0]}'")
+            fail(behaviour, ("help",), f"'{rest[0]}' is a guide; run '{PROGRAM} context {rest[0]}'")
         path, _, _ = resolve(behaviour, rest)
         print_help(behaviour, path)
     if args[:1] == ["context"]:
@@ -298,10 +316,10 @@ def main(argv):
         if rest in (["-h"], ["--help"]):
             print_help(behaviour, ("context",), short=rest == ["-h"])
         if not rest:
-            sys.stdout.write("# Guides\n\nRun 'fake context topics' to list them.\n")
+            sys.stdout.write(f"# Guides\n\nRun '{PROGRAM} context topics' to list them.\n")
         elif rest == ["topics"]:
             for topic, (when, _) in TOPICS.items():
-                sys.stdout.write(f"{'fake context ' + topic:<24}  {when}\n")
+                sys.stdout.write(f"{PROGRAM + ' context ' + topic:<31}  {when}\n")
         elif rest[0].startswith("-"):
             fail(behaviour, ("context",), f"unknown option '{rest[0]}'", close(rest[0], ["--help"]))
         elif rest[0] in TOPICS:

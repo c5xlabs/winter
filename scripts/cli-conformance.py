@@ -17,7 +17,9 @@ Options:
 It runs only forms that cannot act: -h, --help, 'help <command>', a bare root or group,
 'context', 'context topics', 'context <topic>', 'help <topic>', a misspelled command, option
 and topic, and each example with --help appended (before a '--', where the example has one).
-An example naming a --no-descend command is not run. A misspelled name is never a word that
+An example whose command, or whose 'help' subject, is a --no-descend command is not run. An example is run with --help,
+so one whose command hands trailing arguments on without a '--' could act: give such an example
+its '--'. A misspelled name is never a word that
 any help or guide the CLI printed contains, so it cannot be a hidden or forwarded command.
 
 Every run has a new empty home and working directory, no inherited WINTER_, WH_, WR_ or
@@ -274,8 +276,14 @@ class Help:
         return ""
 
     def program(self):
-        words = self.usage().split()
-        return words[0] if words else ""
+        """The words of the usage line before its first option or placeholder: a CLI may be
+        named by more than one word, as 'winter hub' is."""
+        words = []
+        for word in self.usage().split():
+            if word.startswith(("[", "<", "-")) or word == "--":
+                break
+            words.append(word)
+        return " ".join(words)
 
     def headings(self, kind):
         return [(name, block) for k, name, block in self.parts if k == kind]
@@ -295,8 +303,12 @@ def parse_rows(block):
     for line in block[1:]:
         stripped = line.strip()
         indent = len(line) - len(stripped)
+        # A row's text starts at its description column; a line indented that far continues it.
+        column = len(rows[-1].lines[0]) - len(rows[-1].text) if rows and rows[-1].text else None
         continues = indent > 6 and (
-            not stripped.startswith(("-", "<", "[")) or NOTE_LINE.match(stripped)
+            not stripped.startswith(("-", "<", "["))
+            or NOTE_LINE.match(stripped)
+            or (column is not None and indent >= column)
         )
         if rows and continues:
             rows[-1].text = f"{rows[-1].text} {stripped}".strip()
@@ -336,6 +348,12 @@ class Check:
         self.helps = {}
         self.texts = {}
 
+    def stop(self, path, what):
+        """A failure no --skip hides: part of the tree went unchecked."""
+        line = f"{self.display(path)}: help-forms: {what}"
+        if line not in self.failures:
+            self.failures.append(line)
+
     def fail(self, path, assertion, what):
         if assertion in self.skip:
             return
@@ -370,6 +388,8 @@ class Check:
             if result.code != 0 or not result.out.strip():
                 self.fail(path, "help-forms", f"'{form}' printed no help: {result.describe()}")
         if long.code != 0 or not long.out.strip():
+            if path:
+                self.stop(path, "no help, so it and its commands were not checked")
             return None
         for form, result in (forms[0], forms[2]):
             if result.code == 0 and result.out != long.out:
@@ -380,7 +400,7 @@ class Check:
         if long.out in self.texts:
             # The same help as another command: a CLI that ignores what it is given.
             earlier = self.display(self.texts[long.out])
-            self.fail(path, "help-forms", f"prints the same help as '{earlier}', so it is not walked")
+            self.stop(path, f"prints the same help as '{earlier}', so it is not walked")
             return None
         self.texts[long.out] = path
         self.helps[tuple(path)] = help_
@@ -602,7 +622,7 @@ class Check:
                     text = text[2:]
                 if not text or text.startswith("#"):
                     continue
-                if text.split()[0] != self.program:
+                if text != self.program and not text.startswith(self.program + " "):
                     self.fail(path, "examples", f"'{text}' is not a command line of {self.program}")
                     continue
                 examples.append(text)
@@ -612,14 +632,19 @@ class Check:
             self.fail(path, "examples", f"has {len(examples)} examples, more than three")
         for example in examples:
             try:
-                words = shlex.split(example, comments=True)[1:]
+                words = shlex.split(example, comments=True)[len(self.program.split()) :]
             except ValueError as error:
                 self.fail(path, "examples", f"'{example}' is not a command line: {error}")
                 continue
-            if words[: len(path)] != path:
+            # Global options may come before the command.
+            start = next((i for i, word in enumerate(words) if not word.startswith("-")), len(words))
+            if words[start : start + len(path)] != path:
                 self.fail(path, "examples", f"'{example}' is not an example of this command")
                 continue
-            if any(word in self.no_descend for word in words):
+            command = words[start : start + 2]
+            if command[:1] == ["help"]:
+                command = command[1:]
+            if command[:1] and command[0] in self.no_descend:
                 continue
             cut = words.index("--") if "--" in words else len(words)
             result = self.runner.run(words[:cut] + ["--help"] + words[cut:])

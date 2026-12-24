@@ -52,6 +52,9 @@ fn the_passing_fixtures_pass() {
         "pass-many-commands",
         "pass-example-continuation",
         "pass-root-placeholder",
+        "pass-two-words",
+        "pass-global-option-example",
+        "pass-wrapped-description",
     ] {
         let output = conformance(&[], variant);
         assert_eq!(
@@ -82,6 +85,13 @@ fn departures_in_less_common_forms_fail() {
         ("json-short", "fake thing list: common-options: "),
         ("loop", "fake thing: help-forms: prints the same help"),
     ];
+    // A CLI that repeats its help stops the walk whatever is skipped.
+    let skipped = conformance(&["--skip", "help-forms"], "loop");
+    assert!(
+        stdout(&skipped).contains("prints the same help"),
+        "{}",
+        stdout(&skipped)
+    );
     for (variant, want) in cases {
         let output = conformance(&[], variant);
         let text = stdout(&output);
@@ -91,6 +101,25 @@ fn departures_in_less_common_forms_fail() {
             "{variant}: no line starts with {want:?}:\n{text}"
         );
     }
+}
+
+#[test]
+fn an_example_naming_a_tool_as_a_value_is_still_parsed() {
+    let output = conformance(&["--no-descend", "thing"], "example-role-value");
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.starts_with("fake copy: examples: "), "{text}");
+}
+
+#[test]
+fn a_listed_command_without_help_fails_whatever_is_skipped() {
+    let output = conformance(&["--skip", "help-forms"], "listed-help-fails");
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("fake thing get: help-forms: no help"),
+        "{text}"
+    );
 }
 
 #[test]
