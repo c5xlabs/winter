@@ -160,6 +160,12 @@ def variant(name):
     edit = lambda path, old, new: TREE[path].__setitem__("help", TREE[path]["help"].replace(old, new))
     if name == "pass":
         pass
+    elif name in ("pass-action-group", "action-group-no-example"):
+        edit(("thing",), "Usage: fake thing <COMMAND>", "Usage: fake thing <PATTERNS>...\n       fake thing <COMMAND>")
+        edit(("thing",), "Options:", "Arguments:\n  <PATTERNS>...  The things to manage\n\nOptions:")
+        TREE[("thing",)]["acts"] = True
+        if name == "pass-action-group":
+            TREE[("thing",)]["help"] += "\nExamples:\n  fake thing one\n"
     elif name == "pass-target-options":
         edit(("thing", "list"), "  -h, --help  Print help\n", "  -h, --help  Print help\n\nTarget options:\n      --at <PLACE>  The place to list\n")
         TREE[("thing", "list")]["options"].append("--at")
@@ -330,6 +336,8 @@ def variant(name):
         edit(("thing", "get"), "  -h, --help  Print help", "  -h, --help  Show this help")
     elif name == "context":
         del TOPICS["exit-codes"]
+    elif name in ("topic-exit", "topic-without-tip"):
+        behaviour["topic"] = name
     elif name == "errors":
         behaviour["errors"] = "clap"
     elif name == "bare-help":
@@ -348,10 +356,10 @@ def fail(behaviour, path, message, tips=()):
         sys.stderr.write(f"error: {message}\n\n{usage}\n\nFor more information, try '--help'.\n")
     else:
         sys.stderr.write(f"error: {message}\n")
-        if tips:
+        if tips and not (behaviour.get("topic") == "topic-without-tip" and message.startswith("unknown topic")):
             sys.stderr.write("tip: did you mean " + " or ".join(f"'{tip}'" for tip in tips) + "?\n")
         sys.stderr.write(f"{usage}\nFor help, run '{' '.join((PROGRAM,) + path)} --help'.\n")
-    sys.exit(2)
+    sys.exit(1 if behaviour.get("topic") and message.startswith("unknown topic") else 2)
 
 
 def isolation_leaks():
@@ -406,6 +414,9 @@ def resolve(behaviour, args):
                 fail(behaviour, path, f"unknown option '{arg}'", close(arg, options))
             continue
         if "commands" in node:
+            if arg not in node["commands"] and node.get("acts"):
+                values.append(arg)
+                continue
             if arg not in node["commands"]:
                 fail(behaviour, path, f"unknown command '{arg}'", close(arg, node["commands"]))
             path += (arg,)

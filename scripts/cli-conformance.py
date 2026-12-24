@@ -56,8 +56,9 @@ ASSERTIONS = {
     "uses their names",
     "context": "'context', 'context topics' and every topic print; variables and exit-codes "
     "are among them",
-    "errors": "A misspelled command, option and topic give the error form, a tip: line and "
-    "code 2",
+    "errors": "A misspelled command, option and topic give the error form and a tip: "
+    "line; commands and options exit 2",
+    "topic-exit": "A misspelled topic exits 2",
     "bare-help": "A bare CLI and a bare group print their help on stdout with code 0",
 }
 
@@ -327,6 +328,16 @@ class Help:
                 return " ".join(line.strip() for line in block)[len("Usage:") :].strip()
         return ""
 
+    def action_usage(self):
+        """A command can have a positional form alongside a separate subcommand form.
+        A misspelled subcommand there is a valid operand and could act if probed."""
+        for kind, _, block in self.parts:
+            if kind == "usage" and any(COMMAND_SLOT.search(line) for line in block[1:]):
+                first = block[0][len("Usage:") :].strip()
+                if not COMMAND_SLOT.search(first) and UsageLine(first, self.program()).positionals:
+                    return first
+        return None
+
     def program(self):
         """The words of the usage line before its first option or placeholder: a CLI may be
         named by more than one word, as 'winter hub' is."""
@@ -515,7 +526,7 @@ class Check:
                         "summaries",
                         f"listed as '{row.text}' but its help opens with '{sub.summary}'",
                     )
-        if confirmed:
+        if confirmed and not help_.action_usage():
             self.confirmed.add(tuple(path))
         return help_
 
@@ -532,7 +543,7 @@ class Check:
         self.options(path, help_)
         if help_.command_rows():
             self.groups(path, help_)
-        else:
+        if not help_.command_rows() or help_.action_usage():
             self.examples(path, help_)
         if not path:
             # A note may wrap across lines.
@@ -543,7 +554,7 @@ class Check:
     def parts(self, path, help_):
         if "\x1b" in help_.text:
             self.fail(path, "help-parts", "help holds terminal escape sequences")
-        level = "root" if not path else "group" if help_.command_rows() else "command"
+        level = "root" if not path else "group" if help_.command_rows() and not help_.action_usage() else "command"
         kinds = []
         for kind, name, block in help_.parts:
             if kind == "unknown":
@@ -621,9 +632,9 @@ class Check:
                 for value in re.findall(r"<([^<>]*)>", row.name):
                     if not value[:1].isupper():
                         self.fail(path, "option-text", f"the value name '<{value}>' of '{row.name}' is not in capitals")
-        if help_.command_rows() or not path:
+        if not path or (help_.command_rows() and not help_.action_usage()):
             return
-        line = UsageLine(help_.usage(), self.program)
+        line = UsageLine(help_.action_usage() or help_.usage(), self.program)
         for name in line.lower:
             self.fail(path, "option-text", f"the value name '<{name}>' in its usage is not in capitals")
         for name in line.positionals:
@@ -843,8 +854,8 @@ class Check:
         result = self.runner.run([*prefix, bad, *(["--help"] if what == "option" else [])])
         where = f"misspelled {what} '{bad}'"
         if result.code != 2:
-            self.fail(path, "errors", f"{where} gives {result.describe()}, not exit 2")
-            return
+            assertion = "topic-exit" if what == "topic" else "errors"
+            self.fail(path, assertion, f"{where} gives {result.describe()}, not exit 2")
         if result.out:
             self.fail(path, "errors", f"{where} prints on stdout")
         lines = result.err.rstrip("\n").split("\n")

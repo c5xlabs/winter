@@ -47,6 +47,7 @@ fn stdout(output: &Output) -> String {
 fn the_passing_fixtures_pass() {
     for variant in [
         "pass",
+        "pass-action-group",
         "pass-target-options",
         "pass-wrapped-note",
         "pass-many-commands",
@@ -124,6 +125,10 @@ fn departures_in_less_common_forms_fail() {
         (
             "default-is",
             "fake thing get: option-text: the description of '<NAME>' spells out a default",
+        ),
+        (
+            "action-group-no-example",
+            "fake thing: examples: has no example",
         ),
         ("pattern-value", "fake thing list: examples: has no example"),
         (
@@ -325,6 +330,7 @@ fn each_assertion_fails_on_its_fixture_naming_the_command() {
         ("common-options", "fake thing get: common-options: "),
         ("context", "fake context topics: context: "),
         ("errors", "fake thing: errors: "),
+        ("topic-exit", "fake context: topic-exit: "),
         ("bare-help", "fake thing: bare-help: "),
     ];
     for (variant, want) in cases {
@@ -342,6 +348,16 @@ fn each_assertion_fails_on_its_fixture_naming_the_command() {
 fn skip_leaves_an_assertion_out() {
     let output = conformance(&["--skip", "bare-help"], "bare-help");
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+}
+
+#[test]
+fn skipping_topic_exit_still_checks_the_diagnostic() {
+    let options = &["--skip", "topic-exit"];
+    let valid = conformance(options, "topic-exit");
+    assert_eq!(valid.status.code(), Some(0), "{}", stdout(&valid));
+    let broken = conformance(options, "topic-without-tip");
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(stdout(&broken).contains("fake context: errors: misspelled topic"));
 }
 
 #[test]
@@ -375,6 +391,7 @@ fn every_assertion_is_named_in_its_help() {
         "common-options",
         "context",
         "errors",
+        "topic-exit",
         "bare-help",
     ] {
         assert!(text.contains(&format!("\n  {name} ")), "{name}: {text}");
