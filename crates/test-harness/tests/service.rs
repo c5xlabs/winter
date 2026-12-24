@@ -378,6 +378,10 @@ fn executable_suggests_a_mistyped_tool() {
          For help, run 'winter --help'.\n"
     );
     assert!(!marker.exists(), "a suggestion ran");
+    let version = run(&fixture, &input.cli, args(&["use", "hub", "lates"]));
+    assert_eq!(version.termination, Termination::Code(2));
+    let text = String::from_utf8_lossy(&version.stderr);
+    assert!(text.contains("\ntip: did you mean 'latest'?\n"), "{text}");
     let topics = run(&fixture, &input.cli, args(&["context", "topics"]));
     assert_eq!(topics.termination, Termination::Code(0));
     let listing = String::from_utf8_lossy(&topics.stdout);

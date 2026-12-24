@@ -2390,6 +2390,17 @@ Run 'winter <COMMAND> --help' for a command's details.
              Usage: winter list [OPTIONS] [ROLE]\n\
              For help, run 'winter list --help'.\n"
         );
+        for (args, sub) in [
+            (&["use", "hub", "lates"][..], "use"),
+            (&["use", "hub", "latset"], "use"),
+            (&["install", "hub", "lastest"], "install"),
+        ] {
+            let text = usage_text(args);
+            assert!(text.starts_with("error: invalid value '"), "{text}");
+            assert!(text.contains("\ntip: did you mean 'latest'?\n"), "{text}");
+            assert!(text.ends_with(&format!("For help, run 'winter {sub} --help'.\n")));
+        }
+        assert!(!usage_text(&["use", "hub", "9"]).contains("tip:"));
         assert_eq!(
             usage_text(&["install", "--hlep"]),
             "error: unknown option '--hlep'\n\

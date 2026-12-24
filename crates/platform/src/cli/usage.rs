@@ -135,6 +135,15 @@ fn options(command: &Command, sub: Option<&str>) -> Vec<String> {
     names
 }
 
+/// The words an argument accepts beside its parsed form: `latest` for the version of `use` and
+/// `install`.
+fn named_values(sub: Option<&str>, arg: &str) -> Vec<&'static str> {
+    match sub {
+        Some("use" | "install") if arg.contains("VERSION") => vec!["latest"],
+        _ => Vec::new(),
+    }
+}
+
 fn context_text(err: &clap::Error, kind: ContextKind) -> Option<String> {
     match err.get(kind)? {
         ContextValue::String(text) => Some(text.clone()),
@@ -185,10 +194,8 @@ pub(super) fn clap_failure(
                 .source()
                 .map(|cause| format!(": {cause}"))
                 .unwrap_or_default();
-            (
-                format!("invalid value '{value}' for '{arg}'{cause}"),
-                Vec::new(),
-            )
+            let tips = close(&value, named_values(sub, &arg));
+            (format!("invalid value '{value}' for '{arg}'{cause}"), tips)
         }
         ErrorKind::MissingRequiredArgument => (format!("missing '{arg}'"), Vec::new()),
         ErrorKind::ArgumentConflict => {
