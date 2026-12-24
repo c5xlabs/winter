@@ -53,6 +53,10 @@ pub enum Control {
     UpdateHelp,
     /// The help of the `uninstall` subcommand.
     UninstallHelp,
+    /// The help of the `help` command.
+    HelpHelp,
+    /// The help of the `context` command.
+    ContextHelp,
     /// A built-in guide, or the overview naming them.
     Context(Guide),
 }
@@ -170,24 +174,6 @@ const TOOLS: [(&str, &str); 3] = [
     ("runner", "Operate the machine that runs a fleet's agents"),
 ];
 
-/// The launcher's own version commands, in the order the help lists them.
-const VERSION_COMMANDS: [&str; 8] = [
-    "install",
-    "use",
-    "update",
-    "current",
-    "list",
-    "which",
-    "run",
-    "uninstall",
-];
-
-/// The commands that answer about the launcher itself.
-const HELP_COMMANDS: [(&str, &str); 2] = [
-    ("help", "Show the help of a command"),
-    ("context", "Read built-in guides by topic"),
-];
-
 /// Formats one group of the root help: a heading and its aligned commands.
 fn help_group(heading: &str, rows: &[(&str, String)]) -> String {
     let mut text = format!("{heading}:\n");
@@ -197,48 +183,80 @@ fn help_group(heading: &str, rows: &[(&str, String)]) -> String {
     text
 }
 
-/// The command groups of the root help, each summary read from the command that owns it.
-fn command_groups(version_commands: &[Command]) -> String {
-    let owned = |rows: &[(&'static str, &'static str)]| -> Vec<(&'static str, String)> {
-        rows.iter()
-            .map(|(name, summary)| (*name, (*summary).to_owned()))
-            .collect()
-    };
-    let versions: Vec<(&str, String)> = VERSION_COMMANDS
+/// The rows of a group of registered commands, each with the summary its own help opens with.
+fn summaries(commands: &[Command]) -> Vec<(&str, String)> {
+    commands
         .iter()
-        .map(|name| {
-            let summary = version_commands
-                .iter()
-                .find(|command| command.get_name() == *name)
-                .and_then(Command::get_about)
-                .expect("each version command is registered with a summary");
-            (*name, summary.to_string())
+        .map(|command| {
+            let summary = command
+                .get_about()
+                .expect("each command is registered with a summary");
+            (command.get_name(), summary.to_string())
         })
+        .collect()
+}
+
+/// The command groups of the root help. A registered command's summary is read from it.
+fn command_groups(version_commands: &[Command], help_commands: &[Command]) -> String {
+    let tools: Vec<(&str, String)> = TOOLS
+        .iter()
+        .map(|(name, summary)| (*name, (*summary).to_owned()))
         .collect();
     let mut groups = vec![
-        help_group("Tools", &owned(&TOOLS)),
-        help_group("Versions", &versions),
+        help_group("Tools", &tools),
+        help_group("Versions", &summaries(version_commands)),
     ];
     #[cfg(feature = "dev-sample")]
     groups.push(help_group(
         "Development",
-        &owned(&[("sample", "Replace this process with the development sample")]),
+        &[(
+            "sample",
+            "Replace this process with the development sample".to_owned(),
+        )],
     ));
-    groups.push(help_group("Help", &owned(&HELP_COMMANDS)));
+    groups.push(help_group("Help", &summaries(help_commands)));
     groups.join("\n")
 }
 
+/// The `help` command: answered by `help_route`, registered for its own help.
+fn help_command() -> Command {
+    Command::new("help")
+        .about("Show the help of a command")
+        .override_usage("winter help [COMMAND [ARG]...]")
+        .after_help(
+            "A tool is handed the rest with --help appended: 'winter help workspace env' runs\n\
+             'winter workspace env --help'. Without a command, prints the launcher's help.",
+        )
+}
+
+/// The `context` command: answered by `context_route`, registered for its own help.
+fn context_command() -> Command {
+    let topics = Guide::TOPICS
+        .iter()
+        .map(|(_, topic, _)| *topic)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Command::new("context")
+        .about("Read built-in guides by topic")
+        .override_usage("winter context [TOPIC]")
+        .after_help(format!(
+            "Topics: {topics}. Without a topic, prints an overview naming them."
+        ))
+}
+
 fn command(identity: &CliIdentity) -> Command {
+    // In the order the root help lists them.
     let version_commands = [
         install_command(),
-        which_command(),
-        list_command(),
-        run_command(),
         use_command(),
-        current_command(),
         update_command(),
+        current_command(),
+        list_command(),
+        which_command(),
+        run_command(),
         uninstall_command(),
     ];
+    let help_commands = [help_command(), context_command()];
     let verbose = Arg::new("verbose")
         .short('v')
         .long("verbose")
@@ -259,7 +277,7 @@ fn command(identity: &CliIdentity) -> Command {
         "{{about}}\n\n{{usage-heading}} {{usage}}\n\n{}\nOptions:\n{options}  \
          -h, --help     Print help\n  -V, --version  Print version\n\n\
          Run 'winter <COMMAND> --help' for a command's details.",
-        command_groups(&version_commands)
+        command_groups(&version_commands, &help_commands)
     );
     Command::new("winter")
         .bin_name("winter")
@@ -272,6 +290,7 @@ fn command(identity: &CliIdentity) -> Command {
         .arg(verbose)
         .arg(offline)
         .subcommands(version_commands)
+        .subcommands(help_commands)
 }
 
 /// Parses an exact role name.
@@ -655,32 +674,46 @@ fn help_route(command: &mut Command, mut rest: Vec<OsString>) -> Result<Route, U
         rest.push(OsString::from("--help"));
         return Ok(Route::Modern(DispatchRequest { role, args: rest }));
     }
+    if let Some(extra) = rest.get(1) {
+        return Err(usage_error(
+            command,
+            ErrorKind::UnknownArgument,
+            &format!(
+                "unexpected argument '{}': only a tool's help takes more than a command",
+                extra.to_string_lossy()
+            ),
+        ));
+    }
+    if name == "--help" || name == "-h" || name == "help" {
+        return answer(Control::HelpHelp);
+    }
+    if name == "context" {
+        return answer(Control::ContextHelp);
+    }
     #[cfg(feature = "dev-sample")]
     if name == "sample" {
         return Ok(Route::Foundation(Request::Sample(SampleRequest {
             args: vec![OsString::from("--help")],
         })));
     }
-    if name == "help" {
-        return answer(Control::Help);
-    }
-    if name == "context" {
-        return answer(Control::Context(Guide::Overview));
-    }
     if command.find_subcommand(&name).is_some() {
         return select_route(command, vec![name, OsString::from("--help")], 0, None);
     }
-    Err(usage_error(
-        command,
-        ErrorKind::InvalidSubcommand,
-        &format!("no command '{}'", name.to_string_lossy()),
-    ))
+    let lossy = name.to_string_lossy();
+    let message = match Guide::named(&name) {
+        Some(_) => format!("'{lossy}' is a guide; run 'winter context {lossy}'"),
+        None => format!("no command '{lossy}'"),
+    };
+    Err(usage_error(command, ErrorKind::InvalidSubcommand, &message))
 }
 
 /// Routes `winter context [TOPIC]`.
 fn context_route(command: &mut Command, rest: &[OsString]) -> Result<Route, UsageError> {
     let guide = match rest {
         [] => Guide::Overview,
+        [flag] if flag == "--help" || flag == "-h" => {
+            return Ok(Route::Foundation(Request::Control(Control::ContextHelp)));
+        }
         [topic] => Guide::named(topic).ok_or_else(|| {
             usage_error(
                 command,
@@ -992,6 +1025,8 @@ pub fn control_reply(request: Control, identity: CliIdentity) -> Reply {
         Control::CurrentHelp => trimmed(subcommand_help(identity, "current")),
         Control::UpdateHelp => trimmed(subcommand_help(identity, "update")),
         Control::UninstallHelp => trimmed(subcommand_help(identity, "uninstall")),
+        Control::HelpHelp => trimmed(subcommand_help(identity, "help")),
+        Control::ContextHelp => trimmed(subcommand_help(identity, "context")),
         Control::Context(guide) => guide_text(guide),
     };
     Reply {
@@ -2053,13 +2088,35 @@ Run 'winter <COMMAND> --help' for a command's details.
             parse(argv(&["help", "uninstall"])).unwrap(),
             Request::Control(Control::UninstallHelp)
         );
-        assert_eq!(
-            parse(argv(&["help", "help"])).unwrap(),
-            Request::Control(Control::Help)
-        );
-        assert_eq!(
-            parse(argv(&["help", "context"])).unwrap(),
-            Request::Control(Control::Context(Guide::Overview))
+        for args in [&["help", "help"][..], &["help", "-h"], &["help", "--help"]] {
+            assert_eq!(
+                parse(argv(args)).unwrap(),
+                Request::Control(Control::HelpHelp)
+            );
+        }
+        for args in [
+            &["help", "context"][..],
+            &["context", "-h"],
+            &["context", "--help"],
+        ] {
+            assert_eq!(
+                parse(argv(args)).unwrap(),
+                Request::Control(Control::ContextHelp)
+            );
+        }
+        for (control, usage) in [
+            (Control::HelpHelp, "Usage: winter help [COMMAND [ARG]...]"),
+            (Control::ContextHelp, "Usage: winter context [TOPIC]"),
+        ] {
+            let text = String::from_utf8(control_reply(control, ID).stdout).unwrap();
+            assert!(text.contains(usage), "{text}");
+        }
+        let guide_hint = classify(argv(&["help", "offline"]), &ID)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            guide_hint.contains("winter context offline"),
+            "{guide_hint}"
         );
         let classification =
             classify(argv(&["--offline", "help", "workspace", "env"]), &ID).unwrap();
@@ -2081,6 +2138,7 @@ Run 'winter <COMMAND> --help' for a command's details.
         for args in [
             &["help", "ws"][..],
             &["help", "bogus"],
+            &["help", "install", "extra"],
             &["--winter=x", "help"],
         ] {
             assert!(classify(argv(args), &ID).is_err(), "{args:?}");

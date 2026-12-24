@@ -261,11 +261,12 @@ written.
 
 ## Conventions
 
-- `cli.rs::command` builds the clap `Command`. `install`, `which`, `list`, `use`, `current`, `update` and `run` are its
-  registered subcommands, names no legacy command has; `which`, `list`, `use`, `current` and `update` are a
-  `Request::Manage` and `run` a `Request::Run`, whose parser reads only the tokens before the first `--`. The component
-  groups, legacy forwarding and `init` appear in it as help text only: a registered subcommand would take precedence
-  over a legacy command name.
+- `cli.rs::command` builds the clap `Command`. `install`, `which`, `list`, `use`, `current`, `update`, `run`,
+  `uninstall`, `help` and `context` are its registered subcommands, names no legacy command has; `which`, `list`, `use`,
+  `current` and `update` are a `Request::Manage` and `run` a `Request::Run`, whose parser reads only the tokens before
+  the first `--`. The component groups appear in its help template as text only, because a registered subcommand would
+  be parsed by clap instead of passed on unread; its version and help groups read each summary from the registered
+  command. Legacy forwarding and `init` are described by the `legacy` guide of `winter context`, not by help.
 - `cli.rs::classify` is the one parser. It discards argv[0] and leaves each route's tail unread; the raw `sample` tail
   never reaches clap.
 - `crates/cli/build.rs` exports the compile target, which `main.rs` injects into dispatch. It also adds the ad-hoc

@@ -146,8 +146,8 @@ exercise if a selection or workspace configuration at or above that tree would b
 
 Confirm each of these in the output:
 
-1. Help lists `workspace`, `hub` and `runner`, the legacy opt-in, `--winter=PATH`, `init`, `-v, --verbose` and
-   `--offline`. The four controls succeed from the deleted directory.
+1. Help lists `workspace`, `hub` and `runner`, `help`, `context`, `-v, --verbose` and `--offline`, and names no legacy
+   command. The four controls succeed from the deleted directory.
 2. The hub stand-in prints `[--flag][a b][winter hub]` on stdout, and stderr has one `winter: executing` line. Without
    the cached release, `--offline` makes the launcher print `winter: cannot run hub` and the `winter install hub 1.0.0`
    to run without `--offline` or `WINTER_OFFLINE`, and nothing else runs. The unselected `runner`, offline, names
