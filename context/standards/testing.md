@@ -15,6 +15,7 @@ stand in for another.
 - The component suite's gate serializes tests that take a lock in the test process or spawn, including script fixture
   probes inside lock-taking tests. The platform's unit tests share one gate in `test_gate.rs`.
 - Production code never depends on the harness.
+- The unit tier runs `python3`, 3.11 or newer, for the `conformance::tests` of `scripts/cli-conformance.py`.
 - Focus a run with `--filter TEXT`, for example `cargo dev test service --configuration development --filter
   executable_help_and_version`. `TEXT` matches any test whose path contains it, in every package the tier runs. A filter
   can match no tests, so report what matched.
@@ -55,7 +56,7 @@ The dispatch cases by subject, each focused by running its tier with its filter,
 | Routing of tokens                                                                                                     | Unit                     | `cli.rs`, `tests::classification`                                              | `cli::tests::classification`             | Both          |
 | Catalog asset eligibility, pagination, bounds and credentials                                                         | Unit                     | `install/github.rs`                                                            | `catalog_`                               | Both          |
 | The failure renderers in `cli.rs`                                                                                     | Unit                     | `cli.rs`, `tests`                                                              | `failures_render`                        | Both          |
-| Usage errors: their one form, suggestions and the closeness of names                                                  | Unit                     | `cli.rs` `tests`, `cli/usage.rs`                                               | `usage`                                  | Both          |
+| Usage errors: their one form, suggestions and the closeness of names                                                  | Unit                     | `cli.rs` `tests`, `cli/usage.rs`                                               | `cli::`                                  | Both          |
 | Capture per route, the verbose line, the signalled ending                                                             | Unit                     | `crates/cli/src/main.rs`, `tests`                                              | A test name, such as `captures_once`     | Both          |
 | XDG fallbacks, release access from the flag and `WINTER_OFFLINE`, and the capture failure replies                     | Unit                     | `capture.rs`                                                                   | `capture::tests::`                       | Both          |
 | Offline routing: an invalid setting, no release client, the cache home and hints per control                          | Unit                     | `crates/cli/src/main.rs`, `tests`                                              | `offline`                                | Both          |

@@ -613,6 +613,8 @@ status` is clean at the end.
    - a hand edit of `.github/workflows/release.yml` → `dist-generate-check`, naming the file and `.tools/bin/dist
      generate`
    - a failing `assert!` in a unit test → `test-unit-*`
+   - a final period added to a summary in `cli.rs`, such as `install_command`'s `about` → `cli-conformance`, naming
+     `winter install: summaries:`, and `test-unit-*`
    - each of these `crates/cli/Cargo.toml` edges → `architecture-allowlist`, with package names and kind or condition in
      the diagnostic: `[target.'cfg(windows)'.dependencies]` with `harness = { package = "winter-test-harness", path =
      "../test-harness", optional = true }`, a `[build-dependencies]` edge to `winter-dev-sample`, and a

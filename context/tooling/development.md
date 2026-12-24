@@ -83,8 +83,8 @@ offline and without services.
 3.11 and reads the command tree from printed help; `scripts/cli-conformance.py --help` names its assertions and the
 forms it runs. Every run has an empty home and working directory, no inherited `WINTER_`, `WH_`, `WR_` or `BLIZZARD_`
 variable, service addresses and proxies on a closed loopback port, and a time limit. Where `unshare --user
---map-root-user --net` works, as on most Linux hosts, the whole check runs in a network namespace with no usable
-interface, so a pass shows it needed no network; elsewhere, such as on macOS, only that isolation applies. Its fixture
+--map-root-user --net` works, the whole check runs in a network namespace with no usable interface, so a pass shows it
+needed no network. CI's runners offer no such namespace, so in CI, as on macOS, only that isolation applies. Its fixture
 CLI, `scripts/cli-conformance-fixture/cli.py`, breaks one assertion per variant, and the unit tier's
 `conformance::tests` prove each failure names the command and the assertion.
 
