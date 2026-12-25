@@ -482,9 +482,10 @@ def example_words(text):
             word += literal
         elif quote != "'" and (char == "`" or text.startswith("$(", index)):
             raise ValueError("command substitution is not allowed")
-        elif quote != "'" and char == "$":
-            raise ValueError("quote or escape literal dollars; shell expansion is not allowed")
-        elif not quote and char in "*?[~{}!":
+        elif quote != "'" and char in "$!":
+            # Interactive Bash can expand history even inside double quotes.
+            raise ValueError("use single quotes for literal dollars and bangs; shell expansion is not allowed")
+        elif not quote and char in "*?[~{}":
             raise ValueError("quote or escape shell expansion characters")
         else:
             word += char

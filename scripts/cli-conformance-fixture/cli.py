@@ -206,8 +206,9 @@ def variant(name):
             "escaped-backslash": "fake copy one two\\\\",
         }[name]
         edit(("copy",), "  fake copy one two\n", f"  {first}\n  fake copy missing\n")
-    elif name in ("expand-variable", "expand-glob", "expand-tilde", "expand-brace", "pass-dollar"):
-        operand = {"expand-variable": '"$PATTERNS"', "expand-glob": "beta/*", "expand-tilde": "~/file",
+    elif name in ("expand-history", "pass-history", "expand-variable", "expand-glob", "expand-tilde", "expand-brace", "pass-dollar"):
+        operand = {"expand-history": '"beta!z9a327"', "pass-history": "'beta!z9a327'",
+                   "expand-variable": '"$PATTERNS"', "expand-glob": "beta/*", "expand-tilde": "~/file",
                    "expand-brace": "{a,b}", "pass-dollar": r"\$PATTERNS"}[name]
         edit(("copy",), "fake copy one two", f"fake copy {operand} two")
     elif name == "pass-shell-literals":
