@@ -538,8 +538,11 @@ def isolation_leaks():
         import socket
         address = ("127.0.0.1", int(os.environ["WH_URL"].rsplit(":", 1)[1]))
         with socket.socket() as probe:
-            if probe.connect_ex(address) != errno.ECONNREFUSED:
+            result = probe.connect_ex(address)
+            if result == 0:
                 leaks.append("service port accepts connections")
+            elif result != errno.ECONNREFUSED:
+                leaks.append(f"service connect_ex returned {result} ({os.strerror(result)})")
         with socket.socket() as probe:
             try:
                 probe.bind(address)
