@@ -514,7 +514,7 @@ fn every_run_is_isolated_from_the_caller() {
         .env("CONFORMANCE_FIXTURE_MARKER", "inherited")
         .env("WH_URL", "https://hub.example");
     let output = cmd.output().expect("python3 runs");
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let mut direct = Command::new("python3");
     direct
         .arg(root.join(FIXTURE))
@@ -547,7 +547,7 @@ fn isolation_holds_when_the_temporary_directory_is_a_symlink() {
         .current_dir(&root)
         .env("TMPDIR", &link);
     let output = cmd.output().expect("python3 runs");
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
 #[test]
