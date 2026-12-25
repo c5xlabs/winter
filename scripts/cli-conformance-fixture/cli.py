@@ -160,11 +160,13 @@ def variant(name):
     edit = lambda path, old, new: TREE[path].__setitem__("help", TREE[path]["help"].replace(old, new))
     if name == "pass":
         pass
-    elif name in ("pass-option-action", "pass-zero-action"):
-        action = "fake thing [OPTIONS]" if name == "pass-option-action" else "fake thing"
+    elif name in ("pass-option-action", "pass-zero-action", "missing-option-action", "missing-zero-action"):
+        action = "fake thing [OPTIONS]" if name.endswith("option-action") else "fake thing"
         TREE[("thing",)]["bare-acts"] = True
         edit(("thing",), "Usage: fake thing <COMMAND>", f"Usage: {action}\n       fake thing <COMMAND>")
         TREE[("thing",)]["acts"] = True
+        if name.startswith("pass-"):
+            TREE[("thing",)]["help"] += "\nExamples:\n  fake thing\n"
     elif name == "pass-same-slots":
         edit(("copy",), "<FROM>", "<FILE>")
         edit(("copy",), "<TO>", "<FILE>")
@@ -190,6 +192,7 @@ def variant(name):
         if name == "grouped-child-first":
             forms.reverse()
         edit(("big",), "fake big <COMMAND>", "\n       ".join(forms))
+        TREE[("big",)]["help"] += "\nExamples:\n  fake big\n"
         TREE[("big",)]["bare-acts"] = True
         TREE[("big",)]["acts"] = True
         # Only a walk through the last custom heading can spot this mismatch.
@@ -296,6 +299,7 @@ def variant(name):
     elif name == "pass-optional-child":
         TREE[("thing",)]["bare-acts"] = True
         edit(("thing",), "Usage: fake thing <COMMAND>", "Usage: fake thing [COMMAND]")
+        TREE[("thing",)]["acts"] = True
     elif name == "pass-optional-command":
         edit((), "Usage: fake [OPTIONS] <COMMAND>", "Usage: fake [OPTIONS] [COMMAND]")
     elif name == "default-is":
@@ -327,6 +331,14 @@ def variant(name):
         if name != "dry-run-absent":
             example = "# no example" if name == "dry-run-comments" else "fake thing list --dry-run"
             TREE[path]["help"] += f"\nExamples:\n  {example}\n"
+    elif name in ("dry-run-pipeline", "pass-quoted-operator", "dry-run-redirection", "dry-run-substitution"):
+        replacement = {
+            "dry-run-pipeline": "one | cat --dry-run",
+            "pass-quoted-operator": "'one | two' three --dry-run",
+            "dry-run-redirection": "one two>file --dry-run",
+            "dry-run-substitution": 'one "$(echo two)" --dry-run',
+        }[name]
+        edit(("copy",), "fake copy --dry-run one two", f"fake copy {replacement}")
     elif name == "dry-run-second":
         edit(("copy",), "  fake copy --dry-run one two\n  fake copy one two\n", "  fake copy one two\n  fake copy --dry-run one two\n")
     elif name == "pass-option-value-not-argument":

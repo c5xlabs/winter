@@ -47,6 +47,7 @@ fn stdout(output: &Output) -> String {
 fn the_passing_fixtures_pass() {
     for variant in [
         "pass",
+        "pass-quoted-operator",
         "pass-option-action",
         "pass-zero-action",
         "pass-same-slots",
@@ -171,6 +172,17 @@ fn departures_in_less_common_forms_fail() {
             "dry-run-comments",
             "fake thing list: examples: has no example",
         ),
+        (
+            "missing-option-action",
+            "fake thing: examples: has no example",
+        ),
+        (
+            "missing-zero-action",
+            "fake thing: examples: has no example",
+        ),
+        ("dry-run-pipeline", "fake copy: examples: "),
+        ("dry-run-redirection", "fake copy: examples: "),
+        ("dry-run-substitution", "fake copy: examples: "),
         ("missing-selector", "fake copy: examples: missing required"),
         ("missing-operand", "fake copy: examples: missing required"),
         ("missing-option-value", "fake copy: examples: missing value"),

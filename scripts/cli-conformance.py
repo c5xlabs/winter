@@ -18,14 +18,15 @@ Options:
                      its arguments to another executable, as the launcher's tools do; repeatable
   -h, --help         Print this help
 
-It runs only forms that cannot act on a CLI that follows the style: -h, --help, 'help <command>', a bare root or group,
-'context', 'context topics', 'context <topic>', 'help <topic>', a misspelled command, option
-and topic, and each example with --help appended (before a '--', where the example has one).
-An example whose command, or whose 'help' subject, is a --no-descend command is not run. An example is run with --help,
-so one whose command hands trailing arguments on without a '--' could act: give such an example
-its '--'. The misspelled option of each command is given with --help after it, so a CLI that
-ignores an unknown option prints help rather than acting; one that ignores --help could still act. A misspelled name is never a word that
-any help or guide the CLI printed contains, so it cannot be a hidden or forwarded command.
+The checker probes help, guides and diagnostics. Only confirmed command-only nodes get bare
+and misspelled-child probes. With --skip bare-help and --example-parser, the parser must
+confirm each non-runnable group with --is-group PATH... (exit 0); its bare invocation must
+print matching help on stderr and exit 2 instead of printing on stdout and exiting 0.
+
+Examples must be single invocations. With --example-parser, the original argument vector
+is checked without dispatch. Otherwise the checker infers arguments from usage and probes
+with --help before any '--'; commands forwarding arguments must use that separator.
+Examples targeting --no-descend commands or their help are not probed.
 
 Every run has a new empty home and working directory, no inherited WINTER_, WH_, WR_ or
 BLIZZARD_ variable, the service-address and proxy variables on a closed loopback port, and a
@@ -444,6 +445,37 @@ class UsageLine:
             previous = token
 
 
+def example_words(text):
+    """Reject shell syntax before shlex removes the distinction between quoted and bare words."""
+    quote = None
+    escaped = False
+    boundary = True
+    for index, char in enumerate(text):
+        if escaped:
+            escaped = False
+        elif quote == "'":
+            if char == quote:
+                quote = None
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            quote = None if quote else char
+        elif char == "`" or text.startswith("$(", index):
+            raise ValueError("command substitution is not allowed")
+        elif not quote:
+            if char == "#" and boundary:
+                text = text[:index]
+                break
+            if char in "|&;()<>":
+                raise ValueError("expected a single invocation without shell operators")
+            if char == "'":
+                quote = char
+            boundary = char.isspace()
+            continue
+        boundary = False
+    return shlex.split(text)
+
+
 def example_error(help_, args, value_options, needs_dry_run, parsed):
     """Help can short-circuit required arguments. Check the printed usage without acting."""
     operands = 0
@@ -557,8 +589,7 @@ class Check:
             self.failures.append(f"{self.display([])}: help-forms: no root help, so nothing was checked")
             return
         for path in sorted(self.confirmed, key=len):
-            if self.helps[path].requires_child():
-                self.bare(list(path), self.helps[path])
+            self.bare(list(path), self.helps[path])
         if any(name == "context" for _, rows in root.command_rows() for name in (r.name for r in rows)):
             topics = self.context(root)
         else:
@@ -621,12 +652,21 @@ class Check:
                         f"listed as '{row.text}' but its help opens with '{sub.summary}'",
                     )
         if confirmed and help_.usage_forms() and not help_.action_forms():
-            self.confirmed.add(tuple(path))
+            if self.parser and "bare-help" in self.skip:
+                if self.parser.run(["--is-group", *path]).code == 0:
+                    self.confirmed.add(tuple(path))
+                else:
+                    self.stop(path, "parser did not confirm a non-runnable group")
+            elif help_.requires_child():
+                self.confirmed.add(tuple(path))
         return help_
 
     def bare(self, path, help_):
         result = self.runner.run(path)
-        if result.code != 0:
+        if self.parser and "bare-help" in self.skip:
+            if result.code != 2 or result.out or result.err != help_.text:
+                self.stop(path, "run bare, expected matching help on stderr, empty stdout and exit 2")
+        elif result.code != 0:
             self.fail(path, "bare-help", f"run bare, it gives {result.describe()}")
         elif result.out != help_.text:
             self.fail(path, "bare-help", "run bare, it does not print its help on stdout")
@@ -847,6 +887,10 @@ class Check:
         longs = {long for row in options for long in re.findall(r"--[a-z0-9][a-z0-9-]*", row.name)}
         if "--dry-run" in longs:
             reasons.append("has --dry-run and must show the dry run first")
+        if path and help_.command_rows() and forms:
+            reasons.append("has a runnable form alongside subcommands")
+        if pending:
+            self.fail(path, "examples", "unfinished example continuation")
         if reasons and not examples:
             self.fail(path, "examples", f"has no example, but {reasons[0]}")
         value_options = set(self.value_options)
@@ -857,7 +901,7 @@ class Check:
             self.fail(path, "examples", f"has {len(examples)} examples, more than three")
         for index, example in enumerate(examples):
             try:
-                words = shlex.split(example, comments=True)[len(self.program.split()) :]
+                words = example_words(example)[len(self.program.split()) :]
             except ValueError as error:
                 self.fail(path, "examples", f"'{example}' is not a command line: {error}")
                 continue
