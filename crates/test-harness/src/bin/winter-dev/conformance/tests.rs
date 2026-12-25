@@ -65,6 +65,7 @@ fn the_passing_fixtures_pass() {
         "pass-heading-punctuation",
         "pass-markup-lookalike",
         "pass-optional-command",
+        "pass-optional-child",
         "pass-option-value-not-argument",
         "pass-wrapped-root-env",
     ] {

@@ -363,12 +363,19 @@ class Help:
                 for _, block in self.headings("usage") for line in block]
 
     def action_usage(self):
-        """Any form without a required child may run, even with no operands."""
+        """A separate runnable form need not take any operands."""
         if self.command_rows():
             for form in self.usage_forms():
-                if not re.search(r"<(?:SUB)?COMMAND>", re.sub(r"\[[^]]*\]", "", form)):
+                if not COMMAND_SLOT.search(form):
                     return form
         return None
+
+    def requires_child(self):
+        # [COMMAND] is still a command slot, but does not prove bare invocation safe.
+        forms = self.usage_forms()
+        return bool(forms) and all(
+            re.search(r"<(?:SUB)?COMMAND>", re.sub(r"\[[^]]*\]", "", form)) for form in forms
+        )
 
     def program(self):
         """The words of the usage line before its first option or placeholder: a CLI may be
@@ -554,7 +561,8 @@ class Check:
             self.failures.append(f"{self.display([])}: help-forms: no root help, so nothing was checked")
             return
         for path in sorted(self.confirmed, key=len):
-            self.bare(list(path), self.helps[path])
+            if self.helps[path].requires_child():
+                self.bare(list(path), self.helps[path])
         if any(name == "context" for _, rows in root.command_rows() for name in (r.name for r in rows)):
             topics = self.context(root)
         else:

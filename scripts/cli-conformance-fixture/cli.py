@@ -162,6 +162,7 @@ def variant(name):
         pass
     elif name in ("pass-option-action", "pass-zero-action"):
         action = "fake thing [OPTIONS]" if name == "pass-option-action" else "fake thing"
+        TREE[("thing",)]["bare-acts"] = True
         edit(("thing",), "Usage: fake thing <COMMAND>", f"Usage: {action}\n       fake thing <COMMAND>")
         TREE[("thing",)]["acts"] = True
     elif name == "pass-same-slots":
@@ -265,6 +266,9 @@ def variant(name):
     elif name == "subcommand-slot":
         edit(("thing",), "Usage: fake thing <COMMAND>\n\nCommands:", "Usage: fake thing <SUBCOMMAND>\n\nReading:")
         edit(("thing", "list"), "List every thing\n", "List every thing.\n")
+    elif name == "pass-optional-child":
+        TREE[("thing",)]["bare-acts"] = True
+        edit(("thing",), "Usage: fake thing <COMMAND>", "Usage: fake thing [COMMAND]")
     elif name == "pass-optional-command":
         edit((), "Usage: fake [OPTIONS] <COMMAND>", "Usage: fake [OPTIONS] [COMMAND]")
     elif name == "default-is":
@@ -507,7 +511,7 @@ def main(argv):
     path, values, help_flag = resolve(behaviour, args)
     if help_flag:
         print_help(behaviour, path, short=help_flag == "-h")
-    if TREE[path].get("acts") and values:
+    if TREE[path].get("bare-acts") or (TREE[path].get("acts") and values):
         acted(args)
     if "commands" in TREE[path]:
         if path and behaviour["bare-group"] == "error":
