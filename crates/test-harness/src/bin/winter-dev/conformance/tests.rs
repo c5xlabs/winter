@@ -6,6 +6,7 @@ use crate::tests::scratch;
 use std::process::Output;
 
 const FIXTURE: &str = "scripts/cli-conformance-fixture/cli.py";
+const ISOLATION: &str = "scripts/cli-conformance-fixture/isolation.py";
 
 /// Runs the check on the fixture's `variant`, and asserts that no form it ran acted: the
 /// fixture records an acting run in the marker file.
@@ -494,7 +495,8 @@ fn every_run_is_isolated_from_the_caller() {
     // another PWD or OLDPWD, an inherited product variable, or a service address off loopback.
     let root = crate::root();
     let mut cmd = Command::new("python3");
-    cmd.arg(root.join(SCRIPT))
+    cmd.arg(root.join(ISOLATION))
+        .arg(root.join(SCRIPT))
         .args(["--", "python3"])
         .arg(root.join(FIXTURE))
         .arg("isolation")
@@ -537,7 +539,8 @@ fn isolation_holds_when_the_temporary_directory_is_a_symlink() {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let root = crate::root();
     let mut cmd = Command::new("python3");
-    cmd.arg(root.join(SCRIPT))
+    cmd.arg(root.join(ISOLATION))
+        .arg(root.join(SCRIPT))
         .args(["--", "python3"])
         .arg(root.join(FIXTURE))
         .arg("isolation")

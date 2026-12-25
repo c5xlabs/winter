@@ -537,12 +537,8 @@ def isolation_leaks():
         import errno
         import socket
         address = ("127.0.0.1", int(os.environ["WH_URL"].rsplit(":", 1)[1]))
-        with socket.socket() as probe:
-            result = probe.connect_ex(address)
-            if result == 0:
-                leaks.append("service port accepts connections")
-            elif result != errno.ECONNREFUSED:
-                leaks.append(f"service connect_ex returned {result} ({os.strerror(result)})")
+        # isolation.py checks SO_ACCEPTCONN in the parent. Independently prove
+        # the address is still reserved while the child is running.
         with socket.socket() as probe:
             try:
                 probe.bind(address)
