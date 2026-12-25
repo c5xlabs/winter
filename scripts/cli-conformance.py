@@ -301,6 +301,10 @@ class Help:
         merged = []
         for block in blocks:
             if merged and block[0].startswith(" ") and HEADING.fullmatch(merged[-1][0]):
+                # A paragraph break consumes a pending backslash-newline. Never
+                # join an example to an argument in a later paragraph.
+                if merged[-1][0] == "Examples:":
+                    merged[-1].append("")
                 merged[-1].extend(block)
             elif block[0].startswith(" "):
                 # Indented rows with no heading of their own.

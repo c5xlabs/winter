@@ -211,6 +211,9 @@ def variant(name):
              r'  fake copy "\$\`\q\"\\" ""' + "\n" + r"  fake copy 'a # b' hash\#tag" + "\n")
     elif name == "pass-quoted-continuation":
         edit(("copy",), "  fake copy one two\n", '  fake copy "a #\\\n  b" hash#tag\n')
+    elif name in ("blank-continuation", "spaces-continuation", "pass-adjacent-preview"):
+        gap = {"blank-continuation": "\n", "spaces-continuation": "   \n", "pass-adjacent-preview": ""}[name]
+        edit(("copy",), "fake copy --dry-run one two", "fake copy one two \\\n" + gap + "    --dry-run")
     elif name == "pass-example-continuation":
         edit(("copy",), "  fake copy one two\n", "  fake copy one \\\n    two  # copies one to two\n")
     elif name == "pass-root-placeholder":
