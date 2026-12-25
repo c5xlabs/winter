@@ -62,7 +62,6 @@ fn the_passing_fixtures_pass() {
         "pass-optional-command",
         "pass-option-value-not-argument",
         "pass-wrapped-root-env",
-        "pass-example-value-last",
     ] {
         let output = conformance(&[], variant);
         assert_eq!(
@@ -130,6 +129,17 @@ fn departures_in_less_common_forms_fail() {
             "action-group-no-example",
             "fake thing: examples: has no example",
         ),
+        (
+            "missing-operand",
+            "fake copy: examples: 'fake copy one --dry-run' does not parse: missing required",
+        ),
+        (
+            "missing-option-value",
+            "fake copy: examples: 'fake copy one two --to' does not parse: missing value",
+        ),
+        ("SCOPE.NAME", "fake thing get: examples: has no example"),
+        ("PLUGIN/ACTION", "fake thing get: examples: has no example"),
+        ("DUR|TS", "fake thing get: examples: has no example"),
         ("pattern-value", "fake thing list: examples: has no example"),
         (
             "repeated-option",

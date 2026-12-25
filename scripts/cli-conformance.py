@@ -104,7 +104,7 @@ DEFAULT = re.compile(
 )
 COMMAND_SLOT = re.compile(r"[<\[](?:SUB)?COMMAND[>\]]")
 # A value with a syntax of its own needs an example.
-SYNTAX_VALUE = re.compile(r"<[^>]*(?:=|PATTERN|GLOB|REGEX|EXPR|QUERY|FILTER|SPEC)[^>]*>")
+SYNTAX_VALUE = re.compile(r"<[^>]*(?:[=./|:]|PATTERN|GLOB|REGEX|EXPR|QUERY|FILTER|SPEC)[^>]*>")
 POST_KILL_WAIT = 2
 MARKUP = re.compile(r"`|\*\*\S[^*]*\*\*|__\S[^_]*__|\[[^\]]*\]\(|</?[a-z]+>|^#+ |^\s*[-*] ")
 HEADING = re.compile(r"[A-Z][^:]*:")
@@ -406,6 +406,44 @@ class UsageLine:
                     self.repeated = True
             previous = token
         self.positionals = list(dict.fromkeys(self.positionals))
+
+
+def example_error(help_, args, value_options):
+    """Help can short-circuit required arguments. Check the printed usage without acting."""
+    operands = 0
+    flags = set()
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            operands += len(list(words))
+            break
+        if not word.startswith("-") or word == "-":
+            operands += 1
+            continue
+        flags.add(word.split("=", 1)[0])
+        if word in value_options and next(words, None) is None:
+            return f"missing value for '{word}'"
+
+    # An alternative such as 'merge --standalone <REF>' needs fewer operands only
+    # when its selector is present. A subcommand form is not an action example.
+    forms = [line.strip() for _, block in help_.headings("usage") for line in block]
+    for form in forms:
+        if COMMAND_SLOT.search(form) and help_.command_rows():
+            continue
+        required = re.findall(r"<[^>]+>|\S+", re.sub(r"\[[^]]*\]", "", form))
+        selectors = {word for word in required if word.startswith("--") and word != "--"}
+        if not selectors <= flags:
+            continue
+        minimum = 0
+        for previous, word in zip(required, required[1:]):
+            if not word.startswith("<") or previous in value_options:
+                continue
+            # A flag can satisfy a choice such as <VERSION | latest | --clear>.
+            if not flags.intersection(word.strip("<>").split(" | ")):
+                minimum += 1
+        if operands >= minimum:
+            return None
+    return "missing required arguments or options"
 
 
 def without_notes(text):
@@ -778,9 +816,13 @@ class Check:
                 command = command[1:]
             if command[:1] and command[0] in self.no_descend:
                 continue
+            problem = example_error(help_, words[start + len(path) :], value_options)
+            if problem:
+                self.fail(path, "examples", f"'{example}' does not parse: {problem}")
+                continue
             cut = words.index("--") if "--" in words else len(words)
             if cut and words[cut - 1] in value_options:
-                # --help there would be taken for the option's value.
+                # Never insert --help where the parser might consume it as an option value.
                 cut = start + len(path)
             result = self.runner.run(words[:cut] + ["--help"] + words[cut:])
             if result.code != 0:

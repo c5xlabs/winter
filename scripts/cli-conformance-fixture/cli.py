@@ -282,7 +282,12 @@ def variant(name):
         edit((), "  -v, --verbose  Report what fake does on stderr\n", "  -v, --verbose  Report what fake does on stderr [env:\n                 FAKE_VERBOSE]\n")
     elif name == "missing-topic":
         edit(("thing", "get"), "fake context things", "fake context nothing")
-    elif name == "pass-example-value-last":
+    elif name in ("SCOPE.NAME", "PLUGIN/ACTION", "DUR|TS"):
+        edit(("thing", "get"), "<NAME>", f"<{name}>")
+    elif name == "missing-operand":
+        edit(("copy",), "<FROM>", "<FROM>...")
+        edit(("copy",), "fake copy --dry-run one two", "fake copy one --dry-run")
+    elif name == "missing-option-value":
         edit(("copy",), "      --dry-run  Report", "      --to <DIR>  Copy into DIR\n      --dry-run  Report")
         TREE[("copy",)]["options"].append("--to")
         edit(("copy",), "  fake copy one two\n", "  fake copy one two --to\n")
