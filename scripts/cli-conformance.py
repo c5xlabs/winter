@@ -1029,9 +1029,10 @@ class Check:
         bad = self.misspelled(name)
         if bad is None:
             return
-        # An option probe ends in --help, so a CLI that ignores an unknown option prints help
-        # rather than acting.
-        result = self.runner.run([*prefix, bad, *(["--help"] if what == "option" else [])])
+        # Guard commands that could act if they ignore the typo. The read-only help
+        # command accepts a help flag only by itself: a guard would invalidate the correction.
+        guard = ["--help"] if what == "option" and path != ["help"] else []
+        result = self.runner.run([*prefix, bad, *guard])
         where = f"misspelled {what} '{bad}'"
         if result.code != 2:
             assertion = "topic-exit" if what == "topic" else "errors"

@@ -553,7 +553,8 @@ def main(argv):
         rest = args[1:]
         unknown = [arg for arg in rest if arg.startswith("-") and arg not in ("-h", "--help")]
         if unknown:
-            fail(behaviour, ("help",), f"unknown option '{unknown[0]}'", close(unknown[0], ["--help"]))
+            tips = close(unknown[0], ["--help"]) if len(rest) == 1 else []
+            fail(behaviour, ("help",), f"unknown option '{unknown[0]}'", tips)
         if any(arg in ("-h", "--help") for arg in rest) or rest == ["help"]:
             print_help(behaviour, ("help",))
         if rest and rest[0] in TOPICS:
