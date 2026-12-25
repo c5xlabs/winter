@@ -320,6 +320,13 @@ def variant(name):
     elif name in ("dry-run-operand", "dry-run-comment"):
         suffix = "-- --dry-run" if name == "dry-run-operand" else "# --dry-run"
         edit(("copy",), "fake copy --dry-run one two", f"fake copy one two {suffix}")
+    elif name in ("dry-run-absent", "dry-run-comments", "pass-dry-run-only"):
+        path = ("thing", "list")
+        edit(path, "Options:\n", "Options:\n      --dry-run  Report what would change, and change nothing\n")
+        TREE[path]["options"].append("--dry-run")
+        if name != "dry-run-absent":
+            example = "# no example" if name == "dry-run-comments" else "fake thing list --dry-run"
+            TREE[path]["help"] += f"\nExamples:\n  {example}\n"
     elif name == "dry-run-second":
         edit(("copy",), "  fake copy --dry-run one two\n  fake copy one two\n", "  fake copy one two\n  fake copy --dry-run one two\n")
     elif name == "pass-option-value-not-argument":

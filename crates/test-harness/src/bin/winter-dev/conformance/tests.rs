@@ -66,6 +66,7 @@ fn the_passing_fixtures_pass() {
         "pass-markup-lookalike",
         "pass-optional-command",
         "pass-optional-child",
+        "pass-dry-run-only",
         "pass-bare-first",
         "pass-bare-last",
         "pass-later-operands",
@@ -161,6 +162,14 @@ fn departures_in_less_common_forms_fail() {
         (
             "extra-in-selected-form",
             "fake copy: examples: too many operands",
+        ),
+        (
+            "dry-run-absent",
+            "fake thing list: examples: has no example",
+        ),
+        (
+            "dry-run-comments",
+            "fake thing list: examples: has no example",
         ),
         ("missing-selector", "fake copy: examples: missing required"),
         ("missing-operand", "fake copy: examples: missing required"),

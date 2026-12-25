@@ -2724,34 +2724,119 @@ Run 'winter <COMMAND> --help' for a command's details.
         }
     }
 
-    fn parse_help_example(example: &str) -> Result<Classification, UsageError> {
-        classify(example.split_whitespace().map(OsString::from), &ID)
+    fn check_help_example(owner: &str, example: &str) -> Result<(), String> {
+        let words = shlex::split(example).ok_or("invalid shell quoting")?;
+        let mut args = words.iter().map(String::as_str);
+        if args.next() != Some("winter") {
+            return Err("expected winter executable".into());
+        }
+        let mut args = args.skip_while(|arg| matches!(*arg, "--offline" | "--verbose" | "-v"));
+        if args.next() != Some(owner) {
+            return Err(format!("expected winter {owner}"));
+        }
+        let classification =
+            classify(words.iter().map(OsString::from), &ID).map_err(|err| format!("{err:?}"))?;
+        if !example_route_matches(owner, &args.collect::<Vec<_>>(), &classification.route) {
+            return Err(format!("unexpected {owner} route: {classification:?}"));
+        }
+        Ok(())
+    }
+
+    fn example_route_matches(owner: &str, args: &[&str], route: &Route) -> bool {
+        match route {
+            Route::Foundation(request) => match request {
+                Request::Install(_) => owner == "install",
+                Request::Run(_) => owner == "run",
+                Request::Manage(action) => {
+                    owner
+                        == match action {
+                            Management::Which(_) => "which",
+                            Management::List { .. } => "list",
+                            Management::Use { .. } => "use",
+                            Management::Current => "current",
+                            Management::Update { .. } => "update",
+                            Management::Uninstall(..) => "uninstall",
+                        }
+                }
+                Request::Control(Control::Context(_) | Control::ContextTopics) => {
+                    owner == "context"
+                }
+                Request::Control(control) if owner == "help" => match control {
+                    Control::Help => args.is_empty(),
+                    Control::InstallHelp => args == ["install"],
+                    Control::WhichHelp => args == ["which"],
+                    Control::ListHelp => args == ["list"],
+                    Control::RunHelp => args == ["run"],
+                    Control::UseHelp => args == ["use"],
+                    Control::CurrentHelp => args == ["current"],
+                    Control::UpdateHelp => args == ["update"],
+                    Control::UninstallHelp => args == ["uninstall"],
+                    Control::HelpHelp => args == ["help"],
+                    Control::ContextHelp => args == ["context"],
+                    _ => false,
+                },
+                _ => false,
+            },
+            Route::Modern(dispatch) if owner == dispatch.role.name() => dispatch
+                .args
+                .iter()
+                .map(OsString::as_os_str)
+                .eq(args.iter().copied().map(OsStr::new)),
+            Route::Modern(dispatch) => {
+                owner == "help"
+                    && args.first() == Some(&dispatch.role.name())
+                    && dispatch.args.iter().map(OsString::as_os_str).eq(args[1..]
+                        .iter()
+                        .copied()
+                        .chain(["--help"])
+                        .map(OsStr::new))
+            }
+            Route::Legacy(_) => false,
+        }
     }
 
     #[test]
     fn help_example_rejects_conflicting_choices() {
-        assert!(parse_help_example("winter use hub latest --clear").is_err());
+        assert!(check_help_example("use", "winter use hub latest --clear").is_err());
+    }
+
+    #[test]
+    fn help_example_rejects_valid_but_wrong_routes() {
+        assert!(check_help_example("use", "winter install hub latest").is_err());
+        assert!(check_help_example("use", "winter use --help").is_err());
+        let route = classify(argv(&["help", "hub", "env"]), &ID).unwrap().route;
+        assert!(!example_route_matches(
+            "help",
+            &["workspace", "env"],
+            &route
+        ));
+    }
+
+    #[test]
+    fn help_example_preserves_shell_quoting() {
+        check_help_example("use", "winter use 'hub' \"latest\"").unwrap();
+        check_help_example("help", "winter help workspace 'two words' ''").unwrap();
+        check_help_example("workspace", "winter workspace 'two words' ''").unwrap();
+        assert!(check_help_example("help", "winter help workspace 'open").is_err());
     }
 
     #[test]
     fn help_examples_parse_as_written() {
-        for name in [
-            "install",
-            "use",
-            "run",
-            "uninstall",
-            "help",
-            "context",
-            "update",
-        ] {
-            let text = subcommand_help(ID, name);
-            let Some((_, examples)) = text.split_once("Examples:\n") else {
-                continue;
-            };
-            for example in examples.lines().map(str::trim) {
-                parse_help_example(example).unwrap_or_else(|err| panic!("{example}: {err:?}"));
+        fn visit(command: &mut Command) -> usize {
+            let text = command.render_help().to_string();
+            let mut count = 0;
+            if let Some((_, examples)) = text.split_once("Examples:\n") {
+                for example in examples.lines().map(str::trim) {
+                    check_help_example(command.get_name(), example)
+                        .unwrap_or_else(|err| panic!("{example}: {err}"));
+                    count += 1;
+                }
             }
+            count + command.get_subcommands_mut().map(visit).sum::<usize>()
         }
+        let mut root = command(&ID);
+        root.build();
+        assert!(visit(&mut root) > 0);
     }
 
     #[cfg(not(feature = "dev-sample"))]

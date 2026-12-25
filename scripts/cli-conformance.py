@@ -844,9 +844,11 @@ class Check:
                     self.fail(path, "examples", f"'{text}' is not a command line of {self.program}")
                     continue
                 examples.append(text)
+        longs = {long for row in options for long in re.findall(r"--[a-z0-9][a-z0-9-]*", row.name)}
+        if "--dry-run" in longs:
+            reasons.append("has --dry-run and must show the dry run first")
         if reasons and not examples:
             self.fail(path, "examples", f"has no example, but {reasons[0]}")
-        longs = {long for row in options for long in re.findall(r"--[a-z0-9][a-z0-9-]*", row.name)}
         value_options = set(self.value_options)
         for row in options:
             if re.search(r"[<=]", row.name):
