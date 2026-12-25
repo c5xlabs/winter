@@ -103,6 +103,51 @@ fn parser_must_select_the_advertised_command_not_just_accept_its_prefix() {
 }
 
 #[test]
+fn shell_comments_do_not_swallow_the_next_example() {
+    let options = [
+        "--example-parser",
+        "scripts/cli-conformance-fixture/parse.py",
+    ];
+    for variant in [
+        "pass-shell-literals",
+        "pass-example-continuation",
+        "pass-quoted-continuation",
+    ] {
+        let output = conformance(&options, variant);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{variant}: {}",
+            stdout(&output)
+        );
+    }
+    for variant in [
+        "comment-backslash",
+        "comment-only-backslash",
+        "escaped-backslash",
+    ] {
+        let output = conformance(&options, variant);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{variant}: {}",
+            stdout(&output)
+        );
+        assert_eq!(
+            stdout(&output).lines().count(),
+            1,
+            "{variant}: {}",
+            stdout(&output)
+        );
+        assert!(
+            stdout(&output).contains("unexpected copy arguments: ['copy', 'missing']"),
+            "{variant}: {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
 fn departures_in_less_common_forms_fail() {
     let cases = [
         ("later-operands", "fake thing: examples: has no example"),

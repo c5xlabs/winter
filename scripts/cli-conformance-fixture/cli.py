@@ -199,6 +199,18 @@ def variant(name):
         edit(("big", "cmdk"), "Run cmdk", "Changed summary")
     elif name == "pass-many-commands":
         add_big_group()
+    elif name in ("comment-backslash", "comment-only-backslash", "escaped-backslash"):
+        first = {
+            "comment-backslash": "fake copy one two # note \\",
+            "comment-only-backslash": "# note \\",
+            "escaped-backslash": "fake copy one two\\\\",
+        }[name]
+        edit(("copy",), "  fake copy one two\n", f"  {first}\n  fake copy missing\n")
+    elif name == "pass-shell-literals":
+        edit(("copy",), "  fake copy one two\n",
+             r'  fake copy "\$\`\q\"\\" ""' + "\n" + r"  fake copy 'a # b' hash\#tag" + "\n")
+    elif name == "pass-quoted-continuation":
+        edit(("copy",), "  fake copy one two\n", '  fake copy "a #\\\n  b" hash#tag\n')
     elif name == "pass-example-continuation":
         edit(("copy",), "  fake copy one two\n", "  fake copy one \\\n    two  # copies one to two\n")
     elif name == "pass-root-placeholder":

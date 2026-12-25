@@ -39,7 +39,6 @@ Assertions:
 import os
 from pathlib import Path
 import re
-import shlex
 import signal
 import socket
 import subprocess
@@ -446,34 +445,46 @@ class UsageLine:
 
 
 def example_words(text):
-    """Reject shell syntax before shlex removes the distinction between quoted and bare words."""
+    """Split one simple invocation without expansion. None means an active line continuation."""
+    words = []
+    word = None  # An empty quoted word is different from whitespace between words.
     quote = None
-    escaped = False
-    boundary = True
-    for index, char in enumerate(text):
-        if escaped:
-            escaped = False
-        elif quote == "'":
-            if char == quote:
-                quote = None
-        elif char == "\\":
-            escaped = True
-        elif char == '"':
-            quote = None if quote else char
-        elif char == "`" or text.startswith("$(", index):
-            raise ValueError("command substitution is not allowed")
-        elif not quote:
-            if char == "#" and boundary:
-                text = text[:index]
+    chars = iter(enumerate(text))
+    for index, char in chars:
+        if not quote:
+            if char in " \t":
+                if word is not None:
+                    words.append(word)
+                    word = None
+                continue
+            if char == "#" and word is None:
                 break
             if char in "|&;()<>":
                 raise ValueError("expected a single invocation without shell operators")
-            if char == "'":
-                quote = char
-            boundary = char.isspace()
-            continue
-        boundary = False
-    return shlex.split(text)
+        if word is None:
+            word = ""
+        if char == quote:
+            quote = None
+        elif not quote and char in "'\"":
+            quote = char
+        elif quote != "'" and char == "\\":
+            escaped = next(chars, None)
+            if escaped is None:
+                return None
+            _, literal = escaped
+            # Inside double quotes a backslash is retained before ordinary characters.
+            if quote and literal not in '$`"\\':
+                word += "\\"
+            word += literal
+        elif quote != "'" and (char == "`" or text.startswith("$(", index)):
+            raise ValueError("command substitution is not allowed")
+        else:
+            word += char
+    if quote:
+        raise ValueError("unterminated quote")
+    if word is not None:
+        words.append(word)
+    return words
 
 
 def example_error(help_, args, value_options, needs_dry_run, parsed):
@@ -866,31 +877,39 @@ class Check:
         if SYNTAX_VALUE.search(" ".join(forms) + " " + " ".join(row.name for row in arguments + options)):
             reasons.append("takes a value with a syntax of its own")
         examples = []
-        pending = ""
+        program = self.program.split()
         for kind, name, block in help_.parts:
             if name != "Examples":
                 continue
+            pending = None
             for line in block[1:]:
-                text = pending + line.strip()
-                if text.endswith("\\"):
-                    pending = text[:-1].rstrip() + " "
+                # Remove only an active backslash-newline. Indentation on the next
+                # physical line is still shell input, including within double quotes.
+                text = pending + line if pending is not None else line.lstrip().removeprefix("$ ")
+                pending = None
+                try:
+                    words = example_words(text)
+                except ValueError as error:
+                    self.fail(path, "examples", f"'{text}' is not a command line: {error}")
+                    # Count the malformed example in its original position, but never probe it.
+                    examples.append((text, None))
                     continue
-                pending = ""
-                if text.startswith("$ "):
-                    text = text[2:]
-                if not text or text.startswith("#"):
+                if words is None:
+                    pending = text[:-1]
                     continue
-                if text != self.program and not text.startswith(self.program + " "):
+                if not words:
+                    continue
+                if words[:len(program)] != program:
                     self.fail(path, "examples", f"'{text}' is not a command line of {self.program}")
                     continue
-                examples.append(text)
+                examples.append((text, words[len(program):]))
+            if pending is not None:
+                self.fail(path, "examples", "unfinished example continuation")
         longs = {long for row in options for long in re.findall(r"--[a-z0-9][a-z0-9-]*", row.name)}
         if "--dry-run" in longs:
             reasons.append("has --dry-run and must show the dry run first")
         if path and help_.command_rows() and forms:
             reasons.append("has a runnable form alongside subcommands")
-        if pending:
-            self.fail(path, "examples", "unfinished example continuation")
         if reasons and not examples:
             self.fail(path, "examples", f"has no example, but {reasons[0]}")
         value_options = set(self.value_options)
@@ -899,11 +918,8 @@ class Check:
                 value_options.update(re.findall(r"--?[A-Za-z0-9][A-Za-z0-9-]*", row.name))
         if len(examples) > 3:
             self.fail(path, "examples", f"has {len(examples)} examples, more than three")
-        for index, example in enumerate(examples):
-            try:
-                words = example_words(example)[len(self.program.split()) :]
-            except ValueError as error:
-                self.fail(path, "examples", f"'{example}' is not a command line: {error}")
+        for index, (example, words) in enumerate(examples):
+            if words is None:
                 continue
             # Global options may come before the command.
             start = 0
