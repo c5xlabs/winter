@@ -2724,8 +2724,17 @@ Run 'winter <COMMAND> --help' for a command's details.
         }
     }
 
+    fn parse_help_example(example: &str) -> Result<Classification, UsageError> {
+        classify(example.split_whitespace().map(OsString::from), &ID)
+    }
+
     #[test]
-    fn each_example_in_help_parses_with_help_appended() {
+    fn help_example_rejects_conflicting_choices() {
+        assert!(parse_help_example("winter use hub latest --clear").is_err());
+    }
+
+    #[test]
+    fn help_examples_parse_as_written() {
         for name in [
             "install",
             "use",
@@ -2740,18 +2749,7 @@ Run 'winter <COMMAND> --help' for a command's details.
                 continue;
             };
             for example in examples.lines().map(str::trim) {
-                let mut words: Vec<&str> = example.split(' ').skip(1).collect();
-                if words
-                    .iter()
-                    .any(|word| Role::ALL.iter().any(|r| r.name() == *word))
-                    && words[0] == "help"
-                {
-                    continue;
-                }
-                let cut = words.iter().position(|w| *w == "--").unwrap_or(words.len());
-                words.insert(cut, "--help");
-                let reply = help_for(argv(&words));
-                assert_eq!(reply.exit_code, 0, "{example}");
+                parse_help_example(example).unwrap_or_else(|err| panic!("{example}: {err:?}"));
             }
         }
     }

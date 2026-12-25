@@ -47,6 +47,9 @@ fn stdout(output: &Output) -> String {
 fn the_passing_fixtures_pass() {
     for variant in [
         "pass",
+        "pass-option-action",
+        "pass-zero-action",
+        "pass-same-slots",
         "pass-action-group",
         "pass-selected-form",
         "pass-group-action",
@@ -367,6 +370,8 @@ fn each_assertion_fails_on_its_fixture_naming_the_command() {
 
 #[test]
 fn skip_leaves_an_assertion_out() {
+    let safe = conformance(&["--skip", "bare-help"], "pass-option-action");
+    assert_eq!(safe.status.code(), Some(0), "{}", stdout(&safe));
     let output = conformance(&["--skip", "bare-help"], "bare-help");
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
 }

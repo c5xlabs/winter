@@ -2,6 +2,15 @@
 
 Run every command from the checkout root after `./scripts/bootstrap-dev.sh`.
 
+## Launcher help examples
+
+`cargo dev test unit --configuration production --filter help_example` passes the rendered subcommand examples to the
+launcher's production `classify` parser without dispatch or added flags. It also checks that `winter use hub latest
+--clear` fails. This proves launcher syntax, not acceptance of forwarded arguments by a tool.
+
+Without a configured parser, the shared CLI style checker cannot establish that example argv parses. A successful help
+probe can bypass argument conflicts.
+
 ## Commands
 
 | ID                            | Command                                                                  | Scope                                                                                                                  |

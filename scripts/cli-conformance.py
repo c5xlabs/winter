@@ -363,11 +363,10 @@ class Help:
                 for _, block in self.headings("usage") for line in block]
 
     def action_usage(self):
-        """A positional alternative can act on a misspelled child. Never probe it bare."""
-        forms = self.usage_forms()
-        if any(COMMAND_SLOT.search(form) for form in forms):
-            for form in forms:
-                if not COMMAND_SLOT.search(form) and UsageLine(form, self.program()).positionals:
+        """Any form without a required child may run, even with no operands."""
+        if self.command_rows():
+            for form in self.usage_forms():
+                if not re.search(r"<(?:SUB)?COMMAND>", re.sub(r"\[[^]]*\]", "", form)):
                     return form
         return None
 
@@ -440,10 +439,9 @@ class UsageLine:
                     self.repeated = True
                     self.variadic |= not option_value
             previous = token
-        self.positionals = list(dict.fromkeys(self.positionals))
 
 
-def example_error(help_, args, value_options, needs_dry_run):
+def example_error(help_, args, value_options, needs_dry_run, parsed):
     """Help can short-circuit required arguments. Check the printed usage without acting."""
     operands = 0
     flags = set()
@@ -456,11 +454,15 @@ def example_error(help_, args, value_options, needs_dry_run):
             operands += 1
             continue
         flags.add(word.split("=", 1)[0])
-        if word in value_options and next(words, None) in (None, "--"):
+        if word in value_options and next(words, None) in (None, "--") and not parsed:
             return f"missing value for '{word}'"
 
     if needs_dry_run and "--dry-run" not in flags:
         return "has --dry-run, but its first example is not the dry run"
+
+    if parsed:
+        # A real parser knows the grammar; usage inference is only a fallback.
+        return None
 
     # Select the usage form before counting operands. A generic variadic form
     # cannot absorb extra operands once a switch selects a narrower alternative.
@@ -614,7 +616,7 @@ class Check:
                         "summaries",
                         f"listed as '{row.text}' but its help opens with '{sub.summary}'",
                     )
-        if confirmed and not help_.action_usage():
+        if confirmed and help_.usage_forms() and help_.action_usage() is None:
             self.confirmed.add(tuple(path))
         return help_
 
@@ -808,7 +810,7 @@ class Check:
 
     def examples(self, path, help_):
         arguments = help_.rows("Arguments")
-        usage = help_.usage()
+        usage = help_.action_usage() or help_.usage()
         reasons = []
         line = UsageLine(usage, self.program)
         options = help_.rows("Options") + help_.rows("Target options")
@@ -870,9 +872,11 @@ class Check:
                     self.fail(path, "examples", f"'{example}' does not parse: {parsed.describe()}")
                     continue
             problem = example_error(help_, words[start + len(path) :], value_options,
-                                    index == 0 and "--dry-run" in longs)
+                                    index == 0 and "--dry-run" in longs, self.parser is not None)
             if problem:
                 self.fail(path, "examples", f"{problem}: '{example}'")
+                continue
+            if self.parser:
                 continue
             cut = words.index("--") if "--" in words else len(words)
             if cut and words[cut - 1] in value_options:

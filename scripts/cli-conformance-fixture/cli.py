@@ -160,6 +160,13 @@ def variant(name):
     edit = lambda path, old, new: TREE[path].__setitem__("help", TREE[path]["help"].replace(old, new))
     if name == "pass":
         pass
+    elif name in ("pass-option-action", "pass-zero-action"):
+        action = "fake thing [OPTIONS]" if name == "pass-option-action" else "fake thing"
+        edit(("thing",), "Usage: fake thing <COMMAND>", f"Usage: {action}\n       fake thing <COMMAND>")
+        TREE[("thing",)]["acts"] = True
+    elif name == "pass-same-slots":
+        edit(("copy",), "<FROM>", "<FILE>")
+        edit(("copy",), "<TO>", "<FILE>")
     elif name in ("pass-action-group", "pass-group-action", "action-group-no-example"):
         edit(("thing",), "Usage: fake thing <COMMAND>", "Usage: fake thing <PATTERNS>...\n       fake thing <COMMAND>")
         edit(("thing",), "Options:", "Arguments:\n  <PATTERNS>...  The things to manage\n\nOptions:")
