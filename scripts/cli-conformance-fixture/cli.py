@@ -278,6 +278,21 @@ def variant(name):
     elif name == "subcommand-slot":
         edit(("thing",), "Usage: fake thing <COMMAND>\n\nCommands:", "Usage: fake thing <SUBCOMMAND>\n\nReading:")
         edit(("thing", "list"), "List every thing\n", "List every thing.\n")
+    elif name in ("pass-bare-first", "pass-bare-last"):
+        forms = ["fake", "fake [OPTIONS] <COMMAND>"]
+        if name == "pass-bare-last":
+            forms.reverse()
+        edit((), "Usage: fake [OPTIONS] <COMMAND>", "Usage: " + "\n       ".join(forms))
+        TREE[()]["bare-acts"] = True
+        TREE[()]["acts"] = True
+    elif name in ("later-operands", "pass-later-operands"):
+        edit(("thing",), "fake thing <COMMAND>",
+             "fake thing [OPTIONS]\n       fake thing <FROM> <TO>\n       fake thing <COMMAND>")
+        TREE[("thing",)]["acts"] = True
+        TREE[("thing",)]["bare-acts"] = True
+        if name == "pass-later-operands":
+            edit(("thing",), "Options:", "Arguments:\n  <FROM>  Source\n  <TO>    Destination\n\nOptions:")
+            TREE[("thing",)]["help"] += "\nExamples:\n  fake thing one two\n"
     elif name == "pass-optional-child":
         TREE[("thing",)]["bare-acts"] = True
         edit(("thing",), "Usage: fake thing <COMMAND>", "Usage: fake thing [COMMAND]")

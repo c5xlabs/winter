@@ -86,7 +86,9 @@ variable, service addresses and proxies on a closed loopback port, and a time li
 --map-root-user --net` works, the whole check runs in a network namespace with no usable interface, so a pass shows it
 needed no network. CI's runners offer no such namespace, so in CI, as on macOS, only that isolation applies. Its fixture
 CLI, `scripts/cli-conformance-fixture/cli.py`, breaks one assertion per variant, and the unit tier's
-`conformance::tests` prove each failure names the command and the assertion.
+`conformance::tests` prove each failure names the command and the assertion. See
+[launcher help examples](../verification/matrix.md#launcher-help-examples) for the original-argument parser tests and
+what the shared help probes cannot establish.
 
 `notes-check` (`cargo dev notes check`) validates every file under `changes/` against
 [the change note format](../../changes/README.md), and that each released directory has its `CHANGELOG.md` section. Each

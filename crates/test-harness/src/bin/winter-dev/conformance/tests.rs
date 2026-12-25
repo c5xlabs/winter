@@ -66,6 +66,9 @@ fn the_passing_fixtures_pass() {
         "pass-markup-lookalike",
         "pass-optional-command",
         "pass-optional-child",
+        "pass-bare-first",
+        "pass-bare-last",
+        "pass-later-operands",
         "pass-option-value-not-argument",
         "pass-wrapped-root-env",
     ] {
@@ -100,6 +103,7 @@ fn parser_must_select_the_advertised_command_not_just_accept_its_prefix() {
 #[test]
 fn departures_in_less_common_forms_fail() {
     let cases = [
+        ("later-operands", "fake thing: examples: has no example"),
         ("grouped-action-first", "fake big cmdk: summaries:"),
         ("grouped-child-first", "fake big cmdk: summaries:"),
         ("leaf-heading", "fake copy: help-parts: 'Notes:'"),

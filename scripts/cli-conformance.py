@@ -355,23 +355,16 @@ class Help:
     def summary(self):
         return self.lines[0] if self.lines else ""
 
-    def usage(self):
-        for kind, _, block in self.parts:
-            if kind == "usage":
-                return " ".join(line.strip() for line in block)[len("Usage:") :].strip()
-        return ""
-
     def usage_forms(self):
         return [line.removeprefix("Usage:").strip()
                 for _, block in self.headings("usage") for line in block]
 
-    def action_usage(self):
-        """A separate runnable form need not take any operands."""
-        if self.command_rows():
-            for form in self.usage_forms():
-                if not COMMAND_SLOT.search(form):
-                    return form
-        return None
+    def action_forms(self):
+        """Each usage alternative describes its own operands, if any."""
+        forms = self.usage_forms()
+        if not self.command_rows():
+            return forms
+        return [form for form in forms if not COMMAND_SLOT.search(form)]
 
     def requires_child(self):
         # [COMMAND] is still a command slot, but does not prove bare invocation safe.
@@ -384,7 +377,7 @@ class Help:
         """The words of the usage line before its first option or placeholder: a CLI may be
         named by more than one word, as 'winter hub' is."""
         words = []
-        for word in self.usage().split():
+        for word in next(iter(self.usage_forms()), "").split():
             if word.startswith(("[", "<", "-")) or word == "--":
                 break
             words.append(word)
@@ -627,7 +620,7 @@ class Check:
                         "summaries",
                         f"listed as '{row.text}' but its help opens with '{sub.summary}'",
                     )
-        if confirmed and help_.usage_forms() and help_.action_usage() is None:
+        if confirmed and help_.usage_forms() and not help_.action_forms():
             self.confirmed.add(tuple(path))
         return help_
 
@@ -644,7 +637,7 @@ class Check:
         self.options(path, help_)
         if help_.command_rows():
             self.groups(path, help_)
-        if not help_.command_rows() or help_.action_usage():
+        if not help_.command_rows() or help_.action_forms():
             self.examples(path, help_)
         if not path:
             # A note may wrap across lines.
@@ -655,7 +648,7 @@ class Check:
     def parts(self, path, help_):
         if "\x1b" in help_.text:
             self.fail(path, "help-parts", "help holds terminal escape sequences")
-        level = "root" if not path else "group" if help_.command_rows() and not help_.action_usage() else "command"
+        level = "root" if not path else "group" if help_.command_rows() and not help_.action_forms() else "command"
         kinds = []
         for kind, name, block in help_.parts:
             if kind == "unknown":
@@ -733,14 +726,15 @@ class Check:
                 for value in re.findall(r"<([^<>]*)>", row.name):
                     if not value[:1].isupper():
                         self.fail(path, "option-text", f"the value name '<{value}>' of '{row.name}' is not in capitals")
-        if not path or (help_.command_rows() and not help_.action_usage()):
+        if not path or (help_.command_rows() and not help_.action_forms()):
             return
-        line = UsageLine(help_.action_usage() or help_.usage(), self.program)
-        for name in line.lower:
-            self.fail(path, "option-text", f"the value name '<{name}>' in its usage is not in capitals")
-        for name in line.positionals:
-            if name not in described:
-                self.fail(path, "option-text", f"'{name}' in its usage is not described under 'Arguments:'")
+        for form in help_.action_forms():
+            line = UsageLine(form, self.program)
+            for name in line.lower:
+                self.fail(path, "option-text", f"the value name '<{name}>' in its usage is not in capitals")
+            for name in line.positionals:
+                if name not in described:
+                    self.fail(path, "option-text", f"'{name}' in its usage is not described under 'Arguments:'")
 
     def summary(self, path, what, text):
         if not text:
@@ -821,15 +815,15 @@ class Check:
 
     def examples(self, path, help_):
         arguments = help_.rows("Arguments")
-        usage = help_.action_usage() or help_.usage()
+        forms = help_.action_forms()
         reasons = []
-        line = UsageLine(usage, self.program)
+        lines = [UsageLine(form, self.program) for form in forms]
         options = help_.rows("Options") + help_.rows("Target options")
-        if len(arguments) >= 2 or len(line.positionals) >= 2:
+        if len(arguments) >= 2 or any(len(line.positionals) >= 2 for line in lines):
             reasons.append("takes two or more arguments")
-        if line.repeated or any("..." in row.name for row in arguments + options):
+        if any(line.repeated for line in lines) or any("..." in row.name for row in arguments + options):
             reasons.append("takes a repeated argument or option")
-        if SYNTAX_VALUE.search(usage + " " + " ".join(row.name for row in arguments + options)):
+        if SYNTAX_VALUE.search(" ".join(forms) + " " + " ".join(row.name for row in arguments + options)):
             reasons.append("takes a value with a syntax of its own")
         examples = []
         pending = ""
