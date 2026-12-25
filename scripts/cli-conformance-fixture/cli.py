@@ -168,12 +168,14 @@ def variant(name):
     elif name == "pass-same-slots":
         edit(("copy",), "<FROM>", "<FILE>")
         edit(("copy",), "<TO>", "<FILE>")
-    elif name in ("pass-action-group", "pass-group-action", "action-group-no-example"):
+    elif name in ("pass-action-group", "pass-group-action", "wrong-child", "action-group-no-example"):
         edit(("thing",), "Usage: fake thing <COMMAND>", "Usage: fake thing <PATTERNS>...\n       fake thing <COMMAND>")
         edit(("thing",), "Options:", "Arguments:\n  <PATTERNS>...  The things to manage\n\nOptions:")
         TREE[("thing",)]["acts"] = True
         if name == "pass-group-action":
             edit(("thing",), "<PATTERNS>...\n       fake thing <COMMAND>", "<COMMAND>\n       fake thing <PATTERNS>...")
+        if name == "wrong-child":
+            TREE[("thing",)]["help"] += "\nExamples:\n  fake thing list\n"
         if name.startswith("pass-"):
             TREE[("thing",)]["help"] += "\nExamples:\n  fake thing one\n"
     elif name == "pass-target-options":
@@ -182,6 +184,16 @@ def variant(name):
     elif name == "pass-wrapped-note":
         edit(("thing", "list"), "      --json  Print the result as one JSON document\n",
              "      --json  Print the result as one JSON document\n              [env: FAKE_JSON]\n")
+    elif name in ("grouped-action-first", "grouped-child-first"):
+        add_big_group()
+        forms = ["fake big [OPTIONS]", "fake big <COMMAND>"]
+        if name == "grouped-child-first":
+            forms.reverse()
+        edit(("big",), "fake big <COMMAND>", "\n       ".join(forms))
+        TREE[("big",)]["bare-acts"] = True
+        TREE[("big",)]["acts"] = True
+        # Only a walk through the last custom heading can spot this mismatch.
+        edit(("big", "cmdk"), "Run cmdk", "Changed summary")
     elif name == "pass-many-commands":
         add_big_group()
     elif name == "pass-example-continuation":

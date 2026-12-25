@@ -9,7 +9,8 @@ It prints one '<command path>: <assertion>: <what is wrong>' line per failure on
 exits 1 when there is any, 0 when there is none, and 2 for a mistake in its own arguments.
 
 Options:
-  --example-parser PATH  Non-dispatching executable to validate each complete example argv
+  --example-parser PATH  Validate each example without dispatch; on success the parser must print
+                         the selected command path, space-separated without the program name
   --gate-group       Keep probes in the dedicated parent gate group; a timeout ends the group
   --skip ASSERTION   Leave out one assertion, by its name below; repeatable
   --timeout SECONDS  How long one run may take before it is killed; 20 when not given
@@ -308,7 +309,9 @@ class Help:
                 merged.append(block)
         self.parts = []
         usage_lists_commands = any(
-            line.startswith("Usage:") and COMMAND_SLOT.search(line) for line in self.lines
+            COMMAND_SLOT.search(line)
+            for block in merged if block[0] and block[0].startswith("Usage:")
+            for line in block
         )
         seen_part = False
         for index, block in enumerate(merged):
@@ -878,6 +881,10 @@ class Check:
                 parsed = self.parser.run(words)
                 if parsed.code != 0:
                     self.fail(path, "examples", f"'{example}' does not parse: {parsed.describe()}")
+                    continue
+                selected = parsed.out.strip()
+                if selected != " ".join(path):
+                    self.fail(path, "examples", f"'{example}' selects '{selected}', not '{' '.join(path)}'")
                     continue
             problem = example_error(help_, words[start + len(path) :], value_options,
                                     index == 0 and "--dry-run" in longs, self.parser is not None)

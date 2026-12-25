@@ -81,8 +81,27 @@ fn the_passing_fixtures_pass() {
 }
 
 #[test]
+fn parser_must_select_the_advertised_command_not_just_accept_its_prefix() {
+    let options = [
+        "--example-parser",
+        "scripts/cli-conformance-fixture/parse.py",
+    ];
+    let valid = conformance(&options, "pass-action-group");
+    assert_eq!(valid.status.code(), Some(0), "{}", stdout(&valid));
+    let wrong = conformance(&options, "wrong-child");
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(
+        stdout(&wrong).contains("selects 'thing list', not 'thing'"),
+        "{}",
+        stdout(&wrong)
+    );
+}
+
+#[test]
 fn departures_in_less_common_forms_fail() {
     let cases = [
+        ("grouped-action-first", "fake big cmdk: summaries:"),
+        ("grouped-child-first", "fake big cmdk: summaries:"),
         ("leaf-heading", "fake copy: help-parts: 'Notes:'"),
         ("leaf-heading", "fake thing list: help-parts: 'Notes:'"),
         ("root-section", "fake: help-parts: 'Exit codes:'"),
