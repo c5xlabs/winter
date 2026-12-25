@@ -12,7 +12,7 @@ Options:
   --example-parser PATH  Validate each example without dispatch; on success the parser must print
                          the selected command path, space-separated without the program name
   --gate-group       Keep probes in the dedicated parent gate group; a timeout ends the group
-  --skip ASSERTION   Leave out one assertion, by its name below; repeatable
+  --skip ASSERTION   Skip a standard assertion; see compatibility modes below; repeatable
   --timeout SECONDS  How long one run may take before it is killed; 20 when not given
   --no-descend NAME  Check a root command's listing, but not its help: for a command that hands
                      its arguments to another executable, as the launcher's tools do; repeatable
@@ -20,8 +20,10 @@ Options:
 
 The checker probes help, guides and diagnostics. Only confirmed command-only nodes get bare
 and misspelled-child probes. With --example-parser, the parser must confirm each pure group
-with --is-group PATH... (exit 0). With --skip bare-help too, its bare invocation must
+with --is-group PATH... (exit 0). Ambiguous groups require parser evidence or the check fails.
+With --skip bare-help, a bare group must
 print matching help on stderr and exit 2 instead of printing on stdout and exiting 0.
+With --skip topic-exit, an unknown topic must exit 1 instead of 2.
 
 Examples must be single invocations without shell expansion. Only --example-parser receives
 example arguments. Without it, checks are static: usage, advertised options and operands.
@@ -240,7 +242,7 @@ class Runner:
                 if self.gate_group:
                     # The caller dedicated this group to the check. Kill the whole
                     # step, including uncooperative descendants, just as on cancellation.
-                    print("error: CLI probe timed out", file=sys.stderr, flush=True)
+                    print(f"error: CLI probe timed out: {process.args!r}", file=sys.stderr, flush=True)
                     os.killpg(os.getpgrp(), signal.SIGKILL)
                 # The whole session, so nothing it started outlives the run.
                 try:
@@ -635,6 +637,8 @@ class Check:
         for form, result in forms:
             if result.code != 0 or not result.out.strip():
                 self.fail(path, "help-forms", f"'{form}' printed no help: {result.describe()}")
+            elif result.err:
+                self.fail(path, "help-forms", f"{form!r} printed on stderr")
         if long.code != 0 or not long.out.strip():
             if path:
                 self.stop(path, "no help, so it and its commands were not checked")
@@ -688,15 +692,19 @@ class Check:
                     self.stop(path, "parser did not confirm a non-runnable group")
             elif help_.requires_child(self.display(path)):
                 self.confirmed.add(tuple(path))
+            else:
+                self.stop(path, "cannot safely probe this group without --example-parser evidence")
         return help_
 
     def bare(self, path, help_):
         result = self.runner.run(path)
-        if self.parser and "bare-help" in self.skip:
+        if "bare-help" in self.skip:
             if result.code != 2 or result.out or result.err != help_.text:
                 self.stop(path, "run bare, expected matching help on stderr, empty stdout and exit 2")
         elif result.code != 0:
             self.fail(path, "bare-help", f"run bare, it gives {result.describe()}")
+        elif result.err:
+            self.fail(path, "bare-help", "run bare, it prints on stderr")
         elif result.out != help_.text:
             self.fail(path, "bare-help", "run bare, it does not print its help on stdout")
 
@@ -706,7 +714,7 @@ class Check:
         self.options(path, help_)
         if help_.command_rows():
             self.groups(path, help_)
-        if not help_.command_rows() or help_.action_forms():
+        if path and (not help_.command_rows() or help_.action_forms()):
             self.examples(path, help_)
         if not path:
             # A note may wrap across lines.
@@ -1020,7 +1028,10 @@ class Check:
         guard = ["--help"] if what == "option" and path != ["help"] else []
         result = self.runner.run([*path, bad, *guard])
         where = f"misspelled {what} '{bad}'"
-        if result.code != 2:
+        if what == "topic" and "topic-exit" in self.skip:
+            if result.code != 1:
+                self.failures.append(f"{self.display(path)}: topic-exit: {where} gives {result.describe()}, not exit 1")
+        elif result.code != 2:
             assertion = "topic-exit" if what == "topic" else "errors"
             self.fail(path, assertion, f"{where} gives {result.describe()}, not exit 2")
         if result.out:

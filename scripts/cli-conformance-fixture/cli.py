@@ -337,6 +337,12 @@ def variant(name):
         if name == "pass-later-operands":
             edit(("thing",), "Options:", "Arguments:\n  <FROM>  Source\n  <TO>    Destination\n\nOptions:")
             TREE[("thing",)]["help"] += "\nExamples:\n  fake thing one two\n"
+    elif name == "pass-root-preview":
+        edit((), "Usage: fake [OPTIONS] <COMMAND>", "Usage: fake [OPTIONS]\n       fake [OPTIONS] <COMMAND>")
+        edit((), "Options:\n", "Options:\n      --dry-run    Report what would change, and change nothing\n")
+        TREE[()].update({"acts": True, "bare-acts": True})
+    elif name in ("help-noise", "bare-noise", "legacy"):
+        behaviour["bare-group"] = name
     elif name == "pass-optional-child":
         TREE[("thing",)]["bare-acts"] = True
         edit(("thing",), "Usage: fake thing <COMMAND>", "Usage: fake thing [COMMAND]")
@@ -460,7 +466,7 @@ def variant(name):
         edit(("thing", "get"), "  -h, --help  Print help", "  -h, --help  Show this help")
     elif name == "context":
         del TOPICS["exit-codes"]
-    elif name in ("topic-exit", "topic-without-tip"):
+    elif name in ("topic-exit", "topic-without-tip", "topic-success", "topic-interrupted"):
         behaviour["topic"] = name
     elif name == "errors":
         behaviour["errors"] = "clap"
@@ -493,6 +499,8 @@ def fail(behaviour, path, message, tips=()):
         if behaviour["errors"] == "two-tip-lines":
             sys.stderr.write("tip: try again\n")
         sys.stderr.write(f"{usage}\nFor help, run '{' '.join((PROGRAM,) + path)} --help'.\n")
+    if message.startswith("unknown topic") and behaviour.get("topic") in ("topic-success", "topic-interrupted"):
+        sys.exit(0 if behaviour["topic"] == "topic-success" else 130)
     sys.exit(1 if behaviour.get("topic") and message.startswith("unknown topic") else 2)
 
 
@@ -638,11 +646,15 @@ def main(argv):
         sys.exit(0)
     path, values, help_flag = resolve(behaviour, args)
     if help_flag:
+        if behaviour["bare-group"] == "help-noise":
+            print("error: unexpected", file=sys.stderr)
         print_help(behaviour, path, short=help_flag == "-h")
     if TREE[path].get("bare-acts") or (TREE[path].get("acts") and values):
         acted(args, marker)
     if "commands" in TREE[path]:
-        if behaviour["bare-group"] == "optional-legacy":
+        if behaviour["bare-group"] == "bare-noise":
+            print("error: unexpected", file=sys.stderr)
+        if behaviour["bare-group"] in ("optional-legacy", "legacy"):
             sys.stderr.write(TREE[path]["help"])
             sys.exit(2)
         if not path and behaviour["bare-group"] == "optional-broken":

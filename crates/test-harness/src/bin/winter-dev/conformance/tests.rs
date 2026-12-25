@@ -70,11 +70,8 @@ fn the_passing_fixtures_pass() {
         "pass-global-value-option",
         "pass-heading-punctuation",
         "pass-markup-lookalike",
-        "pass-optional-command",
-        "pass-optional-child",
         "pass-dry-run-only",
-        "pass-leading-target",
-        "pass-optional-target",
+        "pass-root-preview",
         "pass-bare-first",
         "pass-bare-last",
         "pass-later-operands",
@@ -112,6 +109,23 @@ fn parser_must_select_the_advertised_command_not_just_accept_its_prefix() {
 #[test]
 fn parser_confirmed_optional_groups_get_bare_and_typo_probes() {
     let parser = "scripts/cli-conformance-fixture/parse.py";
+    for variant in [
+        "pass-optional-command",
+        "pass-optional-child",
+        "pass-leading-target",
+        "pass-optional-target",
+        "optional-broken",
+    ] {
+        let output = conformance(&[], variant);
+        assert_eq!(output.status.code(), Some(1), "{variant}");
+        assert!(
+            stdout(&output).contains("cannot safely probe"),
+            "{}",
+            stdout(&output)
+        );
+    }
+    let good = conformance(&["--example-parser", parser], "pass-optional-command");
+    assert_eq!(good.status.code(), Some(0), "{}", stdout(&good));
     let broken = conformance(&["--example-parser", parser], "optional-broken");
     let text = stdout(&broken);
     assert_eq!(broken.status.code(), Some(1), "{text}");
@@ -572,16 +586,30 @@ fn each_assertion_fails_on_its_fixture_naming_the_command() {
 }
 
 #[test]
-fn skip_leaves_an_assertion_out() {
-    let safe = conformance(&["--skip", "bare-help"], "pass-option-action");
-    assert_eq!(safe.status.code(), Some(0), "{}", stdout(&safe));
-    let output = conformance(&["--skip", "bare-help"], "bare-help");
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+fn legacy_bare_requires_exact_streams_and_status_even_without_a_parser() {
+    let options = &["--skip", "bare-help"];
+    let valid = conformance(options, "legacy");
+    assert_eq!(valid.status.code(), Some(0), "{}", stdout(&valid));
+    for variant in ["pass", "bare-help"] {
+        let output = conformance(options, variant);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stdout(&output).contains("matching help on stderr"));
+    }
+    for variant in ["help-noise", "bare-noise"] {
+        let output = conformance(&[], variant);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stdout(&output).contains("on stderr"));
+    }
 }
 
 #[test]
 fn skipping_topic_exit_still_checks_the_diagnostic() {
     let options = &["--skip", "topic-exit"];
+    for variant in ["topic-success", "pass", "topic-interrupted"] {
+        let output = conformance(options, variant);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stdout(&output).contains("not exit 1"));
+    }
     let valid = conformance(options, "topic-exit");
     assert_eq!(valid.status.code(), Some(0), "{}", stdout(&valid));
     let broken = conformance(options, "topic-without-tip");
