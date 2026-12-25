@@ -23,10 +23,9 @@ and misspelled-child probes. With --example-parser, the parser must confirm each
 with --is-group PATH... (exit 0). With --skip bare-help too, its bare invocation must
 print matching help on stderr and exit 2 instead of printing on stdout and exiting 0.
 
-Examples must be single invocations without shell expansion. With --example-parser, the original argument vector
-is checked without dispatch. Otherwise the checker infers arguments from usage and probes
-with --help before any '--'; commands forwarding arguments must use that separator.
-Examples targeting --no-descend commands or their help are not probed.
+Examples must be single invocations without shell expansion. Only --example-parser receives
+example arguments. Without it, checks are static: usage, advertised options and operands.
+The checker never sends an example to the command, even with an added help flag.
 
 Every run has a new empty home and working directory, no inherited WINTER_, WH_, WR_ or
 BLIZZARD_ variable, the service-address and proxy variables on a closed loopback port, and a
@@ -55,7 +54,7 @@ ASSERTIONS = {
     "command's first line",
     "option-text": "Every argument and option is described, no line passes 100 columns, and "
     "no description spells out a default or a variable",
-    "examples": "Every command that needs an example has one to three, and each parses",
+    "examples": "Required examples are present and match usage or the configured parser",
     "common-options": "The common options have their fixed descriptions and nothing else "
     "uses their names",
     "context": "'context', 'context topics' and every topic print; variables and exit-codes "
@@ -93,7 +92,8 @@ RANK = {"summary": 0, "description": 1, "usage": 2, "commands": 3, "pointer": 8}
 FIXED_OPTIONS = {
     "help": ("h", {"Print help"}),
     "version": ("V", {"Print version"}),
-    "json": (None, {"Print the result as one JSON document", "Print each event as one line of JSON"}),
+    "json": (None, {"Print the result as one JSON document", "Print each event as one line of JSON",
+                    "Print the result as JSON after any event lines"}),
     "dry-run": (None, {"Report what would change, and change nothing"}),
     "yes": (None, {"Skip the confirmation prompt"}),
 }
@@ -117,7 +117,6 @@ NOTE_RANK = {"env": 0, "default": 1, "possible values": 2, "aliases": 3}
 COMMON = {"help", "version", "verbose", "json", "dry-run", "yes", "force", "limit", "since", "until"}
 ROOT_POINTER = re.compile(r"Run '(.+) <COMMAND> --help' for a command's details\.")
 GUIDE_POINTER = re.compile(r"For guidance, run '(.+) context (\S+)'\.")
-HELP_POINTER = re.compile(r"For help, run '.+ --help'\.")
 COMMAND_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 MAX_DEPTH = 8
 
@@ -531,6 +530,11 @@ def example_error(help_, args, value_options, needs_dry_run, parsed):
         selectors.update(switches)
         forms.append((form, required, switches))
 
+    advertised = {option for section in ("Options", "Target options") for row in help_.rows(section)
+                  for option in re.findall(r"--?[A-Za-z0-9][A-Za-z0-9-]*", row.name)}
+    unknown = flags - advertised - selectors - value_options
+    if unknown:
+        return f"unknown option '{min(unknown)}'"
     selected = flags & selectors
     excess = False
     for form, required, switches in forms:
@@ -956,17 +960,6 @@ class Check:
             if problem:
                 self.fail(path, "examples", f"{problem}: '{example}'")
                 continue
-            if self.parser:
-                continue
-            cut = words.index("--") if "--" in words else len(words)
-            if cut and words[cut - 1] in value_options:
-                # Never insert --help where the parser might consume it as an option value.
-                cut = start + len(path)
-            result = self.runner.run(words[:cut] + ["--help"] + words[cut:])
-            if result.code != 0:
-                self.fail(path, "examples", f"'{example}' does not parse: {result.describe()}")
-            elif result.out != help_.text:
-                self.fail(path, "examples", f"'{example}' with --help does not print this command's help")
 
     def context(self, root):
         program = self.program
@@ -1048,8 +1041,11 @@ class Check:
         usage = [i for i, line in enumerate(lines) if line.startswith("Usage: ")]
         if not usage or (tips and usage[0] < tips[0]):
             self.fail(path, "errors", f"{where}: no 'Usage:' line after the tip")
-        if not HELP_POINTER.fullmatch(lines[-1]):
-            self.fail(path, "errors", f"{where}: does not end with \"For help, run '... --help'.\"")
+        elif tuple(path) in self.helps and lines[usage[0]][7:] not in self.helps[tuple(path)].usage_forms():
+            self.fail(path, "errors", f"{where}: usage does not match this command")
+        pointer = f"For help, run '{self.display(path)} --help'."
+        if lines[-1] != pointer:
+            self.fail(path, "errors", f"{where}: does not end with {pointer!r}")
 
 
 def main(argv):

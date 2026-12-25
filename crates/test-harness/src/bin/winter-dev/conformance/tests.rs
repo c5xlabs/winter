@@ -47,6 +47,7 @@ fn stdout(output: &Output) -> String {
 fn the_passing_fixtures_pass() {
     for variant in [
         "pass",
+        "pass-remainder",
         "pass-quoted-operator",
         "pass-option-action",
         "pass-zero-action",
@@ -340,6 +341,22 @@ fn departures_in_less_common_forms_fail() {
             text.lines().any(|line| line.starts_with(want)),
             "{variant}: no line starts with {want:?}:\n{text}"
         );
+    }
+}
+
+#[test]
+fn diagnostics_point_to_the_node_that_refused_the_input() {
+    let output = conformance(&[], "wrong-error-node");
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    for path in ["thing get", "context"] {
+        let at_node = |message: &str| {
+            text.lines().any(|line| {
+                line.starts_with(&format!("fake {path}: errors:")) && line.contains(message)
+            })
+        };
+        assert!(at_node("usage does not match"), "{text}");
+        assert!(at_node(&format!("fake {path} --help")), "{text}");
     }
 }
 

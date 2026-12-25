@@ -11,8 +11,8 @@ command, including the target role and forwarded arguments for tool help. Cases 
 valid commands on the wrong route. This checks shell word splitting without shell expansion, dispatch or validation of
 forwarded arguments by the tool.
 
-Without a configured parser, the shared CLI style checker cannot establish that example argv parses. A successful help
-probe can bypass argument conflicts.
+Without a configured parser, the shared CLI style checker cannot establish that example argv parses. It compares usage
+statically and never invokes the CLI with example operands.
 
 ## Commands
 
@@ -26,6 +26,7 @@ probe can bypass argument conflicts.
 | `winter:notes-cut`            | `cargo dev notes cut X.Y.Z`                                              | Move unreleased notes into `changes/X.Y.Z/` and write the release's section; release step, not part of `winter:check`. |
 | `winter:notes-owed`           | `cargo dev notes owed origin/master HEAD`                                | Change notes the branch's commits owe; not part of `winter:check`.                                                     |
 | `winter:build`                | `cargo dev build --configuration production`                             | Build the production CLI.                                                                                              |
+| `winter:launcher-examples`    | `cargo dev test unit --configuration production --filter help_example`   | Original-argv classification and routing; see Launcher help examples above.                                            |
 | `winter:cli-style`            | `cargo dev test unit --configuration production --filter conformance`    | `scripts/cli-conformance.py` against its fixture CLI; `winter:check` also runs it on the launcher, nothing skipped.    |
 | `winter:release-scripts-test` | `cargo dev test unit --configuration production --filter release::tests` | The `scripts/release-*.sh` checks against fixture repositories, archives and stubs.                                    |
 | `winter:unit-test`            | `cargo dev test unit --configuration production`                         | Unit and library doctests.                                                                                             |

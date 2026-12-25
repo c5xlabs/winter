@@ -254,6 +254,11 @@ def variant(name):
         edit(("copy",), "  fake copy one two\n", "  fake -v copy one two\n")
     elif name == "pass-wrapped-description":
         edit(("thing", "get"), "  <NAME>  The thing to print\n", "  <NAME>  The thing to print, by its name as\n          <KIND>/<ID> or alone\n")
+    elif name == "pass-remainder":
+        edit(("copy",), "<FROM> <TO>", "<FROM> <TO>...")
+        TREE[("copy",)]["remainder"] = True
+    elif name == "wrong-error-node":
+        behaviour["errors"] = "root"
     elif name == "example-role-value":
         edit(("copy",), "  fake copy one two\n", "  fake copy thing two --no-such-flag\n")
     elif name == "listed-help-fails":
@@ -451,6 +456,8 @@ def variant(name):
 
 
 def fail(behaviour, path, message, tips=()):
+    if behaviour["errors"] == "root":
+        path = ()
     usage = next(line for line in TREE[path]["help"].splitlines() if line.startswith("Usage:"))
     if behaviour["error-stream"] == "stdout":
         sys.stdout.write(f"error: {message}\n")
@@ -504,6 +511,10 @@ def resolve(behaviour, args):
     skip_value = False
     for arg in args:
         node = TREE[path]
+        if values and node.get("remainder"):
+            # A remainder consumes even --help as data after the first operand.
+            values.append(arg)
+            continue
         if arg in ("-h", "--help"):
             help_flag = arg
             continue
