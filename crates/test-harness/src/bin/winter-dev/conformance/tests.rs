@@ -48,6 +48,7 @@ fn the_passing_fixtures_pass() {
     for variant in [
         "pass",
         "pass-action-group",
+        "pass-selected-form",
         "pass-group-action",
         "pass-target-options",
         "pass-wrapped-note",
@@ -130,6 +131,11 @@ fn departures_in_less_common_forms_fail() {
             "action-group-no-example",
             "fake thing: examples: has no example",
         ),
+        (
+            "extra-in-selected-form",
+            "fake copy: examples: too many operands",
+        ),
+        ("missing-selector", "fake copy: examples: missing required"),
         ("missing-operand", "fake copy: examples: missing required"),
         ("missing-option-value", "fake copy: examples: missing value"),
         (

@@ -269,6 +269,14 @@ def variant(name):
     elif name == "repeated-option":
         edit(("thing", "list"), "      --json  Print", "      --tag <TAG>...  List the things with TAG\n      --json  Print")
         TREE[("thing", "list")]["options"].append("--tag")
+    elif name in ("pass-selected-form", "extra-in-selected-form", "missing-selector"):
+        edit(("copy",), "Usage: fake copy [OPTIONS] <FROM> <TO>",
+             "Usage: fake copy [OPTIONS] <FROM>... <TO>\n       fake copy --standalone [OPTIONS] <TO>")
+        edit(("copy",), "      --dry-run  Report", "      --standalone  Copy without a source\n      --dry-run  Report")
+        TREE[("copy",)]["options"].append("--standalone")
+        args = {"pass-selected-form": "--standalone two", "extra-in-selected-form": "--standalone one two",
+                "missing-selector": "two"}
+        edit(("copy",), "  fake copy one two\n", f"  fake copy {args[name]}\n")
     elif name == "extra-after-separator":
         TREE[("context",)]["help"] += "\nExamples:\n  fake context things -- unexpected\n"
     elif name in ("dry-run-operand", "dry-run-comment"):

@@ -432,15 +432,22 @@ def example_error(help_, args, value_options, needs_dry_run):
     if needs_dry_run and "--dry-run" not in flags:
         return "has --dry-run, but its first example is not the dry run"
 
-    # An alternative such as 'merge --standalone <REF>' needs fewer operands only
-    # when its selector is present. A subcommand form is not an action example.
-    excess = False
+    # Select the usage form before counting operands. A generic variadic form
+    # cannot absorb extra operands once a switch selects a narrower alternative.
+    forms = []
+    selectors = set()
     for form in help_.usage_forms():
         if COMMAND_SLOT.search(form) and help_.command_rows():
             continue
         required = re.findall(r"<[^>]+>|\S+", re.sub(r"\[[^]]*\]", "", form))
-        selectors = {word for word in required if word.startswith("--") and word != "--"}
-        if not selectors <= flags:
+        switches = {word for word in required if word.startswith("--") and word != "--"}
+        selectors.update(switches)
+        forms.append((form, required, switches))
+
+    selected = flags & selectors
+    excess = False
+    for form, required, switches in forms:
+        if switches != selected:
             continue
         minimum = 0
         for previous, word in zip(required, required[1:]):
