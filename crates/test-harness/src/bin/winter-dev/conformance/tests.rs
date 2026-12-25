@@ -139,6 +139,10 @@ fn departures_in_less_common_forms_fail() {
         ("missing-operand", "fake copy: examples: missing required"),
         ("missing-option-value", "fake copy: examples: missing value"),
         (
+            "separator-option-value",
+            "fake copy: examples: missing value",
+        ),
+        (
             "extra-after-separator",
             "fake context: examples: too many operands",
         ),

@@ -302,10 +302,11 @@ def variant(name):
     elif name == "missing-operand":
         edit(("copy",), "<FROM>", "<FROM>...")
         edit(("copy",), "fake copy --dry-run one two", "fake copy one --dry-run")
-    elif name == "missing-option-value":
+    elif name in ("missing-option-value", "separator-option-value"):
         edit(("copy",), "      --dry-run  Report", "      --to <DIR>  Copy into DIR\n      --dry-run  Report")
         TREE[("copy",)]["options"].append("--to")
-        edit(("copy",), "  fake copy one two\n", "  fake copy one two --to\n")
+        suffix = " --" if name == "separator-option-value" else ""
+        edit(("copy",), "  fake copy one two\n", f"  fake copy one two --to{suffix}\n")
     elif name == "long-line":
         edit(("copy",), "Copies nothing that already exists at the destination.", "Copies nothing that already exists at the destination, " + "and so on " * 6 + "here.")
     elif name == "lower-description":

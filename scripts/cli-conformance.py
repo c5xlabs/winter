@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a command-line interface against the Winter command-line style.
 
-usage: cli-conformance.py [--skip ASSERTION]... [--no-descend NAME]... [--timeout SECONDS] -- COMMAND...
+usage: cli-conformance.py [--skip ASSERTION]... [--no-descend NAME]... [--timeout SECONDS] [--example-parser PATH] [--gate-group] -- COMMAND...
 
 COMMAND is one CLI, such as target/debug/winter, with any leading arguments it needs. The
 check finds the command tree from the help the CLI prints, so it needs nothing from its source.
@@ -9,6 +9,8 @@ It prints one '<command path>: <assertion>: <what is wrong>' line per failure on
 exits 1 when there is any, 0 when there is none, and 2 for a mistake in its own arguments.
 
 Options:
+  --example-parser PATH  Non-dispatching executable to validate each complete example argv
+  --gate-group       Keep probes in the dedicated parent gate group; a timeout ends the group
   --skip ASSERTION   Leave out one assertion, by its name below; repeatable
   --timeout SECONDS  How long one run may take before it is killed; 20 when not given
   --no-descend NAME  Check a root command's listing, but not its help: for a command that hands
@@ -33,6 +35,7 @@ Assertions:
 """
 
 import os
+from pathlib import Path
 import re
 import shlex
 import signal
@@ -128,7 +131,7 @@ class Usage(Exception):
 
 def parse_arguments(argv):
     skip, no_descend = set(), set()
-    options = {"timeout": TIMEOUT}
+    options = {"timeout": TIMEOUT, "example_parser": None, "gate_group": False}
     args = list(argv)
     while args:
         arg = args.pop(0)
@@ -140,7 +143,17 @@ def parse_arguments(argv):
         if arg == "--":
             if not args:
                 raise Usage("no COMMAND after '--'")
-            return skip, no_descend, args, options["timeout"]
+            return skip, no_descend, args, options
+        if arg == "--gate-group":
+            if os.getpgrp() != os.getppid():
+                raise Usage("--gate-group requires the parent to lead the process group")
+            options["gate_group"] = True
+            continue
+        if arg == "--example-parser":
+            if not args:
+                raise Usage("--example-parser needs a path")
+            options["example_parser"] = os.path.abspath(args.pop(0))
+            continue
         if arg == "--timeout":
             if not args:
                 raise Usage("'--timeout' needs a value")
@@ -186,7 +199,8 @@ class Result:
 
 
 class Runner:
-    def __init__(self, command, timeout=TIMEOUT):
+    def __init__(self, command, timeout=TIMEOUT, gate_group=False):
+        self.gate_group = gate_group
         self.timeout = timeout
         # Runs start in an empty directory, so each relative path among its words is resolved first.
         self.command = [
@@ -207,6 +221,17 @@ class Runner:
         with tempfile.TemporaryDirectory(prefix="cli-conformance-") as made:
             # Resolved, so PWD and HOME name the directories as the run itself sees them.
             scratch = os.path.realpath(made)
+            # Workspace discovers configuration by walking upward from cwd, even
+            # when HOME is empty. Reject inherited temp roots inside a workspace.
+            for parent in Path(scratch).parents:
+                config = parent / ".winter" / "config.toml"
+                try:
+                    config.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    raise Unrunnable(f"cannot inspect {config}: {error}") from error
+                raise Unrunnable(f"unsafe scratch directory below {config}; set TMPDIR outside the workspace")
             home = os.path.join(scratch, "home")
             cwd = os.path.join(scratch, "cwd")
             os.mkdir(home)
@@ -220,13 +245,18 @@ class Runner:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    start_new_session=True,
+                    start_new_session=not self.gate_group,
                 )
             except OSError as error:
                 raise Unrunnable(f"cannot run '{self.command[0]}': {error.strerror or error}")
             try:
                 stdout, stderr = process.communicate(timeout=self.timeout)
             except subprocess.TimeoutExpired:
+                if self.gate_group:
+                    # The caller dedicated this group to the check. Kill the whole
+                    # step, including uncooperative descendants, just as on cancellation.
+                    print("error: CLI probe timed out", file=sys.stderr, flush=True)
+                    os.killpg(os.getpgrp(), signal.SIGKILL)
                 # The whole session, so nothing it started outlives the run.
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -426,7 +456,7 @@ def example_error(help_, args, value_options, needs_dry_run):
             operands += 1
             continue
         flags.add(word.split("=", 1)[0])
-        if word in value_options and next(words, None) is None:
+        if word in value_options and next(words, None) in (None, "--"):
             return f"missing value for '{word}'"
 
     if needs_dry_run and "--dry-run" not in flags:
@@ -485,8 +515,9 @@ def misspellings(name):
 
 
 class Check:
-    def __init__(self, command, skip, no_descend, timeout=TIMEOUT):
-        self.runner = Runner(command, timeout)
+    def __init__(self, command, skip, no_descend, timeout=TIMEOUT, example_parser=None, gate_group=False):
+        self.runner = Runner(command, timeout, gate_group)
+        self.parser = Runner([example_parser], timeout, gate_group) if example_parser else None
         # Groups whose listed commands each printed help: only these are run bare or probed
         # with a misspelled command.
         self.confirmed = set()
@@ -833,6 +864,11 @@ class Check:
                 command = command[1:]
             if command[:1] and command[0] in self.no_descend:
                 continue
+            if self.parser:
+                parsed = self.parser.run(words)
+                if parsed.code != 0:
+                    self.fail(path, "examples", f"'{example}' does not parse: {parsed.describe()}")
+                    continue
             problem = example_error(help_, words[start + len(path) :], value_options,
                                     index == 0 and "--dry-run" in longs)
             if problem:
@@ -933,13 +969,13 @@ class Check:
 
 def main(argv):
     try:
-        skip, no_descend, command, timeout = parse_arguments(argv)
+        skip, no_descend, command, options = parse_arguments(argv)
     except Usage as error:
         print(f"error: {error}", file=sys.stderr)
         print("Usage: cli-conformance.py [--skip ASSERTION]... [--no-descend NAME]... -- COMMAND...", file=sys.stderr)
         print("For help, run 'cli-conformance.py --help'.", file=sys.stderr)
         return 2
-    check = Check(command, skip, no_descend, timeout)
+    check = Check(command, skip, no_descend, **options)
     try:
         check.run()
     except Unrunnable as error:
