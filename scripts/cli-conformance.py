@@ -27,8 +27,8 @@ Examples must be single invocations without shell expansion. Only --example-pars
 example arguments. Without it, checks are static: usage, advertised options and operands.
 The checker never sends an example to the command, even with an added help flag.
 
-Every run has a new empty home and working directory, no inherited WINTER_, WH_, WR_ or
-BLIZZARD_ variable, the service-address and proxy variables on a closed loopback port, and a
+Every run has a new empty home and working directory, only PATH inherited,
+the service-address and proxy variables on a reserved non-listening loopback port, and a
 time limit. -h runs with COLUMNS=60 and --help with COLUMNS=1000, so help that depends on the
 terminal width differs and fails.
 
@@ -65,7 +65,6 @@ ASSERTIONS = {
     "bare-help": "A bare CLI and a bare group print their help on stdout with code 0",
 }
 
-STRIPPED_PREFIXES = ("WINTER_", "WH_", "WR_", "BLIZZARD_", "XDG_")
 ADDRESS_VARIABLES = (
     "WH_URL",
     "WR_URL",
@@ -80,7 +79,6 @@ ADDRESS_VARIABLES = (
     "https_proxy",
     "all_proxy",
 )
-UNSET = ("NO_PROXY", "no_proxy", "NO_COLOR", "CLICOLOR_FORCE", "FORCE_COLOR")
 TIMEOUT = 20
 MAX_COLUMNS = 100
 LISTING_COLUMNS = 80
@@ -180,13 +178,6 @@ def parse_arguments(argv):
     raise Usage("no '-- COMMAND'")
 
 
-def closed_port():
-    """A loopback port nothing listens on: bound once, then released."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 class Result:
     def __init__(self, code, out, err):
         self.code, self.out, self.err = code, out, err
@@ -199,7 +190,7 @@ class Result:
 
 
 class Runner:
-    def __init__(self, command, timeout=TIMEOUT, gate_group=False):
+    def __init__(self, command, port, timeout=TIMEOUT, gate_group=False):
         self.gate_group = gate_group
         self.timeout = timeout
         # Runs start in an empty directory, so each relative path among its words is resolved first.
@@ -207,12 +198,7 @@ class Runner:
             os.path.abspath(word) if os.sep in word and os.path.exists(word) else word
             for word in command
         ]
-        port = closed_port()
-        self.base = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith(STRIPPED_PREFIXES) and key not in UNSET + ("PWD", "OLDPWD")
-        }
+        self.base = {"PATH": os.environ.get("PATH", os.defpath)}
         for key in ADDRESS_VARIABLES:
             self.base[key] = f"http://127.0.0.1:{port}"
         self.corpus = set()
@@ -221,17 +207,16 @@ class Runner:
         with tempfile.TemporaryDirectory(prefix="cli-conformance-") as made:
             # Resolved, so PWD and HOME name the directories as the run itself sees them.
             scratch = os.path.realpath(made)
-            # Workspace discovers configuration by walking upward from cwd, even
-            # when HOME is empty. Reject inherited temp roots inside a workspace.
+            # Launcher pins and Workspace configuration are discovered upward from cwd.
             for parent in Path(scratch).parents:
-                config = parent / ".winter" / "config.toml"
-                try:
-                    config.lstat()
-                except FileNotFoundError:
-                    continue
-                except OSError as error:
-                    raise Unrunnable(f"cannot inspect {config}: {error}") from error
-                raise Unrunnable(f"unsafe scratch directory below {config}; set TMPDIR outside the workspace")
+                for config in (parent / ".winterrc", parent / ".winter" / "config.toml"):
+                    try:
+                        config.lstat()
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        raise Unrunnable(f"cannot inspect {config}: {error}") from error
+                    raise Unrunnable(f"unsafe scratch directory below {config}; set TMPDIR outside the configured tree")
             home = os.path.join(scratch, "home")
             cwd = os.path.join(scratch, "cwd")
             os.mkdir(home)
@@ -495,6 +480,26 @@ def example_words(text):
     return words
 
 
+def example_invocations(lines):
+    """Yield logical command lines, their original argv, and any lexical error."""
+    pending = None
+    for line in lines:
+        # An active backslash removes only the newline, not the next line's indentation.
+        text = pending + line if pending is not None else line.lstrip().removeprefix("$ ")
+        pending = None
+        try:
+            words = example_words(text)
+        except ValueError as error:
+            yield text, None, f"'{text}' is not a command line: {error}"
+            continue
+        if words is None:
+            pending = text[:-1]
+        elif words:
+            yield text, words, None
+    if pending is not None:
+        yield pending, None, "unfinished example continuation"
+
+
 def example_error(help_, args, value_options, needs_dry_run, parsed):
     """Help can short-circuit required arguments. Check the printed usage without acting."""
     operands = 0
@@ -576,9 +581,9 @@ def misspellings(name):
 
 
 class Check:
-    def __init__(self, command, skip, no_descend, timeout=TIMEOUT, example_parser=None, gate_group=False):
-        self.runner = Runner(command, timeout, gate_group)
-        self.parser = Runner([example_parser], timeout, gate_group) if example_parser else None
+    def __init__(self, command, skip, no_descend, port, timeout=TIMEOUT, example_parser=None, gate_group=False):
+        self.runner = Runner(command, port, timeout, gate_group)
+        self.parser = Runner([example_parser], port, timeout, gate_group) if example_parser else None
         # Groups whose listed commands each printed help: only these are run bare or probed
         # with a misspelled command.
         self.confirmed = set()
@@ -737,6 +742,8 @@ class Check:
                 self.fail(path, "help-parts", f"has more than one {part}")
         descriptions = present.count("description")
         if level == "root":
+            if any(UsageLine(form, self.program).positionals for form in help_.action_forms()):
+                self.fail(path, "help-parts", "root action takes operands")
             if descriptions:
                 self.fail(path, "help-parts", "root help has a paragraph outside its parts")
             pointer = help_.lines[-1] if help_.lines else ""
@@ -894,30 +901,15 @@ class Check:
         for kind, name, block in help_.parts:
             if name != "Examples":
                 continue
-            pending = None
-            for line in block[1:]:
-                # Remove only an active backslash-newline. Indentation on the next
-                # physical line is still shell input, including within double quotes.
-                text = pending + line if pending is not None else line.lstrip().removeprefix("$ ")
-                pending = None
-                try:
-                    words = example_words(text)
-                except ValueError as error:
-                    self.fail(path, "examples", f"'{text}' is not a command line: {error}")
-                    # Count the malformed example in its original position, but never probe it.
+            for text, words, error in example_invocations(block[1:]):
+                if error:
+                    self.fail(path, "examples", error)
+                    # Count a malformed example in its original position.
                     examples.append((text, None))
-                    continue
-                if words is None:
-                    pending = text[:-1]
-                    continue
-                if not words:
-                    continue
-                if words[:len(program)] != program:
+                elif words[:len(program)] != program:
                     self.fail(path, "examples", f"'{text}' is not a command line of {self.program}")
-                    continue
-                examples.append((text, words[len(program):]))
-            if pending is not None:
-                self.fail(path, "examples", "unfinished example continuation")
+                else:
+                    examples.append((text, words[len(program):]))
         longs = {long for row in options for long in re.findall(r"--[a-z0-9][a-z0-9-]*", row.name)}
         if "--dry-run" in longs:
             reasons.append("has --dry-run and must show the dry run first")
@@ -1056,9 +1048,12 @@ def main(argv):
         print("Usage: cli-conformance.py [--skip ASSERTION]... [--no-descend NAME]... -- COMMAND...", file=sys.stderr)
         print("For help, run 'cli-conformance.py --help'.", file=sys.stderr)
         return 2
-    check = Check(command, skip, no_descend, **options)
     try:
-        check.run()
+        # Keep the address unavailable to listeners through every CLI and parser probe.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            check = Check(command, skip, no_descend, reserved.getsockname()[1], **options)
+            check.run()
     except Unrunnable as error:
         print(f"error: {error}", file=sys.stderr)
         print("For help, run 'cli-conformance.py --help'.", file=sys.stderr)

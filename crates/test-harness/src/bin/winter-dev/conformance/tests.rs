@@ -18,8 +18,9 @@ fn conformance(options: &[&str], variant: &str) -> Output {
         .args(options)
         .args(["--", "python3"])
         .arg(root.join(FIXTURE))
+        .arg("--marker")
+        .arg(&marker)
         .arg(variant)
-        .env("CONFORMANCE_FIXTURE_MARKER", &marker)
         .current_dir(&root);
     let output = cmd.output().expect("python3 runs");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -254,6 +255,10 @@ fn departures_in_less_common_forms_fail() {
         ("dry-run-substitution", "fake copy: examples: "),
         ("blank-continuation", "fake copy: examples: has --dry-run"),
         ("spaces-continuation", "fake copy: examples: has --dry-run"),
+        (
+            "root-action-operand",
+            "fake: help-parts: root action takes operands",
+        ),
         ("missing-selector", "fake copy: examples: missing required"),
         ("missing-operand", "fake copy: examples: missing required"),
         ("missing-option-value", "fake copy: examples: missing value"),
@@ -380,6 +385,32 @@ fn a_listed_command_without_help_fails_whatever_is_skipped() {
 }
 
 #[test]
+fn ancestor_configuration_stops_the_check_before_spawn() {
+    for config in [".winterrc", ".winter/config.toml"] {
+        let dir = scratch();
+        let temp = dir.path().join("nested");
+        let marker = dir.path().join("started");
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::create_dir(dir.path().join(".winter")).unwrap();
+        std::fs::write(dir.path().join(config), "").unwrap();
+        let output = Command::new("python3")
+            .arg(crate::root().join(SCRIPT))
+            .args(["--", "sh", "-c", r#"touch "$0""#])
+            .arg(&marker)
+            .env("TMPDIR", temp)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains("unsafe scratch") && stderr.contains(config),
+            "{stderr}"
+        );
+        assert!(!marker.exists(), "spawned below {config}");
+    }
+}
+
+#[test]
 fn every_run_is_isolated_from_the_caller() {
     // The fixture fails each run that sees a home or working directory with anything in it,
     // another PWD or OLDPWD, an inherited product variable, or a service address off loopback.
@@ -397,6 +428,10 @@ fn every_run_is_isolated_from_the_caller() {
         .env("WH_TOKEN", "secret")
         .env("WR_RUNNER", "1")
         .env("BLIZZARD_LEAK", "1")
+        .env("GH_TOKEN", "secret")
+        .env("SSH_AUTH_SOCK", "/caller/socket")
+        .env("UNRELATED_SECRET", "secret")
+        .env("CONFORMANCE_FIXTURE_MARKER", "inherited")
         .env("WH_URL", "https://hub.example");
     let output = cmd.output().expect("python3 runs");
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));

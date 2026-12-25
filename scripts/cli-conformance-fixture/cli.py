@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """A small CLI that prints canned help, for testing scripts/cli-conformance.py.
 
-usage: cli.py VARIANT [ARG]...
+usage: cli.py [--marker FILE] VARIANT [ARG]...
 
 VARIANT 'pass' follows the command-line style. Each 'pass-…' variant follows it too, in a
 form the check must accept; every other variant breaks one assertion of the check. The CLI
 acts on nothing: a command that would act prints 'acted', appends its arguments to the file
-CONFORMANCE_FIXTURE_MARKER names, if set, and exits 0.
+named by --marker, if supplied, and exits 0.
 """
 
 import difflib
@@ -306,6 +306,10 @@ def variant(name):
     elif name == "subcommand-slot":
         edit(("thing",), "Usage: fake thing <COMMAND>\n\nCommands:", "Usage: fake thing <SUBCOMMAND>\n\nReading:")
         edit(("thing", "list"), "List every thing\n", "List every thing.\n")
+    elif name == "root-action-operand":
+        edit((), "Usage: fake [OPTIONS] <COMMAND>", "Usage: fake <FILE>\n       fake [OPTIONS] <COMMAND>")
+        TREE[()]["acts"] = True
+        TREE[()]["bare-acts"] = True
     elif name in ("pass-bare-first", "pass-bare-last"):
         forms = ["fake", "fake [OPTIONS] <COMMAND>"]
         if name == "pass-bare-last":
@@ -487,6 +491,24 @@ def isolation_leaks():
             leaks.append(f"{key} is inherited")
     if not os.environ.get("WH_URL", "").startswith("http://127.0.0.1:"):
         leaks.append("WH_URL is not on loopback")
+    else:
+        import errno
+        import socket
+        address = ("127.0.0.1", int(os.environ["WH_URL"].rsplit(":", 1)[1]))
+        with socket.socket() as probe:
+            if probe.connect_ex(address) != errno.ECONNREFUSED:
+                leaks.append("service port accepts connections")
+        with socket.socket() as probe:
+            try:
+                probe.bind(address)
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+            else:
+                leaks.append("service port is unreserved")
+    for key in ("GH_TOKEN", "SSH_AUTH_SOCK", "UNRELATED_SECRET", "CONFORMANCE_FIXTURE_MARKER"):
+        if key in os.environ:
+            leaks.append(f"{key} is inherited")
     return leaks
 
 
@@ -544,8 +566,11 @@ def resolve(behaviour, args):
 
 
 def main(argv):
+    marker = None
+    if argv[:1] == ["--marker"]:
+        marker, argv = argv[1], argv[2:]
     if not argv:
-        sys.exit("usage: cli.py VARIANT [ARG]...")
+        sys.exit("usage: cli.py [--marker FILE] VARIANT [ARG]...")
     behaviour = variant(argv[0])
     args = argv[1:]
     if behaviour["loop"]:
@@ -595,7 +620,7 @@ def main(argv):
     if help_flag:
         print_help(behaviour, path, short=help_flag == "-h")
     if TREE[path].get("bare-acts") or (TREE[path].get("acts") and values):
-        acted(args)
+        acted(args, marker)
     if "commands" in TREE[path]:
         if behaviour["bare-group"] == "optional-legacy":
             sys.stderr.write(TREE[path]["help"])
@@ -605,11 +630,10 @@ def main(argv):
         if path and behaviour["bare-group"] == "error":
             fail(behaviour, path, "a command is required")
         print_help(behaviour, path)
-    acted(args)
+    acted(args, marker)
 
 
-def acted(args):
-    marker = os.environ.get("CONFORMANCE_FIXTURE_MARKER")
+def acted(args, marker):
     if marker:
         with open(marker, "a") as file:
             file.write(" ".join(args) + "\n")

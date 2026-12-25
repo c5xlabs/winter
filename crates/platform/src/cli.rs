@@ -2724,8 +2724,42 @@ Run 'winter <COMMAND> --help' for a command's details.
         }
     }
 
-    fn check_help_example(owner: &str, example: &str) -> Result<(), String> {
-        let words = shlex::split(example).ok_or("invalid shell quoting")?;
+    // The checker owns quoting, comments, prompt removal and physical-line continuations.
+    // Only its argv output goes to the launcher parser; no example is dispatched.
+    fn check_help_example(owner: &str, examples: &str) -> Result<usize, String> {
+        let output = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"import json, runpy, sys
+split = runpy.run_path(sys.argv[1])["example_invocations"]
+print(json.dumps(list(split(sys.argv[2].split("\n")))))"#,
+            ])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/cli-conformance.py"
+            ))
+            .arg(examples)
+            .output()
+            .expect("run checker tokenizer");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        type Invocation = (String, Option<Vec<String>>, Option<String>);
+        let lines: Vec<Invocation> =
+            serde_json::from_slice(&output.stdout).expect("tokenizer output");
+        for (text, words, error) in &lines {
+            let words = words
+                .as_ref()
+                .ok_or_else(|| error.clone().expect("lexical error"))?;
+            check_example_args(owner, words).map_err(|error| format!("{text}: {error}"))?;
+        }
+        Ok(lines.len())
+    }
+
+    fn check_example_args(owner: &str, words: &[String]) -> Result<(), String> {
         let mut args = words.iter().map(String::as_str);
         if args.next() != Some("winter") {
             return Err("expected winter executable".into());
@@ -2815,6 +2849,14 @@ Run 'winter <COMMAND> --help' for a command's details.
     #[test]
     fn help_example_preserves_shell_quoting() {
         check_help_example("use", "winter use 'hub' \"latest\"").unwrap();
+        assert_eq!(
+            check_help_example(
+                "use",
+                "$ winter use hub \\\n    latest # release\nwinter use hub latest"
+            )
+            .unwrap(),
+            2
+        );
         check_help_example("help", "winter help workspace 'two words' ''").unwrap();
         check_help_example("workspace", "winter workspace 'two words' ''").unwrap();
         assert!(check_help_example("help", "winter help workspace 'open").is_err());
@@ -2826,11 +2868,7 @@ Run 'winter <COMMAND> --help' for a command's details.
             let text = command.render_help().to_string();
             let mut count = 0;
             if let Some((_, examples)) = text.split_once("Examples:\n") {
-                for example in examples.lines().map(str::trim) {
-                    check_help_example(command.get_name(), example)
-                        .unwrap_or_else(|err| panic!("{example}: {err}"));
-                    count += 1;
-                }
+                count = check_help_example(command.get_name(), examples).unwrap();
             }
             count + command.get_subcommands_mut().map(visit).sum::<usize>()
         }

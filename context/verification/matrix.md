@@ -4,15 +4,16 @@ Run every command from the checkout root after `./scripts/bootstrap-dev.sh`.
 
 ## Launcher help examples
 
-`cargo dev test unit --configuration production --filter help_example` walks the launcher command tree and splits each
-line of the final `Examples:` section with `shlex`. Launcher examples must fit on one physical line; only the shared
-checker supports continuations. It passes the original argv to `classify` and checks the route against the advertising
-command, including the target role and forwarded arguments for tool help. Cases cover quoting, conflicting choices and
-valid commands on the wrong route. This checks shell word splitting without shell expansion, dispatch or validation of
+`cargo dev test unit --configuration production --filter help_example` walks the launcher command tree and uses the
+shared checker's `example_invocations` via Python 3 for the final `Examples:` section, including optional prompts and
+active continuations. It passes the original argv to `classify` and checks the route against the advertising command,
+including the target role and forwarded arguments for tool help. Cases cover quoting, conflicting choices and valid
+commands on the wrong route. This checks shell word splitting without shell expansion, dispatch or validation of
 forwarded arguments by the tool.
 
 Without a configured parser, the shared CLI style checker cannot establish that example argv parses. It compares usage
-statically and never invokes the CLI with example operands.
+statically and never invokes the CLI with example operands. `winter:cli-style` verifies neither a `.winterrc` nor a
+`.winter/config.toml` ancestor allows a probe to start. Use a temporary root outside both trees.
 
 ## Commands
 
