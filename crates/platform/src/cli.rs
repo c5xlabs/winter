@@ -2724,36 +2724,157 @@ Run 'winter <COMMAND> --help' for a command's details.
         }
     }
 
-    #[test]
-    fn each_example_in_help_parses_with_help_appended() {
-        for name in [
-            "install",
-            "use",
-            "run",
-            "uninstall",
-            "help",
-            "context",
-            "update",
-        ] {
-            let text = subcommand_help(ID, name);
-            let Some((_, examples)) = text.split_once("Examples:\n") else {
-                continue;
-            };
-            for example in examples.lines().map(str::trim) {
-                let mut words: Vec<&str> = example.split(' ').skip(1).collect();
-                if words
-                    .iter()
-                    .any(|word| Role::ALL.iter().any(|r| r.name() == *word))
-                    && words[0] == "help"
-                {
-                    continue;
-                }
-                let cut = words.iter().position(|w| *w == "--").unwrap_or(words.len());
-                words.insert(cut, "--help");
-                let reply = help_for(argv(&words));
-                assert_eq!(reply.exit_code, 0, "{example}");
-            }
+    // The checker owns quoting, comments, prompt removal and physical-line continuations.
+    // Only its argv output goes to the launcher parser; no example is dispatched.
+    fn check_help_example(owner: &str, examples: &str) -> Result<usize, String> {
+        let output = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"import json, runpy, sys
+split = runpy.run_path(sys.argv[1])["example_invocations"]
+print(json.dumps(list(split(sys.argv[2].split("\n")))))"#,
+            ])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/cli-conformance.py"
+            ))
+            .arg(examples)
+            .output()
+            .expect("run checker tokenizer");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        type Invocation = (String, Option<Vec<String>>, Option<String>);
+        let lines: Vec<Invocation> =
+            serde_json::from_slice(&output.stdout).expect("tokenizer output");
+        for (text, words, error) in &lines {
+            let words = words
+                .as_ref()
+                .ok_or_else(|| error.clone().expect("lexical error"))?;
+            check_example_args(owner, words).map_err(|error| format!("{text}: {error}"))?;
         }
+        Ok(lines.len())
+    }
+
+    fn check_example_args(owner: &str, words: &[String]) -> Result<(), String> {
+        let mut args = words.iter().map(String::as_str);
+        if args.next() != Some("winter") {
+            return Err("expected winter executable".into());
+        }
+        let mut args = args.skip_while(|arg| matches!(*arg, "--offline" | "--verbose" | "-v"));
+        if args.next() != Some(owner) {
+            return Err(format!("expected winter {owner}"));
+        }
+        let classification =
+            classify(words.iter().map(OsString::from), &ID).map_err(|err| format!("{err:?}"))?;
+        if !example_route_matches(owner, &args.collect::<Vec<_>>(), &classification.route) {
+            return Err(format!("unexpected {owner} route: {classification:?}"));
+        }
+        Ok(())
+    }
+
+    fn example_route_matches(owner: &str, args: &[&str], route: &Route) -> bool {
+        match route {
+            Route::Foundation(request) => match request {
+                Request::Install(_) => owner == "install",
+                Request::Run(_) => owner == "run",
+                Request::Manage(action) => {
+                    owner
+                        == match action {
+                            Management::Which(_) => "which",
+                            Management::List { .. } => "list",
+                            Management::Use { .. } => "use",
+                            Management::Current => "current",
+                            Management::Update { .. } => "update",
+                            Management::Uninstall(..) => "uninstall",
+                        }
+                }
+                Request::Control(Control::Context(_) | Control::ContextTopics) => {
+                    owner == "context"
+                }
+                Request::Control(control) if owner == "help" => match control {
+                    Control::Help => args.is_empty(),
+                    Control::InstallHelp => args == ["install"],
+                    Control::WhichHelp => args == ["which"],
+                    Control::ListHelp => args == ["list"],
+                    Control::RunHelp => args == ["run"],
+                    Control::UseHelp => args == ["use"],
+                    Control::CurrentHelp => args == ["current"],
+                    Control::UpdateHelp => args == ["update"],
+                    Control::UninstallHelp => args == ["uninstall"],
+                    Control::HelpHelp => args == ["help"],
+                    Control::ContextHelp => args == ["context"],
+                    _ => false,
+                },
+                _ => false,
+            },
+            Route::Modern(dispatch) if owner == dispatch.role.name() => dispatch
+                .args
+                .iter()
+                .map(OsString::as_os_str)
+                .eq(args.iter().copied().map(OsStr::new)),
+            Route::Modern(dispatch) => {
+                owner == "help"
+                    && args.first() == Some(&dispatch.role.name())
+                    && dispatch.args.iter().map(OsString::as_os_str).eq(args[1..]
+                        .iter()
+                        .copied()
+                        .chain(["--help"])
+                        .map(OsStr::new))
+            }
+            Route::Legacy(_) => false,
+        }
+    }
+
+    #[test]
+    fn help_example_rejects_conflicting_choices() {
+        assert!(check_help_example("use", "winter use hub latest --clear").is_err());
+    }
+
+    #[test]
+    fn help_example_rejects_valid_but_wrong_routes() {
+        assert!(check_help_example("use", "winter install hub latest").is_err());
+        assert!(check_help_example("use", "winter use --help").is_err());
+        let route = classify(argv(&["help", "hub", "env"]), &ID).unwrap().route;
+        assert!(!example_route_matches(
+            "help",
+            &["workspace", "env"],
+            &route
+        ));
+    }
+
+    #[test]
+    fn help_example_preserves_shell_quoting() {
+        check_help_example("use", "winter use 'hub' \"latest\"").unwrap();
+        assert_eq!(
+            check_help_example(
+                "use",
+                "$ winter use hub \\\n    latest # release\nwinter use hub latest"
+            )
+            .unwrap(),
+            2
+        );
+        check_help_example("help", "winter help workspace 'two words' ''").unwrap();
+        check_help_example("workspace", "winter workspace 'two words' ''").unwrap();
+        assert!(check_help_example("help", "winter help workspace 'open").is_err());
+    }
+
+    #[test]
+    fn help_examples_parse_as_written() {
+        fn visit(command: &mut Command) -> usize {
+            let text = command.render_help().to_string();
+            let mut count = 0;
+            if let Some((_, examples)) = text.split_once("Examples:\n") {
+                count = check_help_example(command.get_name(), examples).unwrap();
+            }
+            count + command.get_subcommands_mut().map(visit).sum::<usize>()
+        }
+        let mut root = command(&ID);
+        root.build();
+        assert!(visit(&mut root) > 0);
     }
 
     #[cfg(not(feature = "dev-sample"))]

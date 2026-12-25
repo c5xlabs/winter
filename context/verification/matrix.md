@@ -2,6 +2,21 @@
 
 Run every command from the checkout root after `./scripts/bootstrap-dev.sh`.
 
+## Launcher help examples
+
+`cargo dev test unit --configuration production --filter help_example` walks the launcher command tree and uses the
+shared checker's `example_invocations` via Python 3 for the final `Examples:` section, including optional prompts and
+active continuations. It passes the original argv to `classify` and checks the route against the advertising command,
+including the target role and forwarded arguments for tool help. Cases cover quoting, conflicting choices and valid
+commands on the wrong route. This checks shell word splitting without shell expansion, dispatch or validation of
+forwarded arguments by the tool.
+
+Without a configured parser, the shared CLI style checker cannot establish that example argv parses. It compares usage
+statically and never invokes the CLI with example operands. `winter:cli-style` verifies neither a `.winterrc` nor a
+`.winter/config.toml` ancestor allows a probe to start. Use a temporary root outside both trees. The
+[isolation settings](../tooling/development.md) redirect known services and proxies. Only the separate network namespace
+run proves network independence; normal CI does not block a program that ignores those settings.
+
 ## Commands
 
 | ID                            | Command                                                                  | Scope                                                                                                                  |
@@ -14,6 +29,7 @@ Run every command from the checkout root after `./scripts/bootstrap-dev.sh`.
 | `winter:notes-cut`            | `cargo dev notes cut X.Y.Z`                                              | Move unreleased notes into `changes/X.Y.Z/` and write the release's section; release step, not part of `winter:check`. |
 | `winter:notes-owed`           | `cargo dev notes owed origin/master HEAD`                                | Change notes the branch's commits owe; not part of `winter:check`.                                                     |
 | `winter:build`                | `cargo dev build --configuration production`                             | Build the production CLI.                                                                                              |
+| `winter:launcher-examples`    | `cargo dev test unit --configuration production --filter help_example`   | Original-argv classification and routing; see Launcher help examples above.                                            |
 | `winter:cli-style`            | `cargo dev test unit --configuration production --filter conformance`    | `scripts/cli-conformance.py` against its fixture CLI; `winter:check` also runs it on the launcher, nothing skipped.    |
 | `winter:release-scripts-test` | `cargo dev test unit --configuration production --filter release::tests` | The `scripts/release-*.sh` checks against fixture repositories, archives and stubs.                                    |
 | `winter:unit-test`            | `cargo dev test unit --configuration production`                         | Unit and library doctests.                                                                                             |
