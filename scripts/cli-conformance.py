@@ -19,11 +19,11 @@ Options:
   -h, --help         Print this help
 
 The checker probes help, guides and diagnostics. Only confirmed command-only nodes get bare
-and misspelled-child probes. With --skip bare-help and --example-parser, the parser must
-confirm each non-runnable group with --is-group PATH... (exit 0); its bare invocation must
+and misspelled-child probes. With --example-parser, the parser must confirm each pure group
+with --is-group PATH... (exit 0). With --skip bare-help too, its bare invocation must
 print matching help on stderr and exit 2 instead of printing on stdout and exiting 0.
 
-Examples must be single invocations. With --example-parser, the original argument vector
+Examples must be single invocations without shell expansion. With --example-parser, the original argument vector
 is checked without dispatch. Otherwise the checker infers arguments from usage and probes
 with --help before any '--'; commands forwarding arguments must use that separator.
 Examples targeting --no-descend commands or their help are not probed.
@@ -482,6 +482,10 @@ def example_words(text):
             word += literal
         elif quote != "'" and (char == "`" or text.startswith("$(", index)):
             raise ValueError("command substitution is not allowed")
+        elif quote != "'" and char == "$":
+            raise ValueError("quote or escape literal dollars; shell expansion is not allowed")
+        elif not quote and char in "*?[~{}!":
+            raise ValueError("quote or escape shell expansion characters")
         else:
             word += char
     if quote:
@@ -667,7 +671,7 @@ class Check:
                         f"listed as '{row.text}' but its help opens with '{sub.summary}'",
                     )
         if confirmed and help_.usage_forms() and not help_.action_forms():
-            if self.parser and "bare-help" in self.skip:
+            if self.parser:
                 if self.parser.run(["--is-group", *path]).code == 0:
                     self.confirmed.add(tuple(path))
                 else:

@@ -57,6 +57,7 @@ fn the_passing_fixtures_pass() {
         "pass-target-options",
         "pass-wrapped-note",
         "pass-many-commands",
+        "pass-dollar",
         "pass-adjacent-preview",
         "pass-example-continuation",
         "pass-root-placeholder",
@@ -101,6 +102,21 @@ fn parser_must_select_the_advertised_command_not_just_accept_its_prefix() {
         "{}",
         stdout(&wrong)
     );
+}
+
+#[test]
+fn parser_confirmed_optional_groups_get_bare_and_typo_probes() {
+    let parser = "scripts/cli-conformance-fixture/parse.py";
+    let broken = conformance(&["--example-parser", parser], "optional-broken");
+    let text = stdout(&broken);
+    assert_eq!(broken.status.code(), Some(1), "{text}");
+    assert!(text.contains("fake: bare-help: run bare"), "{text}");
+    assert!(text.contains("fake: errors: misspelled command"), "{text}");
+    let legacy = conformance(
+        &["--example-parser", parser, "--skip", "bare-help"],
+        "optional-legacy",
+    );
+    assert_eq!(legacy.status.code(), Some(0), "{}", stdout(&legacy));
 }
 
 #[test]
@@ -228,6 +244,10 @@ fn departures_in_less_common_forms_fail() {
         ),
         ("dry-run-pipeline", "fake copy: examples: "),
         ("dry-run-redirection", "fake copy: examples: "),
+        ("expand-variable", "fake copy: examples: "),
+        ("expand-glob", "fake copy: examples: "),
+        ("expand-tilde", "fake copy: examples: "),
+        ("expand-brace", "fake copy: examples: "),
         ("dry-run-substitution", "fake copy: examples: "),
         ("blank-continuation", "fake copy: examples: has --dry-run"),
         ("spaces-continuation", "fake copy: examples: has --dry-run"),

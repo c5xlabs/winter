@@ -5,10 +5,11 @@ Run every command from the checkout root after `./scripts/bootstrap-dev.sh`.
 ## Launcher help examples
 
 `cargo dev test unit --configuration production --filter help_example` walks the launcher command tree and splits each
-line of the final `Examples:` section with `shlex`. It passes the original argv to `classify` and checks the route
-against the advertising command, including the target role and forwarded arguments for tool help. Cases cover quoting,
-conflicting choices and valid commands on the wrong route. This checks shell word splitting without shell expansion,
-dispatch or validation of forwarded arguments by the tool.
+line of the final `Examples:` section with `shlex`. Launcher examples must fit on one physical line; only the shared
+checker supports continuations. It passes the original argv to `classify` and checks the route against the advertising
+command, including the target role and forwarded arguments for tool help. Cases cover quoting, conflicting choices and
+valid commands on the wrong route. This checks shell word splitting without shell expansion, dispatch or validation of
+forwarded arguments by the tool.
 
 Without a configured parser, the shared CLI style checker cannot establish that example argv parses. A successful help
 probe can bypass argument conflicts.

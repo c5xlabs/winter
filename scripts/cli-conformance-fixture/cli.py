@@ -206,6 +206,10 @@ def variant(name):
             "escaped-backslash": "fake copy one two\\\\",
         }[name]
         edit(("copy",), "  fake copy one two\n", f"  {first}\n  fake copy missing\n")
+    elif name in ("expand-variable", "expand-glob", "expand-tilde", "expand-brace", "pass-dollar"):
+        operand = {"expand-variable": '"$PATTERNS"', "expand-glob": "beta/*", "expand-tilde": "~/file",
+                   "expand-brace": "{a,b}", "pass-dollar": r"\$PATTERNS"}[name]
+        edit(("copy",), "fake copy one two", f"fake copy {operand} two")
     elif name == "pass-shell-literals":
         edit(("copy",), "  fake copy one two\n",
              r'  fake copy "\$\`\q\"\\" ""' + "\n" + r"  fake copy 'a # b' hash\#tag" + "\n")
@@ -315,6 +319,11 @@ def variant(name):
         TREE[("thing",)]["bare-acts"] = True
         edit(("thing",), "Usage: fake thing <COMMAND>", "Usage: fake thing [COMMAND]")
         TREE[("thing",)]["acts"] = True
+    elif name in ("optional-broken", "optional-legacy"):
+        edit((), "Usage: fake [OPTIONS] <COMMAND>", "Usage: fake [OPTIONS] [COMMAND]")
+        behaviour["bare-group"] = name
+        if name == "optional-broken":
+            behaviour["error-stream"] = "stdout"
     elif name == "pass-optional-command":
         edit((), "Usage: fake [OPTIONS] <COMMAND>", "Usage: fake [OPTIONS] [COMMAND]")
     elif name == "default-is":
@@ -575,6 +584,11 @@ def main(argv):
     if TREE[path].get("bare-acts") or (TREE[path].get("acts") and values):
         acted(args)
     if "commands" in TREE[path]:
+        if behaviour["bare-group"] == "optional-legacy":
+            sys.stderr.write(TREE[path]["help"])
+            sys.exit(2)
+        if not path and behaviour["bare-group"] == "optional-broken":
+            sys.exit(1)
         if path and behaviour["bare-group"] == "error":
             fail(behaviour, path, "a command is required")
         print_help(behaviour, path)
