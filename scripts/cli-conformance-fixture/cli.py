@@ -160,11 +160,13 @@ def variant(name):
     edit = lambda path, old, new: TREE[path].__setitem__("help", TREE[path]["help"].replace(old, new))
     if name == "pass":
         pass
-    elif name in ("pass-action-group", "action-group-no-example"):
+    elif name in ("pass-action-group", "pass-group-action", "action-group-no-example"):
         edit(("thing",), "Usage: fake thing <COMMAND>", "Usage: fake thing <PATTERNS>...\n       fake thing <COMMAND>")
         edit(("thing",), "Options:", "Arguments:\n  <PATTERNS>...  The things to manage\n\nOptions:")
         TREE[("thing",)]["acts"] = True
-        if name == "pass-action-group":
+        if name == "pass-group-action":
+            edit(("thing",), "<PATTERNS>...\n       fake thing <COMMAND>", "<COMMAND>\n       fake thing <PATTERNS>...")
+        if name.startswith("pass-"):
             TREE[("thing",)]["help"] += "\nExamples:\n  fake thing one\n"
     elif name == "pass-target-options":
         edit(("thing", "list"), "  -h, --help  Print help\n", "  -h, --help  Print help\n\nTarget options:\n      --at <PLACE>  The place to list\n")
@@ -267,6 +269,11 @@ def variant(name):
     elif name == "repeated-option":
         edit(("thing", "list"), "      --json  Print", "      --tag <TAG>...  List the things with TAG\n      --json  Print")
         TREE[("thing", "list")]["options"].append("--tag")
+    elif name == "extra-after-separator":
+        TREE[("context",)]["help"] += "\nExamples:\n  fake context things -- unexpected\n"
+    elif name in ("dry-run-operand", "dry-run-comment"):
+        suffix = "-- --dry-run" if name == "dry-run-operand" else "# --dry-run"
+        edit(("copy",), "fake copy --dry-run one two", f"fake copy one two {suffix}")
     elif name == "dry-run-second":
         edit(("copy",), "  fake copy --dry-run one two\n  fake copy one two\n", "  fake copy one two\n  fake copy --dry-run one two\n")
     elif name == "pass-option-value-not-argument":

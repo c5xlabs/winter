@@ -328,14 +328,17 @@ class Help:
                 return " ".join(line.strip() for line in block)[len("Usage:") :].strip()
         return ""
 
+    def usage_forms(self):
+        return [line.removeprefix("Usage:").strip()
+                for _, block in self.headings("usage") for line in block]
+
     def action_usage(self):
-        """A command can have a positional form alongside a separate subcommand form.
-        A misspelled subcommand there is a valid operand and could act if probed."""
-        for kind, _, block in self.parts:
-            if kind == "usage" and any(COMMAND_SLOT.search(line) for line in block[1:]):
-                first = block[0][len("Usage:") :].strip()
-                if not COMMAND_SLOT.search(first) and UsageLine(first, self.program()).positionals:
-                    return first
+        """A positional alternative can act on a misspelled child. Never probe it bare."""
+        forms = self.usage_forms()
+        if any(COMMAND_SLOT.search(form) for form in forms):
+            for form in forms:
+                if not COMMAND_SLOT.search(form) and UsageLine(form, self.program()).positionals:
+                    return form
         return None
 
     def program(self):
@@ -389,6 +392,7 @@ class UsageLine:
         rest = usage[len(program) :] if usage.startswith(program) else usage
         self.positionals, self.values, self.lower = [], [], []
         self.repeated = False
+        self.variadic = False
         previous = ""
         for token in rest.split():
             option_value = bool(re.fullmatch(r"[\[(]*--?[A-Za-z0-9][\w-]*", previous)) or bool(
@@ -404,11 +408,12 @@ class UsageLine:
                 (self.values if option_value else self.positionals).append(name.upper())
                 if "..." in token:
                     self.repeated = True
+                    self.variadic |= not option_value
             previous = token
         self.positionals = list(dict.fromkeys(self.positionals))
 
 
-def example_error(help_, args, value_options):
+def example_error(help_, args, value_options, needs_dry_run):
     """Help can short-circuit required arguments. Check the printed usage without acting."""
     operands = 0
     flags = set()
@@ -424,10 +429,13 @@ def example_error(help_, args, value_options):
         if word in value_options and next(words, None) is None:
             return f"missing value for '{word}'"
 
+    if needs_dry_run and "--dry-run" not in flags:
+        return "has --dry-run, but its first example is not the dry run"
+
     # An alternative such as 'merge --standalone <REF>' needs fewer operands only
     # when its selector is present. A subcommand form is not an action example.
-    forms = [line.strip() for _, block in help_.headings("usage") for line in block]
-    for form in forms:
+    excess = False
+    for form in help_.usage_forms():
         if COMMAND_SLOT.search(form) and help_.command_rows():
             continue
         required = re.findall(r"<[^>]+>|\S+", re.sub(r"\[[^]]*\]", "", form))
@@ -441,9 +449,13 @@ def example_error(help_, args, value_options):
             # A flag can satisfy a choice such as <VERSION | latest | --clear>.
             if not flags.intersection(word.strip("<>").split(" | ")):
                 minimum += 1
-        if operands >= minimum:
+        if operands < minimum:
+            continue
+        line = UsageLine(form, help_.program())
+        if line.variadic or operands <= len(line.positionals):
             return None
-    return "missing required arguments or options"
+        excess = True
+    return "too many operands" if excess else "missing required arguments or options"
 
 
 def without_notes(text):
@@ -790,15 +802,13 @@ class Check:
         if reasons and not examples:
             self.fail(path, "examples", f"has no example, but {reasons[0]}")
         longs = {long for row in options for long in re.findall(r"--[a-z0-9][a-z0-9-]*", row.name)}
-        if "--dry-run" in longs and examples and "--dry-run" not in examples[0].split():
-            self.fail(path, "examples", "has --dry-run, but its first example is not the dry run")
         value_options = set(self.value_options)
         for row in options:
             if re.search(r"[<=]", row.name):
                 value_options.update(re.findall(r"--?[A-Za-z0-9][A-Za-z0-9-]*", row.name))
         if len(examples) > 3:
             self.fail(path, "examples", f"has {len(examples)} examples, more than three")
-        for example in examples:
+        for index, example in enumerate(examples):
             try:
                 words = shlex.split(example, comments=True)[len(self.program.split()) :]
             except ValueError as error:
@@ -816,9 +826,10 @@ class Check:
                 command = command[1:]
             if command[:1] and command[0] in self.no_descend:
                 continue
-            problem = example_error(help_, words[start + len(path) :], value_options)
+            problem = example_error(help_, words[start + len(path) :], value_options,
+                                    index == 0 and "--dry-run" in longs)
             if problem:
-                self.fail(path, "examples", f"'{example}' does not parse: {problem}")
+                self.fail(path, "examples", f"{problem}: '{example}'")
                 continue
             cut = words.index("--") if "--" in words else len(words)
             if cut and words[cut - 1] in value_options:

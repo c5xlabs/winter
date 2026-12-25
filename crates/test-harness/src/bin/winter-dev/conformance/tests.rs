@@ -48,6 +48,7 @@ fn the_passing_fixtures_pass() {
     for variant in [
         "pass",
         "pass-action-group",
+        "pass-group-action",
         "pass-target-options",
         "pass-wrapped-note",
         "pass-many-commands",
@@ -129,14 +130,14 @@ fn departures_in_less_common_forms_fail() {
             "action-group-no-example",
             "fake thing: examples: has no example",
         ),
+        ("missing-operand", "fake copy: examples: missing required"),
+        ("missing-option-value", "fake copy: examples: missing value"),
         (
-            "missing-operand",
-            "fake copy: examples: 'fake copy one --dry-run' does not parse: missing required",
+            "extra-after-separator",
+            "fake context: examples: too many operands",
         ),
-        (
-            "missing-option-value",
-            "fake copy: examples: 'fake copy one two --to' does not parse: missing value",
-        ),
+        ("dry-run-operand", "fake copy: examples: has --dry-run"),
+        ("dry-run-comment", "fake copy: examples: has --dry-run"),
         ("SCOPE.NAME", "fake thing get: examples: has no example"),
         ("PLUGIN/ACTION", "fake thing get: examples: has no example"),
         ("DUR|TS", "fake thing get: examples: has no example"),
