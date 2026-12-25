@@ -97,6 +97,13 @@ fn parser_must_select_the_advertised_command_not_just_accept_its_prefix() {
     ];
     let valid = conformance(&options, "pass-action-group");
     assert_eq!(valid.status.code(), Some(0), "{}", stdout(&valid));
+    let mismatch = conformance(&options, "extra-required");
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert!(
+        stdout(&mismatch).contains("fake copy: examples: missing required"),
+        "{}",
+        stdout(&mismatch)
+    );
     let wrong = conformance(&options, "wrong-child");
     assert_eq!(wrong.status.code(), Some(1));
     assert!(
@@ -394,6 +401,27 @@ fn typo_probes_fall_back_or_report_missing_coverage() {
         assert!(
             stdout(&output).contains(expected),
             "{variant}: {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn diagnostics_reject_extra_lines_and_options_require_their_short_forms() {
+    for (variant, reason) in [
+        ("internal-detail", "one Usage: block"),
+        ("double-usage", "one Usage: block"),
+        ("false-continuation", "usage does not match"),
+    ] {
+        let output = conformance(&[], variant);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stdout(&output).contains(reason), "{}", stdout(&output));
+    }
+    let output = conformance(&[], "missing-shorts");
+    for name in ["help", "version"] {
+        assert!(
+            stdout(&output).contains(&format!("'--{name}' takes no short form")),
+            "{}",
             stdout(&output)
         );
     }

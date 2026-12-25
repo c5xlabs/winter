@@ -502,7 +502,7 @@ def example_invocations(lines):
         yield pending, None, "unfinished example continuation"
 
 
-def example_error(help_, args, value_options, needs_dry_run, parsed):
+def example_error(help_, args, value_options, needs_dry_run):
     """Help can short-circuit required arguments. Check the printed usage without acting."""
     operands = 0
     flags = set()
@@ -515,15 +515,11 @@ def example_error(help_, args, value_options, needs_dry_run, parsed):
             operands += 1
             continue
         flags.add(word.split("=", 1)[0])
-        if word in value_options and next(words, None) in (None, "--") and not parsed:
+        if word in value_options and next(words, None) in (None, "--"):
             return f"missing value for '{word}'"
 
     if needs_dry_run and "--dry-run" not in flags:
         return "has --dry-run, but its first example is not the dry run"
-
-    if parsed:
-        # A real parser knows the grammar; usage inference is only a fallback.
-        return None
 
     # Select the usage form before counting operands. A generic variadic form
     # cannot absorb extra operands once a switch selects a narrower alternative.
@@ -846,9 +842,10 @@ class Check:
                 want_short, texts = FIXED_OPTIONS[long]
                 if text not in texts:
                     self.fail(path, "common-options", f"'--{long}' is described '{text}', not '{sorted(texts)[0]}'")
-                if short not in (None, want_short):
+                if short != want_short:
                     want = f"'-{want_short}'" if want_short else "no short form"
-                    self.fail(path, "common-options", f"'--{long}' takes '-{short}', not {want}")
+                    actual = f"'-{short}'" if short else "no short form"
+                    self.fail(path, "common-options", f"'--{long}' takes {actual}, not {want}")
             if short in FIXED_SHORTS and long != FIXED_SHORTS[short]:
                 self.fail(path, "common-options", f"'-{short}' belongs to '--{FIXED_SHORTS[short]}', not '{row.name}'")
         if "help" not in longs:
@@ -956,7 +953,7 @@ class Check:
                     self.fail(path, "examples", f"'{example}' selects '{selected}', not '{' '.join(path)}'")
                     continue
             problem = example_error(help_, words[start + len(path) :], value_options,
-                                    index == 0 and "--dry-run" in longs, self.parser is not None)
+                                    index == 0 and "--dry-run" in longs)
             if problem:
                 self.fail(path, "examples", f"{problem}: '{example}'")
                 continue
@@ -1036,7 +1033,7 @@ class Check:
             self.fail(path, assertion, f"{where} gives {result.describe()}, not exit 2")
         if result.out:
             self.fail(path, "errors", f"{where} prints on stdout")
-        lines = result.err.rstrip("\n").split("\n")
+        lines = result.err.removesuffix("\n").split("\n")
         if not lines[0].startswith("error: ") or f"'{bad}'" not in lines[0]:
             self.fail(path, "errors", f"{where}: the first line is not \"error: ...'{bad}'...\"")
         tips = [i for i, line in enumerate(lines) if line.startswith("tip:")]
@@ -1047,10 +1044,15 @@ class Check:
         elif tips and len(re.findall(r"'[^']+'", lines[tips[0]])) > 3:
             self.fail(path, "errors", f"{where}: more than three suggestions")
         usage = [i for i, line in enumerate(lines) if line.startswith("Usage: ")]
-        if not usage or (tips and usage[0] < tips[0]):
-            self.fail(path, "errors", f"{where}: no 'Usage:' line after the tip")
-        elif tuple(path) in self.helps and lines[usage[0]][7:] not in self.helps[tuple(path)].usage_forms():
-            self.fail(path, "errors", f"{where}: usage does not match this command")
+        if tips != [1] or usage != [2] or len(lines) < 4:
+            self.fail(path, "errors", f"{where}: expected error, tip, one Usage: block and help pointer in order")
+        else:
+            page = self.helps.get(tuple(path))
+            forms = page.usage_forms() if page else []
+            shown = [lines[2][7:], *(line[7:] for line in lines[3:-1])]
+            if (any(not line.startswith("       ") for line in lines[3:-1])
+                    or not any(forms[i:i + len(shown)] == shown for i in range(len(forms)))):
+                self.fail(path, "errors", f"{where}: usage does not match this command")
         pointer = f"For help, run '{self.display(path)} --help'."
         if lines[-1] != pointer:
             self.fail(path, "errors", f"{where}: does not end with {pointer!r}")

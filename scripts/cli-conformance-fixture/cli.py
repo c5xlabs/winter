@@ -269,6 +269,14 @@ def variant(name):
         behaviour["errors"] = name
     elif name in ("four-tips", "two-tip-lines"):
         behaviour["errors"] = name
+    elif name == "extra-required":
+        edit(("copy",), "<FROM> <TO>", "<FROM> <TO> <SECOND>")
+        edit(("copy",), "Arguments:\n", "Arguments:\n  <SECOND>  Another operand\n")
+    elif name == "missing-shorts":
+        edit((), "-h, --help", "    --help")
+        edit((), "-V, --version", "    --version")
+    elif name in ("internal-detail", "double-usage", "false-continuation"):
+        behaviour["errors"] = name
     elif name == "wrong-error-node":
         behaviour["errors"] = "root"
     elif name == "example-role-value":
@@ -487,6 +495,12 @@ def fail(behaviour, path, message, tips=()):
     if behaviour["errors"] == "root":
         path = ()
     usage = next(line for line in TREE[path]["help"].splitlines() if line.startswith("Usage:"))
+    if behaviour["errors"] == "double-usage":
+        usage += "\nUsage: bogus"
+    if behaviour["errors"] == "false-continuation":
+        usage += "\n       internal detail"
+    if behaviour["errors"] == "internal-detail":
+        message += "\ninternal detail"
     if behaviour["error-stream"] == "stdout":
         sys.stdout.write(f"error: {message}\n")
         sys.exit(2)
