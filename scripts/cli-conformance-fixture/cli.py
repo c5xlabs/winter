@@ -257,6 +257,18 @@ def variant(name):
     elif name == "pass-remainder":
         edit(("copy",), "<FROM> <TO>", "<FROM> <TO>...")
         TREE[("copy",)]["remainder"] = True
+    elif name in ("pass-leading-target", "pass-optional-target"):
+        target = "<TARGET>" if name == "pass-leading-target" else "[TARGET]"
+        edit(("thing",), "fake thing <COMMAND>", f"fake thing {target} <COMMAND>")
+        TREE[("thing",)].update({"acts": True, "bare-acts": True})
+    elif name in ("collision-fallback", "collision-exhausted"):
+        prose = "tihng thnig thign thhing thiing thinng thingg tihngs thnigs thigns thinsg thhings thiings thinngs thinggs thingss"
+        if name == "collision-exhausted":
+            prose += " hlep hepl heelp hellp helpp"
+        TOPICS["things"] = ("Working with things", "# Things\n\n" + prose + "\n")
+        behaviour["errors"] = name
+    elif name in ("four-tips", "two-tip-lines"):
+        behaviour["errors"] = name
     elif name == "wrong-error-node":
         behaviour["errors"] = "root"
     elif name == "example-role-value":
@@ -460,6 +472,12 @@ def variant(name):
 
 
 def fail(behaviour, path, message, tips=()):
+    if behaviour["errors"] == "collision-fallback" and message.startswith(("unknown command", "unknown topic")):
+        tips = []
+    if behaviour["errors"] == "collision-exhausted" and message.startswith("unknown option"):
+        tips = []
+    if behaviour["errors"] == "four-tips":
+        tips = [*tips, "another", "extra", "last"]
     if behaviour["errors"] == "root":
         path = ()
     usage = next(line for line in TREE[path]["help"].splitlines() if line.startswith("Usage:"))
@@ -472,6 +490,8 @@ def fail(behaviour, path, message, tips=()):
         sys.stderr.write(f"error: {message}\n")
         if tips and not (behaviour.get("topic") == "topic-without-tip" and message.startswith("unknown topic")):
             sys.stderr.write("tip: did you mean " + " or ".join(f"'{tip}'" for tip in tips) + "?\n")
+        if behaviour["errors"] == "two-tip-lines":
+            sys.stderr.write("tip: try again\n")
         sys.stderr.write(f"{usage}\nFor help, run '{' '.join((PROGRAM,) + path)} --help'.\n")
     sys.exit(1 if behaviour.get("topic") and message.startswith("unknown topic") else 2)
 

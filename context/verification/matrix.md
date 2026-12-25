@@ -13,7 +13,9 @@ forwarded arguments by the tool.
 
 Without a configured parser, the shared CLI style checker cannot establish that example argv parses. It compares usage
 statically and never invokes the CLI with example operands. `winter:cli-style` verifies neither a `.winterrc` nor a
-`.winter/config.toml` ancestor allows a probe to start. Use a temporary root outside both trees.
+`.winter/config.toml` ancestor allows a probe to start. Use a temporary root outside both trees. The
+[isolation settings](../tooling/development.md) redirect known services and proxies. Only the separate network namespace
+run proves network independence; normal CI does not block a program that ignores those settings.
 
 ## Commands
 

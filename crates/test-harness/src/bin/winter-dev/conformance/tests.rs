@@ -73,6 +73,8 @@ fn the_passing_fixtures_pass() {
         "pass-optional-command",
         "pass-optional-child",
         "pass-dry-run-only",
+        "pass-leading-target",
+        "pass-optional-target",
         "pass-bare-first",
         "pass-bare-last",
         "pass-later-operands",
@@ -345,6 +347,40 @@ fn departures_in_less_common_forms_fail() {
         assert!(
             text.lines().any(|line| line.starts_with(want)),
             "{variant}: no line starts with {want:?}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn typo_probes_fall_back_or_report_missing_coverage() {
+    let fallback = conformance(&[], "collision-fallback");
+    let text = stdout(&fallback);
+    assert!(
+        text.contains("fake: errors: misspelled command 'cpoy'"),
+        "{text}"
+    );
+    assert!(
+        text.contains("fake context: errors: misspelled topic 'vraiables'"),
+        "{text}"
+    );
+    for (variant, expected) in [
+        (
+            "collision-exhausted",
+            "fake help: errors: no safe option misspelling; typo coverage missing",
+        ),
+        (
+            "collision-exhausted",
+            "fake: errors: misspelled option '--vrebose'",
+        ),
+        ("four-tips", "more than three suggestions"),
+        ("two-tip-lines", "more than one tip line"),
+    ] {
+        let output = conformance(&[], variant);
+        assert_eq!(output.status.code(), Some(1), "{variant}");
+        assert!(
+            stdout(&output).contains(expected),
+            "{variant}: {}",
+            stdout(&output)
         );
     }
 }

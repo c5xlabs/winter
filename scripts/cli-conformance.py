@@ -354,12 +354,12 @@ class Help:
             return forms
         return [form for form in forms if not COMMAND_SLOT.search(form)]
 
-    def requires_child(self):
-        # [COMMAND] is still a command slot, but does not prove bare invocation safe.
+    def requires_child(self, command):
+        # Only a required child in the first positional slot proves the probe is safe.
+        # An operand, even an optional one, could consume a misspelled child as data.
         forms = self.usage_forms()
-        return bool(forms) and all(
-            re.search(r"<(?:SUB)?COMMAND>", re.sub(r"\[[^]]*\]", "", form)) for form in forms
-        )
+        child = re.compile(re.escape(command) + r"\s+(?:\[OPTIONS\]\s+)?<(?:SUB)?COMMAND>(?:\s|$)")
+        return bool(forms) and all(child.match(form) for form in forms)
 
     def program(self):
         """The words of the usage line before its first option or placeholder: a CLI may be
@@ -686,7 +686,7 @@ class Check:
                     self.confirmed.add(tuple(path))
                 else:
                     self.stop(path, "parser did not confirm a non-runnable group")
-            elif help_.requires_child():
+            elif help_.requires_child(self.display(path)):
                 self.confirmed.add(tuple(path))
         return help_
 
@@ -989,35 +989,36 @@ class Check:
                 self.fail(["help", topic], "context", f"does not name '{program} context {topic}'")
         return topics
 
-    def misspelled(self, name):
-        for candidate in misspellings(name):
-            if candidate.lstrip("-") not in self.known and candidate != name:
-                return candidate
-        return None
-
     def errors(self, topics):
         # Frozen first, so one probe's output never changes the next one's name.
-        self.known = set(self.runner.corpus)
+        self.known = set(self.runner.corpus).union(topics)
         for path, help_ in list(self.helps.items()):
             path = list(path)
-            rows = [row.name.split(",")[0].strip() for _, rows in help_.command_rows() for row in rows]
-            usable = [name for name in rows if name not in self.no_descend and len(name) >= 3]
-            if usable and tuple(path) in self.confirmed:
-                self.error(path, "command", usable[0], [*path])
-            self.error(path, "option", "--help", [*path])
+            if tuple(path) in self.confirmed:
+                rows = [row.name.split(",")[0].strip() for _, rows in help_.command_rows() for row in rows]
+                self.error(path, "command", [name for name in rows if name not in self.no_descend])
+            options = ["--help"]
+            for row in help_.rows("Options") + help_.rows("Target options"):
+                options.extend(re.findall(r"--[a-z0-9][a-z0-9-]*", row.name))
+            self.error(path, "option", options)
         if topics:
-            usable = [topic for topic in topics if len(topic) >= 3]
-            if usable:
-                self.error(["context"], "topic", usable[0], ["context"])
+            self.error(["context"], "topic", topics)
 
-    def error(self, path, what, name, prefix):
-        bad = self.misspelled(name)
-        if bad is None:
+    def error(self, path, what, names):
+        for name in dict.fromkeys(names):
+            if len(name.lstrip("-")) < 3:
+                continue
+            bad = next((word for word in misspellings(name)
+                        if word != name and word.lstrip("-") not in self.known), None)
+            if bad is not None:
+                break
+        else:
+            self.fail(path, "errors", f"no safe {what} misspelling; typo coverage missing")
             return
         # Guard commands that could act if they ignore the typo. The read-only help
         # command accepts a help flag only by itself: a guard would invalidate the correction.
         guard = ["--help"] if what == "option" and path != ["help"] else []
-        result = self.runner.run([*prefix, bad, *guard])
+        result = self.runner.run([*path, bad, *guard])
         where = f"misspelled {what} '{bad}'"
         if result.code != 2:
             assertion = "topic-exit" if what == "topic" else "errors"
@@ -1027,9 +1028,13 @@ class Check:
         lines = result.err.rstrip("\n").split("\n")
         if not lines[0].startswith("error: ") or f"'{bad}'" not in lines[0]:
             self.fail(path, "errors", f"{where}: the first line is not \"error: ...'{bad}'...\"")
-        tips = [i for i, line in enumerate(lines) if line.startswith("tip: ")]
+        tips = [i for i, line in enumerate(lines) if line.startswith("tip:")]
         if not tips or f"'{name}'" not in lines[tips[0]]:
             self.fail(path, "errors", f"{where}: no 'tip:' line suggests '{name}'")
+        if len(tips) > 1:
+            self.fail(path, "errors", f"{where}: more than one tip line")
+        elif tips and len(re.findall(r"'[^']+'", lines[tips[0]])) > 3:
+            self.fail(path, "errors", f"{where}: more than three suggestions")
         usage = [i for i, line in enumerate(lines) if line.startswith("Usage: ")]
         if not usage or (tips and usage[0] < tips[0]):
             self.fail(path, "errors", f"{where}: no 'Usage:' line after the tip")
