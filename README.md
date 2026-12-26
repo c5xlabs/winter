@@ -3,7 +3,7 @@
 Winter is a platform of agentic development tools, built to scale software development horizontally: more agents, each
 working in parallel on its own piece of the work.
 
-📚 **Documentation:** <https://paul-gross.github.io/winter-docs/>
+📚 **Documentation:** <https://winter.c5xlabs.com/docs/>
 
 ## 🌲 Winter Ecosystem
 
