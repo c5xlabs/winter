@@ -12,9 +12,10 @@
   `master` directly, which keeps small fixes quick.
 - **History**: merge commits for the fleet's pull requests, which keep the exact commits its checks ran on. A
   maintainer's own changes land as merge commits or rebased. GitHub does not protect `master`.
-- **Required checks**: none enforced by GitHub. `check` runs on every pushed branch, on Linux and macOS, and
-  `notes-owed` on every pull request. Wait for both before merging. Before pushing to `master` directly, run `cargo dev
-  check` and `cargo dev notes owed origin/master HEAD`.
+- **Required checks**: none enforced by GitHub. Wait for both Linux checks and `notes-owed` on every pull request. Only
+  pushes to `master` (Linux) and `release/**` (Linux and macOS) trigger `check`. Manual runs include both Macs. Mac-only
+  faults can reach `master`, so [check both Macs before tagging](./context/tooling/releasing.md#before-each-tag). Before
+  pushing to `master` directly, run `cargo dev check` and `cargo dev notes owed origin/master HEAD`.
 
 ## Commit messages
 

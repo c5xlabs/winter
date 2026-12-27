@@ -25,17 +25,26 @@ release; an agent prepares the release up to the tag and stops.
 
 Each archive has a `.sha256` asset beside it. The set is fixed by `dist-workspace.toml`.
 
+## Before each tag
+
+Push the commit you intend to tag. A push to `release/**` starts the full `check` run. On any other branch, start it
+with `gh workflow run check.yml --ref <branch>`. A green Linux run alone can miss Mac-only faults on `master`.
+
+Find the run with `gh run list --workflow check.yml --branch <branch>`. Inspect `gh run view <id> --json
+headSha,conclusion,jobs`. Tag only if `headSha` equals `git rev-parse HEAD`, the run succeeded and all four checks
+succeeded, including `check (macos-15)` and `check (macos-15-intel)`. Repeat for any new commit. Tag pushes do not start
+`check`, and the release workflow does not enforce this gate.
+
 ## Cut a candidate
 
 Every stable release is first a candidate, `vX.Y.Z-rc.N`, starting at `-rc.1`.
 
-1. Branch from current `origin/master`, with every change for the release merged. Wait for the branch's `check` run to
-   pass: `check.yml` does not run on tags, and nothing in the release workflow looks at its result.
+1. Branch from current `origin/master`, with every change for the release merged.
 2. `cargo dev notes cut X.Y.Z`. It moves `changes/unreleased/` into `changes/X.Y.Z/` and writes the `## X.Y.Z` section
    of `CHANGELOG.md`. A note left in `changes/unreleased/` fails `notes-present`.
 3. Set `[workspace.package] version` in `Cargo.toml` to `X.Y.Z-rc.N`, then `cargo update --workspace`.
-4. Commit, and pass `cargo dev check`.
-5. Tag with a message and push the branch's commit and the tag:
+4. Commit, pass `cargo dev check`, then [push and verify all four checks](#before-each-tag) on the candidate commit.
+5. Tag with a message and push the tag:
 
    ```sh
    git tag -m vX.Y.Z-rc.N vX.Y.Z-rc.N
@@ -53,7 +62,8 @@ the version.
 
 1. Branch `release/X.Y.Z` from the candidate's tag.
 2. Set `[workspace.package] version` to `X.Y.Z`, then `cargo update --workspace`, and commit.
-3. `git tag -m vX.Y.Z vX.Y.Z`, then push the branch and the tag.
+3. [Push and verify all four checks](#before-each-tag) on the stable commit. The candidate run covers a different SHA.
+4. `git tag -m vX.Y.Z vX.Y.Z`, then `git push origin vX.Y.Z`.
 
 The `promotion` check fails the run when anything but the version differs, or when the candidate is not a published
 prerelease.

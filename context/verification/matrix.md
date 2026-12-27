@@ -81,8 +81,9 @@ names the right operation. See [the gate exercise](./exercises.md#gate-exercise)
 
 ### `winter:manual-ci`
 
-CI after the branch is pushed. Setup: pushed branch and `gh`. Success: all four matrix jobs are green, and on a pull
-request `notes-owed` too. See [the CI exercise](./exercises.md#ci-exercise).
+Setup: pushed branch and `gh`. Success: both Linux jobs pass on pull requests and `master` pushes, with `notes-owed` on
+pull requests only. Only `release/**` pushes and manual runs add both Macs. Mac-only faults can reach `master`; verify
+all four jobs before each release tag. See [the CI exercise](./exercises.md#ci-exercise).
 
 ### `winter:manual-release-rehearsal`
 

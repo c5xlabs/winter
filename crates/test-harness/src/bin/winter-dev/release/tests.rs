@@ -660,10 +660,15 @@ fn every_script_a_workflow_runs_is_executable() {
 }
 
 #[test]
-fn the_check_workflow_ignores_tags() {
+fn check_runs_on_pull_requests_dispatch_and_only_master_or_release_pushes() {
     let check = workflow(".github/workflows/check.yml");
+    assert!(!check["on"]["pull_request"].is_badvalue());
+    assert!(!check["on"]["workflow_dispatch"].is_badvalue());
     let push = &check["on"]["push"];
-    assert_eq!(push["branches"][0].as_str(), Some("**"));
+    let branches = push["branches"].as_vec().unwrap();
+    assert_eq!(branches.len(), 2);
+    assert!(branches.iter().any(|b| b.as_str() == Some("master")));
+    assert!(branches.iter().any(|b| b.as_str() == Some("release/**")));
     assert!(push["tags"].is_badvalue());
 }
 
