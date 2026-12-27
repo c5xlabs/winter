@@ -58,6 +58,10 @@ the version.
 The `promotion` check fails the run when anything but the version differs, or when the candidate is not a published
 prerelease.
 
+Once `release-verify` passes, publish the documentation for the release the same day, by
+[Documenting a release](https://github.com/c5xlabs/sites/blob/master/context/documentation.md#documenting-a-release).
+The release is not finished before that.
+
 ## Read a failed run
 
 Open the run from the repository's Actions tab. The job that failed names the check:
