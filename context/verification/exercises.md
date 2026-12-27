@@ -643,7 +643,11 @@ status` is clean at the end.
 
 ## CI exercise
 
-1. Push the branch. With `gh run list --branch <branch>` and `gh run view <id>`, all four matrix jobs succeed, and each
+1. Update an ordinary branch with an open pull request. In `gh run list --workflow check.yml --branch <branch>`, expect
+   one `pull_request` run and no `push` run for the update. Inspect jobs with `gh run view <id>`. Pull requests and
+   `master` pushes show both Linux jobs and no Mac jobs. Inspect a `release/**` push and a manual branch run (`gh
+   workflow run check.yml --ref <branch>`): both add the two Macs. Mac-only faults can reach `master`, so
+   [verify the exact commit before each tag](../tooling/releasing.md#before-each-tag). Each matrix job succeeds and its
    log shows bootstrap followed by the same `winter-dev: [i/N] ...` operation sequence. On a pull request the
    `notes-owed` job also runs and succeeds when nothing is owed. A change to `dev-tools.env`, `dprint.json` or
    `rust-toolchain.toml` starts the tools cache over. For such a change, each job's bootstrap step finishes inside its
@@ -652,7 +656,8 @@ status` is clean at the end.
 2. Read `.github/workflows/check.yml`: no secrets, release or tag triggers, or publish steps, and the job token is
    `contents: read`. The release workflows (`release.yml`, `release-check-plan.yml`, `release-check.yml`,
    `release-smoke.yml`, `release-formula.yml`) do not run on the branch push or the pull request.
-3. Push one commit with a single injected rustfmt violation to a throwaway branch, never the feature branch. Each job
+3. Push one commit with a single injected rustfmt violation to a throwaway branch, never the feature branch. Start `gh
+   workflow run check.yml --ref <branch>` once the workflow supports dispatch on the default branch. Each matrix job
    fails, the log names `rustfmt-check` with its diff and the final `failed checks` line. Delete the throwaway branch
    with `git push origin --delete <branch>`.
 
