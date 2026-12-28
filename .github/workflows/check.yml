@@ -15,7 +15,8 @@ jobs:
   check:
     name: check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # The Intel Mac alone takes 25 to 30 minutes.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
