@@ -1,5 +1,97 @@
 # Changelog
 
+## 0.3.1
+
+### Changed
+
+- `winter use` and other edits to user defaults normally keep the lock file in the cache. If the resolved `winter/`
+  cache directory is read-only or lies at or below the configuration directory, Winter can lock the configuration
+  directory alone. Winter ignores any old `config.toml.lock` beside your configuration.
+- `winter --help`, and the new `winter help`, lead with the three tools, then group the version commands. `winter help
+  <COMMAND>` shows a command's help, and `winter context offline` and `winter context legacy` now hold the notes on
+  offline use and the Python commands.
+- A mistyped `winter` command line now gives one short error that quotes the input and suggests up to three close names,
+  such as `tip: did you mean 'workspace'?` for `winter wrkspace`, and still exits 2. `winter context topics` lists the
+  guides, the new `variables` and `exit-codes` guides join them, and `winter run`, `use`, `install` and `uninstall` show
+  examples in their help.
+
+### Fixed
+
+- `scripts/cli-conformance.py` checks help examples without running them. Use `--example-parser` to validate arguments
+  and command selection in addition to the static help checks.
+
+### Installing
+
+See [Installation](https://github.com/c5xlabs/winter#-installation).
+
+<details><summary>Commits</summary>
+
+<!-- dprint-ignore -->
+- `ci(check): give the checks 60 minutes` (494f3a2)
+- `Merge pull request #144 from c5xlabs/chore/ci-linux-default-macos-release` (5b2384e)
+- `ci(check): run Linux on PRs and include Macs for releases and manual runs` (fc7ed80)
+- `docs(release): publish the documentation with each release` (331a2e5)
+- `Merge pull request #141 from c5xlabs/docs/point-links-to-winter-site` (c7d315e)
+- `docs(winter): link the documentation at winter.c5xlabs.com` (165932c)
+- `Merge pull request #140 from c5xlabs/feat/workspace-cli-conformance` (7555d2e)
+- `test(cli): guard real socket listen calls portably and surface fixture stderr` (5bacf59)
+- `test(cli): inspect the reserved socket instead of relying on loopback refusal timing` (7e98dc6)
+- `test(cli): distinguish a connected service port from a native socket error` (871617f)
+- `fix(cli): check displayed usage independently and enforce ordered diagnostics` (8ebd4e5)
+- `fix(cli): enforce compatibility exits and fail on missing group evidence` (f0189e5)
+- `fix(cli): require a safe child slot and report missing typo coverage` (f7af65c)
+- `fix(cli): isolate probes from launcher selections and share logical example parsing` (ebb503a)
+- `fix(cli): keep example checks static without a parser and verify diagnostic destinations` (448ebb6)
+- `fix(cli): probe the help command with an isolated option typo` (b4b6c52)
+- `fix(cli): reject interactive history expansion in double-quoted examples` (75c79a0)
+- `fix(cli): reject shell expansion and confirm optional groups under either bare contract` (66f0bd2)
+- `fix(cli): stop example continuations at blank physical lines` (af926b7)
+- `fix(cli): recognize example continuations only outside shell comments and literal quotes` (3c0eb81)
+- `fix(cli): reject shell operators and verify bare help on parser-confirmed groups` (08a2fa1)
+- `test(cli): require dry-run examples and verify launcher routes with shell quoting` (9839985)
+- `fix(cli): check every runnable usage form without joining program names` (5a51715)
+- `fix(cli): compare parsed example paths and walk grouped children in either usage order` (e8afce3)
+- `fix(cli): distinguish optional child slots from runnable alternatives` (71ec14a)
+- `fix(cli): guard runnable groups and validate examples with the original argv` (5845142)
+- `fix(cli): isolate probes, honor gate cancellation and support complete parser checks` (2d853f6)
+- `test(cli): select usage alternatives before validating example operands` (ad0bee3)
+- `test(cli): validate complete example operands and guard mixed command probes` (3e14cd9)
+- `test(cli): check required operands before probing example help` (f04650e)
+- `test(cli): distinguish topic status and positional command forms in conformance checks` (19d1861)
+- `Merge pull request #139 from c5xlabs/feat/cli-conformance-check` (4179da2)
+- `fix(check): resolve scratch paths, bound timeouts, and run bare only confirmed groups` (9fe2d06)
+- `fix(platform): refuse extra words after help help, and correct the exit codes` (455880e)
+- `fix(check): catch rows under no heading, unnamed arguments and option order` (f2e37d5)
+- `fix(platform): complete the variables and exit-codes guides, and the last clap errors` (e3cb47b)
+- `docs(context): add the style check to the gate exercise and state its limits` (044129b)
+- `fix(check): read two-word CLIs, parse examples naming a tool, report unchecked commands` (ab64e34)
+- `fix(platform): tip only close names, name repeats, and complete the exit codes` (2652d23)
+- `fix(check): classify help robustly and never pass what was not checked` (5eee6bb)
+- `fix(platform): suggest latest for a mistyped version` (1af96b9)
+- `feat(check): hold the launcher to the command-line style` (18d1642)
+- `feat(platform): give usage errors one form, and add the topics and two guides` (9abdb59)
+- `Merge pull request #138 from c5xlabs/feat/launcher-help` (28d8d2e)
+- `feat(platform): give help and context their own help, and refresh the docs` (4219dc4)
+- `feat(platform): lead the launcher's help with the three tools` (de81a5b)
+- `docs(winter): add CONTRIBUTING and the shared closing sections` (e38363b)
+- `Merge pull request #134 from c5xlabs/fix/launcher-locks-and-fixture-retries` (94b9379)
+- `docs: scope defaults coordination to one host and one view` (a09bf2d)
+- `test: preserve socket timeout budgets across interrupted reads` (2adffc3)
+- `docs: clarify single-host coordination for user defaults` (031c63a)
+- `fix: retry defaults sentinel setup once after cache cleanup` (a888a68)
+- `fix: allow defaults edits with a read-only cache` (37d893a)
+- `fix: check each resolved cache parent before creating defaults directories` (667a532)
+- `fix: avoid creating defaults cache paths inside the configuration tree` (af733f8)
+- `fix: use the directory lock alone when cache and config coincide` (562e5fc)
+- `fix: keep user defaults locks in the cache and retry interrupted fixture reads` (12c90b1)
+- `docs(context): stand alone from the extensions` (0746acc)
+- `docs(context): cite winter-context's release rules at their new path` (b8dc0c7)
+- `docs(readme): link Winter Workspace at its new home` (329b9c3)
+- `docs(readme): link Winter Workspace to its main branch` (64c3e85)
+- `Merge pull request #131 from c5xlabs/release/0.3.0` (966f482)
+
+</details>
+
 ## 0.3.0
 
 ### Upgrade notes
